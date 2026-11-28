@@ -897,7 +897,6 @@ static uint8_t relay_epoch;
 static uint8_t relay_pairing_revision[MAX_TRACKERS];
 static uint32_t relay_session;
 static struct relay_control relay_grants;
-static bool relay_repair_delivery;
 static uint32_t relay_learn_lock_max;
 #ifdef CONFIG_RELAY_IRQ_DIAGNOSTICS
 static uint32_t irq_probe_plan_max, irq_probe_plan_count;
@@ -3121,16 +3120,17 @@ static void relay_host_stats_publish(uint8_t id, uint8_t skipped)
 /* Sequence check plus relay accounting: gaps revealed, path, RSSI. */
 static int relay_sequence_check(uint8_t id, uint8_t seq, bool relayed, uint8_t rssi)
 {
-	if (relay_repair_delivery) {
+	if (relayed) {
+		/* Repair admission already published and accounted for this frame. */
 		packet_stats_count(&tracker_slots[id].stats);
 		return RC_SEQ_NORMAL;
 	}
 	relay_rx_stats.arrivals++;
-	if (relay_profile && !relayed && !relay_direct_pose) {
-		relay_rx_stats.duplicate_stale++;
-		return RC_SEQ_OLD;
-	}
-	if (relay_profile && relay_direct_pose && !relayed) {
+	if (relay_profile) {
+		if (!relay_direct_pose) {
+			relay_rx_stats.duplicate_stale++;
+			return RC_SEQ_OLD;
+		}
 		uint32_t frame = relay_frame_near(relay_frame_anchor, relay_start_anchor, relay_direct_start);
 		int slot = relay_member_slot((uint16_t)tdma_active_mask, id);
 		uint32_t phase = relay_direct_start - relay_frame_start(relay_origin, frame);
@@ -3160,13 +3160,11 @@ static int relay_sequence_check(uint8_t id, uint8_t seq, bool relayed, uint8_t r
 	int result = check_packet_sequence(id, seq);
 	uint32_t gaps = tracker_slots[id].stats.total_gaps - gaps_before;
 	unsigned int key = irq_lock();
-	relay_coord_note_frame(&relay_coord, id, relayed ? RC_RELAYED : RC_DIRECT, result,
+	relay_coord_note_frame(&relay_coord, id, RC_DIRECT, result,
 		(uint8_t)MIN(gaps, 255U), rssi, k_uptime_get_32());
-	relay_rx_stats.direct_accepted += !relayed && result != 2 && result != 4;
-	relay_rx_stats.duplicate_stale += result == 4 || result == 2;
-	if (relayed && result != 2 && result != 4) {
-		relay_rx_stats.repair_accepted++;
-	}
+	bool rejected = result == RC_SEQ_OLD || result == RC_SEQ_DUP;
+	relay_rx_stats.direct_accepted += !rejected;
+	relay_rx_stats.duplicate_stale += rejected;
 	irq_unlock(key);
 	return result;
 }
@@ -4714,13 +4712,11 @@ static void esb_receive_repair(const struct esb_payload *payload, uint32_t event
 		struct esb_payload part = {.length = r->source.length,
 					   .rssi = MAX(payload->rssi, r->source.rssi)};
 		memcpy(part.data, r->source.frame, part.length);
-		relay_repair_delivery = true;
 		if (part.data[0] == RELAY_COMPOSITE_TYPE) {
 			esb_execute_composite(&part, event_ticks, true, &validated[i]);
 		} else {
 			esb_receive_normal(&part, event_ticks, true);
 		}
-		relay_repair_delivery = false;
 		relay_rx_stats.repair_accepted++;
 		relay_rx_stats.repair.age[child][frame - captured]++;
 #ifdef CONFIG_RELAY_FRAME_LEDGER

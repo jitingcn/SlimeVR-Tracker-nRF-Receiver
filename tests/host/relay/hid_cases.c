@@ -112,6 +112,7 @@ static void test_fast_repair(void)
 	CHECK(shadow_seen == (1U << 2)); /* valid repairs renew membership */
 	/* A published repair counts once in the host totals. */
 	CHECK(tracker_slots[2].stats.total_received == 1);
+	CHECK(tracker_slots[2].stats.packets_in_last_second == 1);
 	CHECK(relay_rx_stats.arrivals == 1 && relay_rx_stats.repair_accepted == 1);
 	CHECK(relay_coord.peer[0][2].rssi_x8 == 480 && !relay_coord.peer[0][2].expected);
 	shadow_seen = 0;
@@ -119,6 +120,7 @@ static void test_fast_repair(void)
 	CHECK(hid_count == 1);
 	CHECK(shadow_seen == 0); /* a duplicate renews nothing */
 	CHECK(tracker_slots[2].stats.total_received == 1); /* nor counts */
+	CHECK(tracker_slots[2].stats.packets_in_last_second == 1);
 	CHECK(relay_rx_stats.arrivals == 2 && relay_rx_stats.repair_accepted == 1);
 	CHECK(relay_rx_stats.duplicate_stale == 1);
 	r.helper = 1;
@@ -140,6 +142,7 @@ static void test_fast_repair(void)
 	CHECK(hid_count == 2);
 	CHECK(relay_coord.w[2].direct == 1 && relay_coord.w[2].direct_dup == 2);
 	CHECK(tracker_slots[2].stats.total_received == 2 && !tracker_slots[2].stats.total_gaps);
+	CHECK(tracker_slots[2].stats.packets_in_last_second == 2);
 	r.helper = 0;
 	r.records[0].capture_frame = 9;
 	packet.pipe = 1;

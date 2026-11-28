@@ -73,7 +73,6 @@ struct esb_payload { uint8_t length; uint8_t pipe; int8_t rssi; uint8_t noack; u
 #include "relay_coord.h"
 static uint32_t tdma_active_mask;
 static uint8_t relay_profile;
-static bool relay_repair_delivery;
 static uint32_t relay_session;
 static struct relay_control relay_grants;
 static uint32_t relay_frame_anchor, relay_start_anchor;
