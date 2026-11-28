@@ -1007,7 +1007,11 @@ static void console_thread(void)
 				printk("Invalid address\n");
 			}
 		} else if (strcmp(argv[0], command_remove) == 0) {
-			rcv_cmd_remove();
+			if (argc != 1) {
+				printk("Usage: remove\n");
+			} else {
+				rcv_cmd_remove();
+			}
 		} else if (strcmp(argv[0], command_list) == 0) {
 			rcv_cmd_list();
 		} else if (strcmp(argv[0], command_reboot) == 0) {
@@ -1037,7 +1041,11 @@ static void console_thread(void)
 		} else if (strcmp(argv[0], command_exit) == 0) {
 			rcv_cmd_exit_pair();
 		} else if (strcmp(argv[0], command_clear) == 0) {
-			rcv_cmd_clear();
+			if (argc != 1) {
+				printk("Usage: clear\n");
+			} else {
+				rcv_cmd_clear();
+			}
 #if defined(CONFIG_RELAY)
 		} else if (strcmp(argv[0], command_relay) == 0) {
 			uint8_t id = 0, pct = 0;
