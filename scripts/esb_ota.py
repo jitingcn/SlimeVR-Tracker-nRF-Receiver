@@ -25,6 +25,7 @@ import struct
 import sys
 import time
 import zlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -454,8 +455,9 @@ class OTAClient:
     def _write(self, data: bytes):
         """Send a 64-byte HID OUT report."""
         # hidapi on some platforms needs a prepended report ID byte (0x00)
-        padded = data.ljust(REPORT_SIZE, b"\x00")
-        self.dev.write(b"\x00" + padded)
+        report = b"\x00" + data.ljust(REPORT_SIZE, b"\x00")
+        if self.dev.write(report) != len(report):
+            raise OSError("Incomplete HID report write")
 
     def _read(self, timeout_ms: int = 100) -> bytes | None:
         """Read a HID IN report. Returns None on timeout."""
@@ -464,13 +466,12 @@ class OTAClient:
             return bytes(data)
         return None
 
-    def _read_ota_reports(self, timeout_ms: int = 500) -> list[bytes]:
-        """Read all pending HID reports, filtering for OTA types.
+    def _read_ota_reports(self, timeout_ms: int = 500) -> Iterator[bytes]:
+        """Yield OTA reports before the next HID read can fail on disconnect.
 
         The receiver packs 4 × 16-byte sub-reports into each 64-byte HID frame.
         We need to check all 4 sub-reports for OTA data.
         """
-        reports = []
         deadline = time.monotonic() + timeout_ms / 1000.0
         while time.monotonic() < deadline:
             remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
@@ -478,11 +479,10 @@ class OTAClient:
             if data is None:
                 break  # No more data within deadline
             # Split 64-byte frame into 4 × 16-byte sub-reports
-            for offset in range(0, min(len(data), 64), 16):
+            for offset in range(0, min(len(data), REPORT_SIZE) - 15, 16):
                 sub = data[offset:offset + 16]
-                if len(sub) >= 1 and 0xF0 <= sub[0] <= 0xF7:
-                    reports.append(bytes(sub))
-        return reports
+                if 0xF0 <= sub[0] <= 0xF7:
+                    yield sub
 
     # ── Commands ─────────────────────────────────────────────────
 
@@ -621,17 +621,20 @@ class OTAClient:
             "flash_base": flash_base,
         }
 
+    def _iter_statuses(self, tracker_id: int, timeout_s: float) -> Iterator[dict]:
+        deadline = time.monotonic() + timeout_s
+        while (remaining := deadline - time.monotonic()) > 0:
+            timeout_ms = min(200, max(1, int(remaining * 1000)))
+            for report in self._read_ota_reports(timeout_ms=timeout_ms):
+                if report[0] == HID_OTA_STATUS and report[1] == tracker_id:
+                    yield self.parse_status(report)
+
     def wait_for_status(self, tracker_id: int, expected_statuses: set[int],
                         timeout_s: float = 30.0) -> dict | None:
         """Wait for a specific status from the tracker."""
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            reports = self._read_ota_reports(timeout_ms=200)
-            for r in reports:
-                if r[0] == HID_OTA_STATUS and r[1] == tracker_id:
-                    status = self.parse_status(r)
-                    if status.get("status") in expected_statuses:
-                        return status
+        for status in self._iter_statuses(tracker_id, timeout_s):
+            if status["status"] in expected_statuses:
+                return status
         return None
 
     def wait_for_multi_status(self, tracker_ids: list[int],
@@ -1202,7 +1205,7 @@ def do_receiver_update(client: OTAClient, firmware: FirmwareImage,
 
     status = client.wait_for_status(
         RECEIVER_OTA_ID,
-        {OTA_STATUS_VERIFY_OK, OTA_STATUS_VERIFY_FAIL, OTA_STATUS_ERROR},
+        {OTA_STATUS_VERIFY_OK} | TERMINAL_STATUSES,
         timeout_s=30.0,
     )
 
@@ -1222,14 +1225,26 @@ def do_receiver_update(client: OTAClient, firmware: FirmwareImage,
     print(f"\n[4/4] Activating new firmware...")
     client.send_activate(RECEIVER_OTA_ID)
 
-    # Receiver will flash-copy and reset — USB will disconnect
-    time.sleep(2.0)
-    print(f"  Receiver is updating and rebooting...")
-    print(f"\n{'='*60}")
-    print("  Receiver OTA update completed!")
-    print("  The receiver should reboot with the new firmware.")
-    print(f"{'='*60}")
-    return True
+    accepted = False
+    try:
+        for status in client._iter_statuses(RECEIVER_OTA_ID, timeout_s=10.0):
+            code = status["status"]
+            if code == OTA_STATUS_COMPLETE:
+                print("  Receiver reported OTA complete. Boot into the new firmware is not confirmed.")
+                return True
+            if code in TERMINAL_STATUSES:
+                print(f"  Error: Receiver activation failed ({status['status_name']})")
+                return False
+            if code == OTA_STATUS_ACTIVATING:
+                accepted = True
+    except OSError as exc:
+        print(f"  Lost receiver status during activation: {exc}")
+
+    if accepted:
+        print("  Receiver accepted activation. Completion and boot are not confirmed.")
+    else:
+        print("  Error: Receiver activation was not confirmed.")
+    return accepted
 
 
 # ── CLI ─────────────────────────────────────────────────────────────
@@ -1581,7 +1596,7 @@ Examples:
             print(f"{'='*60}")
             sys.exit(1)
 
-    except TimeoutError as exc:
+    except OSError as exc:
         print(f"\nError: {exc}")
         sys.exit(1)
     except KeyboardInterrupt:

@@ -2,13 +2,17 @@
 import contextlib
 import io
 from pathlib import Path
+import struct
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
 with patch.dict(sys.modules, {'hid': types.ModuleType('hid')}):
+    import data_collect_common as capture
+    import hid_cmd
     import esb_ota as ota
 
 
@@ -28,6 +32,19 @@ class HIDDevice:
         self.on_write = on_write
         self.reads = []
         self.writes = []
+        self.disconnect_at = None
+
+    def open_path(self, path):
+        assert path == b'main'
+
+    def set_nonblocking(self, value):
+        assert value is True
+
+    def get_product_string(self):
+        return 'Test receiver'
+
+    def close(self):
+        pass
 
     def receive(self, seconds, report):
         self.reads.append((self.clock.now + seconds, report.ljust(64, b'\x00')))
@@ -56,13 +73,16 @@ class HIDDevice:
             at, report = self.reads.pop(0)
             self.clock.now = max(at, self.clock.now)
             return report[:size]
+        if self.disconnect_at is not None and self.disconnect_at <= until:
+            raise OSError("USB disconnected")
         self.clock.now = until
         return []
 
     def write(self, data):
         assert len(data) == 65 and data[0] == 0
         self.writes.append(tuple(data[1:3]))
-        self.on_write(self, *self.writes[-1])
+        result = self.on_write(self, *self.writes[-1])
+        return len(data) if result is None else result
 
 
 class OTAHostTests(unittest.TestCase):
@@ -176,6 +196,81 @@ class OTAHostTests(unittest.TestCase):
         self.assertIsNone(ota.do_query_info(client, 4, quiet=True))
         self.assertGreaterEqual(self.clock.now, 26)
         self.assertLess(self.clock.now, 26.3)
+
+    def test_receiver_activation_reports_and_exit_status(self):
+        cases = (
+            ('complete before disconnect', (0x05, 0x06), True, None, 0, 'reported OTA complete'),
+            ('flash error after acceptance', (0x05, 0x12), True, None, 1, 'activation failed (FLASH_ERROR)'),
+            ('timeout error', (0x15,), False, None, 1, 'activation failed (TIMEOUT)'),
+            ('legacy acceptance', (0x05,), True, None, 0, 'accepted activation. Completion and boot are not confirmed'),
+            ('accepted without another status', (0x05,), False, None, 0, 'accepted activation. Completion and boot are not confirmed'),
+            ('disconnect without acceptance', (), True, None, 1, 'activation was not confirmed'),
+            ('timeout without acceptance', (), False, None, 1, 'activation was not confirmed'),
+            ('short write', (), False, 64, 1, 'Incomplete HID report write'),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            firmware = Path(directory) / 'update.bin'
+            firmware.write_bytes(struct.pack('<I', 0x96F3B83D) + bytes(28))
+            for name, statuses, disconnect, write_result, expected, message in cases:
+                with self.subTest(name=name):
+                    def react(dev, cmd, target):
+                        self.assertEqual(target, 0xfe)
+                        if cmd in (0xf2, 0xf5):
+                            dev.status(target, 0x01 if cmd == 0xf2 else 0x03)
+                        elif cmd == 0xf6:
+                            dev.status(4, 0x06)
+                            for index, status in enumerate(statuses):
+                                dev.status(target, status, delay=0.01 * index)
+                            if disconnect:
+                                dev.disconnect_at = self.clock.now + 0.03
+                            return write_result
+
+                    device = HIDDevice(self.clock, react)
+                    rows = [{'path': b'raw', 'usage_page': 0xff00},
+                            {'path': b'main', 'usage_page': 1}]
+                    argv = ['esb_ota.py', str(firmware), '--receiver-update', '--board', 'board']
+                    self.output.seek(0)
+                    self.output.truncate()
+                    with (patch.object(sys, 'argv', argv),
+                          patch.object(ota.hid, 'device', return_value=device, create=True),
+                          patch.object(ota.hid, 'enumerate', return_value=rows, create=True),
+                          patch('builtins.input', return_value='y')):
+                        try:
+                            ota.main()
+                        except SystemExit as exc:
+                            result = exc.code
+                        else:
+                            result = 0
+                    self.assertEqual(result, expected)
+                    self.assertIn(message, self.output.getvalue())
+                    self.assertEqual(device.writes, [(cmd, 0xfe) for cmd in (0xf2, 0xf3, 0xf5, 0xf6)])
+
+    def test_main_hid_selection_keeps_capture_receiver_identity(self):
+        rows = [
+            {'path': b'raw', 'serial_number': 'a', 'usage_page': 0xff00},
+            {'path': b'raw', 'serial_number': 'a'},
+            {'path': b'main', 'usage_page': 1},
+            {'path': b'main', 'serial_number': 'a'},
+            {'path': b'other-main', 'serial_number': 'b', 'usage_page': 1},
+            {'path': b'other-raw-unknown', 'serial_number': 'b'},
+            {'path': b'legacy', 'serial_number': 'c', 'usage_page': 0},
+            {'path': b'unknown-1', 'serial_number': 'd'},
+            {'path': b'unknown-2', 'serial_number': 'd'},
+            {'path': b'anonymous'},
+        ]
+        with (patch.dict(sys.modules, {'hid': ota.hid}),
+              patch.object(ota.hid, 'enumerate', return_value=rows, create=True) as enumerate_hid,
+              patch.object(capture, 'HidControlSender') as sender):
+            for enumerate_receivers in (ota.enumerate_receivers, hid_cmd.enumerate_receivers):
+                self.assertEqual(
+                    [(row['path'], row['serial_number']) for row in enumerate_receivers()],
+                    [(b'main', 'a'), (b'other-main', 'b'), (b'legacy', 'c')],
+                )
+                enumerate_hid.assert_called_with(0x1209, 0x7690)
+            self.assertIs(capture.auto_hid_control_sender('a', b'raw'), sender.return_value)
+            sender.assert_called_once_with(b'main')
+            self.assertIsNone(capture.auto_hid_control_sender('missing', warn=lambda _: None))
+            self.assertIsNone(capture.auto_hid_control_sender('c', b'legacy', warn=lambda _: None))
 
 
 if __name__ == '__main__':
