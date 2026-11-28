@@ -27,7 +27,7 @@ from relay_support import relay_declarations
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--source', type=Path, default=ROOT / 'src/connection/esb.c')
-parser.add_argument('--case', choices=['owner-store-lock-delay', 'relay-exit-order', 'relay-exit-pairing'])
+parser.add_argument('--case', choices=['owner-store-lock-delay', 'relay-exit-order', 'relay-exit-pairing', 'ota-membership'])
 args = parser.parse_args()
 source = select_relay(args.source.read_text())
 header = (ROOT / 'src/connection/esb.h').read_text()
@@ -89,7 +89,7 @@ declarations.append('static bool esb_initialized = true;')
 functions = [function(name) for name in (
     'tdma_loss_reset_windows', 'tdma_pack_config', 'esb_relay_ota_held_locked', 'relay_layout_stageable', 'relay_roster_eligible',
     'relay_query_can_resume',
-    'relay_query_update_locked', 'relay_query_begin', 'tdma_shadow_observe',
+    'relay_query_update_locked', 'relay_query_capture_locked', 'relay_query_begin', 'tdma_shadow_observe',
     'tdma_admissible_mask', 'tdma_shadow_forget_tracker', 'tdma_shadow_merge_locked', 'tdma_shadow_update',
     'tdma_membership_wait_ms', 'tdma_slot_ticks_for', 'tdma_staged_pong_mask', 'tdma_defer_wom_locked',
     'tdma_staging_supported_locked',

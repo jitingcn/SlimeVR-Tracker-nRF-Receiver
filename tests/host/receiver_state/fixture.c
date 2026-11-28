@@ -88,6 +88,7 @@ void set_led(enum sys_led_pattern pattern, int priority)
 }
 static void hid_reset_rssi_smooth(uint8_t id) { assert(irq_depth); rssi[id] = 0; }
 static void esb_ota_forget_tracker(uint8_t id) { assert(!irq_depth && mutex_depth); ota[id] = 0; }
+static bool esb_ota_relay_is_active(void) { return false; }
 static void data_collect_forget_tracker(uint8_t id) { assert(!irq_depth && mutex_depth); collection[id] = 0; }
 static bool data_collect_is_target(uint8_t id) { return collection_target == id; }
 static void raw_arq_reset(void) { raw_arq = 0; }

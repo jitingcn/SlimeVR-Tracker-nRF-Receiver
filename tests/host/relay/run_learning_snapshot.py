@@ -95,6 +95,7 @@ static struct { uint32_t planned_power_down_mask; } relay_member_diag;
 static unsigned relay_profile=1, tdma_cap_level;
 static uint32_t relay_query_protected_mask=10;
 static bool relay_query_recovering=true, relay_query_suspending=true;
+static bool relay_ota_protecting;
 struct esb_auto_loss_snapshot { bool relay_eligible; };
 #define esb_get_auto_loss_snapshot(e) ((e)->relay_eligible=true)
 #define LOG_INF(...) ((void)0)
@@ -141,8 +142,10 @@ int main(void){
  assert(relay_member_diag.planned_power_down_mask==0x7ff && !relay_query_protected_mask);
  assert(!relay_query_recovering && relay_query_suspending && tdma_active_mask==0x7ff);
  /* Active OTA and post-OTA hold disable relay_coord and fence quality ticks. */
+ relay_query_protected_mask=10;event_mask=8;
  ota_active=true;monitor_pass();
  assert(!relay_coord.enabled && proof_updates==2 && policy_updates==2 && fence_calls==2);
+ assert(relay_member_diag.planned_power_down_mask==8 && relay_query_protected_mask==2);
  ota_active=false;relay_ota_hold_until=now_ms+20000;monitor_pass();
  assert(!relay_coord.enabled && proof_updates==2 && policy_updates==2 && fence_calls==3);
  /* Once cooldown expires, relay_coord re-enables with a fresh native fence. */

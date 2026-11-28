@@ -64,17 +64,30 @@ static void k_spin_unlock(struct k_spinlock *lock, k_spinlock_key_t key) {
     relay_locked=false;
     irq_unlock(key);
 }
-static unsigned int releases, relay_ends;
-static void esb_relay_ota_end(void) { assert(depth==0 && !relay_locked); relay_ends++; }
-static void unsuppress_all_trackers(void) { assert(depth==0 && !relay_locked); releases++; }
+static unsigned int relay_ends;
+static uint32_t resumed_mask;
+static uint8_t stored_trackers = 8;
+static uint32_t k_uptime_ticks(void) { return 10; }
+static void esb_relay_ota_end(void) {
+    assert(depth==1 && !relay_locked);
+    relay_ends++;
+}
+#define ESB_PONG_FLAG_OTA_UNSUPPRESS 0x33
+static void esb_send_remote_command(uint8_t id, uint8_t flag) {
+    assert(depth==0 && !relay_locked && relay_ends==1);
+    assert(id < stored_trackers && !(resumed_mask & BIT(id)) && flag==0x33);
+    resumed_mask |= BIT(id);
+}
 ''' + ota_decls + '\n'.join(function(ota, name) for name in (
-    'end_session', 'remove_target_locked', 'esb_ota_forget_tracker')) + r'''
+    'ota_abort_pending_locked', 'unsuppress_all_trackers', 'finish_radio_hold_locked',
+    'remove_target_locked', 'esb_ota_forget_tracker')) + r'''
 int main(void) {
     ota_relay.active=true;
     ota_relay.num_targets=2;
     ota_relay.target_ids[0]=2;
     ota_relay.target_ids[1]=5;
     ota_relay.ring_head=29;
+    ota_relay.begin_expired_mask=BIT(4)|BIT(7);
     ota_relay.tracker[2].participating=true;
     ota_relay.tracker[5].participating=true;
     ota_relay.tracker[2].status=3;
@@ -83,30 +96,38 @@ int main(void) {
     ota_relay.tracker[2].pending_cmd_send_count=10;
     ota_relay.tracker[2].next_seq=17;
     memset(ota_relay.tracker[2].pending_cmd_data, 0xCC, 64);
-    ota_abort_valid[2]=true;
-    ota_abort_expiry_ticks[2]=100;
     fw_info_pending.pending=true;
     fw_info_pending.tracker_id=2;
+    fw_info_sending_id=2;
     esb_ota_forget_tracker(2);
-    assert(!depth && releases==0 && ota_relay.active);
+    assert(!depth && resumed_mask==0 && relay_ends==0 && ota_relay.active);
     assert(ota_relay.num_targets==1 && ota_relay.target_ids[0]==5);
     assert(ota_relay.ring_head==29 && ota_relay.tracker[5].participating);
+    assert(ota_relay.begin_expired_mask==(BIT(4)|BIT(7)));
     const unsigned char *slot=(const unsigned char *)&ota_relay.tracker[2];
     for (size_t i=0; i<sizeof(ota_relay.tracker[2]); i++) assert(slot[i]==0);
-    assert(!ota_abort_valid[2] && ota_abort_expiry_ticks[2]==0 && !fw_info_pending.pending);
+    assert(!fw_info_pending.pending);
+    assert(fw_info_sending_id==MAX_TRACKERS);
     fw_info_pending.pending=true;
     fw_info_pending.tracker_id=7;
-    esb_ota_forget_tracker(2);
-    assert(releases==0 && fw_info_pending.pending);
-    esb_ota_forget_tracker(5);
-    assert(!ota_relay.active && ota_relay.num_targets==0 && ota_relay.ring_head==0);
-    assert(releases==1 && relay_ends==1 && depth==0);
+    fw_info_sending_id=7;
     ota_abort_valid[7]=true;
     ota_abort_expiry_ticks[7]=200;
+    ota_abort_valid[4]=true;
+    ota_abort_expiry_ticks[4]=100;
+    esb_ota_forget_tracker(4);
+    assert(ota_relay.begin_expired_mask==BIT(7));
+    assert(!ota_abort_valid[4] && ota_abort_expiry_ticks[4]==0);
+    assert(resumed_mask==0 && relay_ends==0 && fw_info_pending.pending && fw_info_sending_id==7);
+    esb_ota_forget_tracker(5);
+    assert(!ota_relay.active && ota_relay.num_targets==0 && ota_relay.ring_head==0);
+    assert(ota_relay.begin_expired_mask==0 && !ota_relay.tracker[5].participating);
+    assert(resumed_mask==0x7f && relay_ends==1 && depth==0);
     esb_ota_forget_tracker(7);
-    assert(!ota_abort_valid[7] && !fw_info_pending.pending && releases==1);
+    assert(!ota_abort_valid[7] && ota_abort_expiry_ticks[7]==0 && !fw_info_pending.pending);
+    assert(fw_info_sending_id==MAX_TRACKERS);
     esb_ota_forget_tracker(255);
-    assert(releases==1 && relay_ends==1 && depth==0);
+    assert(resumed_mask==0x7f && relay_ends==1 && depth==0);
     puts("OTA slot forget behavior passed");
 }
 '''

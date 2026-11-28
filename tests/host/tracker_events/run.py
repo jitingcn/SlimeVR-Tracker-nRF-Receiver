@@ -227,6 +227,7 @@ def main():
             'relay_force_entry_allowed', 'tdma_recalculate'))
         membership += ('\n#if defined(CONFIG_RELAY)\n' +
                        function(esb, 'relay_auto_policy_update') +
+                       function(esb, 'relay_query_capture_locked') +
                        function(esb, 'relay_query_begin') + '\n#endif\n')
         lengths = function(esb, 'composite_body_length')
         composite = ('#if !defined(CONFIG_RELAY)\n' +

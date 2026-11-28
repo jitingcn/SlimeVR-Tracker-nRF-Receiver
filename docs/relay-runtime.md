@@ -38,6 +38,13 @@ An OTA STATUS received before that send cannot confirm the BEGIN, advance
 progress, or pull DATA. If BEGIN times out, retry when the tracker has a
 direct connection.
 
+Relay stays suspended during OTA and for the 20 s cooldown after the last
+target leaves. Members captured at suspension keep their relay eligibility
+through the native hold and a bounded wait for re-entry. The lease does not
+refresh reception timestamps and does not override planned sleep, removal,
+or `relay off`. After relay returns, a new observation ends the special lease
+for that member. A member that stays silent loses it after 15 s.
+
 An explicit lower `repair_floor` opts into experimental on-demand repair.
 Its ceiling is the same per-member derived R, and its floor is clamped to
 that ceiling. The queued current/next/next2 budgets remain immutable except

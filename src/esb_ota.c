@@ -278,12 +278,16 @@ static void unsuppress_all_trackers(void)
 	}
 }
 
-static void end_session(void)
+/* Keep the native hold continuous when the last target releases the session. */
+static inline void finish_radio_hold_locked(bool ended)
 {
 #if defined(CONFIG_RELAY)
-	esb_relay_ota_end();
+	if (ended) {
+		esb_relay_ota_end();
+	}
+#else
+	(void)ended;
 #endif
-	unsuppress_all_trackers();
 }
 
 /* ── Session Management ──────────────────────────────────────────── */
@@ -347,9 +351,10 @@ void esb_ota_forget_tracker(uint8_t tracker_id)
 	if (fw_info_sending_id == tracker_id) {
 		fw_info_sending_id = MAX_TRACKERS;
 	}
+	finish_radio_hold_locked(ended);
 	irq_unlock(irq_key);
 	if (ended) {
-		end_session();
+		unsuppress_all_trackers();
 	}
 }
 
@@ -389,11 +394,12 @@ static void cancel_target(uint8_t tracker_id, bool require_participant)
 	queue_abort_locked(tracker_id, now);
 	bool ended = remove_target_locked(tracker_id);
 	k_spin_unlock(&ota_relay_lock, key);
+	finish_radio_hold_locked(ended);
 	irq_unlock(irq_key);
 	esb_send_remote_command(tracker_id, ESB_PONG_FLAG_OTA_ABORT);
 	if (ended) {
 		LOG_INF("OTA: Last target removed, session ended");
-		end_session();
+		unsuppress_all_trackers();
 	}
 }
 
@@ -412,6 +418,7 @@ static void cancel_all_targets(void)
 	}
 	reset_session_locked();
 	k_spin_unlock(&ota_relay_lock, key);
+	finish_radio_hold_locked(ended);
 	irq_unlock(irq_key);
 
 	for (uint8_t i = 0; i < count; i++) {
@@ -419,7 +426,7 @@ static void cancel_all_targets(void)
 	}
 	if (ended) {
 		LOG_INF("OTA: Last target removed, session ended");
-		end_session();
+		unsuppress_all_trackers();
 	}
 }
 
@@ -467,6 +474,7 @@ static void begin_expire_work_handler(struct k_work *work)
 	}
 	uint8_t num_targets = ota_relay.num_targets;
 	k_spin_unlock(&ota_relay_lock, key);
+	finish_radio_hold_locked(ended);
 	for (uint8_t i = 0; i < count; i++) {
 		/* Publish before HID can admit the same ID again. The radio may have
 		 * delivered BEGIN even when the return status was lost: no ABORT. */
@@ -478,7 +486,7 @@ static void begin_expire_work_handler(struct k_work *work)
 		k_work_reschedule(&begin_expire_work, K_TICKS(remaining));
 	}
 	if (ended) {
-		end_session();
+		unsuppress_all_trackers();
 	}
 }
 
@@ -578,11 +586,13 @@ static void begin_target(const uint8_t *data, size_t len)
 
 		/* Keep tombstone and ordinary abort-command clearing IRQ-atomic. */
 		esb_clear_remote_ota_abort(tracker_id);
+#if defined(CONFIG_RELAY)
+		if (first) {
+			esb_relay_ota_suspend(ESB_RELAY_OTA_BEGIN_HOLD_MS);
+		}
+#endif
 		irq_unlock(irq_key);
 		if (first) {
-#if defined(CONFIG_RELAY)
-			esb_relay_ota_suspend(ESB_RELAY_OTA_BEGIN_HOLD_MS);
-#endif
 			esb_auto_loss_invalidate();
 			suppress_non_ota_trackers();
 		}
@@ -946,6 +956,7 @@ void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len, uint3
 		}
 		bool ended = is_terminal && remove_target_locked(tracker_id);
 		k_spin_unlock(&ota_relay_lock, key);
+		finish_radio_hold_locked(ended);
 		irq_unlock(irq_key);
 
 		if (confirmed_type != 0) {
@@ -968,7 +979,7 @@ void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len, uint3
 			LOG_INF("OTA: Tracker %u session ended (status=0x%02X)", tracker_id, status);
 			if (ended) {
 				LOG_INF("OTA: Last target removed, session ended");
-				end_session();
+				unsuppress_all_trackers();
 			}
 		}
 		break;

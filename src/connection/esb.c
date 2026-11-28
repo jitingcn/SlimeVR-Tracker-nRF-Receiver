@@ -362,12 +362,13 @@ static atomic_t tdma_shadow_pending_leave_mask = ATOMIC_INIT(0);
 static atomic_t tdma_shadow_desired_changed_at_ms = ATOMIC_INIT(0);
 
 #if defined(CONFIG_RELAY)
-/* Query suspension protects only the active, unexpired roster captured at
- * delivery. It never changes last_seen or records reception evidence. */
+/* Native radio holds protect only the active, unexpired roster captured
+ * at suspension. Protection never advances last_seen. */
 static uint32_t relay_query_protected_mask;
 static uint32_t relay_query_recovery_started_ms;
 static bool relay_query_recovering;
 static bool relay_query_suspending;
+static bool relay_ota_protecting;
 struct relay_member_diagnostics {
 	uint32_t merge_ms, recalc_ms, merges, recalculations;
 	uint32_t planned_power_down_mask;
@@ -1000,26 +1001,41 @@ static bool relay_query_can_resume(void)
 	uint32_t desired = (uint32_t)atomic_get(&tdma_shadow_desired_mask);
 	uint16_t returning = (uint16_t)(tdma_active_mask & desired);
 	uint32_t roster = relay_user_mode == RELAY_MODE_FORCE ? desired : returning;
-	return relay_coord_requested(&relay_coord, relay_user_mode, returning)
-		&& relay_roster_eligible(roster);
+	if (!relay_roster_eligible(roster)) {
+		return false;
+	}
+	if (relay_ota_protecting) {
+		/* OTA disables the coordinator and clears Auto's current decision. */
+		return relay_user_mode != RELAY_MODE_OFF
+			&& !(relay_coord.native_test_members & returning)
+			&& relay_coord_capable(&relay_coord, returning);
+	}
+	return relay_coord_requested(&relay_coord, relay_user_mode, returning);
 }
 
 /* Caller holds irq_lock. A missed native hold must not pin its roster. */
 static void relay_query_update_locked(void)
 {
-	if (!relay_query_protected_mask && !relay_query_suspending && !relay_query_recovering) {
-		return;
-	}
-	if (!relay_query_can_resume()) {
-		relay_query_protected_mask = 0;
-		relay_query_recovering = false;
-		relay_query_suspending = false;
+	if (!relay_query_suspending && !relay_query_recovering) {
 		return;
 	}
 	int64_t now = k_uptime_get();
-	bool native_exit_pending = tdma_staged.valid && !tdma_staged.p.profile;
-	if (relay_query_suspending && now >= relay_query_until && relay_profile && !native_exit_pending) {
+	int64_t hold_until = MAX(relay_query_until, relay_ota_hold_until);
+	bool held = now < relay_query_until || (relay_ota_protecting && esb_relay_ota_held_locked(now));
+	/* Allow Auto to reassess native links and stage a return, even if it
+	 * ultimately cannot re-enter. Recovery after activation is separate. */
+	if (!relay_query_can_resume() || (relay_ota_protecting && !held &&
+	    now >= hold_until + TDMA_SHADOW_LEAVE_GRACE_MS + RELAY_LAYOUT_ACTIVATION_MS)) {
+		relay_query_protected_mask = 0;
+		relay_query_recovering = false;
 		relay_query_suspending = false;
+		relay_ota_protecting = false;
+		return;
+	}
+	bool native_exit_pending = tdma_staged.valid && !tdma_staged.p.profile;
+	if (relay_query_suspending && !held && relay_profile && !native_exit_pending) {
+		relay_query_suspending = false;
+		relay_ota_protecting = false;
 		relay_query_recovering = relay_query_protected_mask != 0;
 		relay_query_recovery_started_ms = (uint32_t)now;
 	}
@@ -1031,30 +1047,25 @@ static void relay_query_update_locked(void)
 	}
 }
 
-static void relay_query_begin(void)
+static void relay_query_capture_locked(int64_t now)
 {
-	unsigned int key = irq_lock();
-	relay_query_protected_mask &= ~relay_member_diag.planned_power_down_mask;
-	relay_query_update_locked();
-	int64_t now = k_uptime_get();
 	uint8_t count = MIN(stored_trackers, MAX_TRACKERS);
 	uint32_t stored_mask = count ? BIT(count) - 1U : 0;
-	uint32_t roster = tdma_active_mask & stored_mask
+	uint32_t roster = tdma_active_mask & stored_mask & ~tdma_staged.revoked_mask
 		& (uint32_t)atomic_get(&tdma_shadow_desired_mask)
 		& (uint32_t)atomic_get(&tdma_shadow_live_evidence_mask)
 		& ~relay_member_diag.planned_power_down_mask;
-
 
 	if (!relay_query_can_resume()) {
 		relay_query_protected_mask = 0;
 		relay_query_recovering = false;
 		relay_query_suspending = false;
+		relay_ota_protecting = false;
 	} else {
 		relay_query_protected_mask &= roster;
 		/* Capture the roster only at the start of a suspension. In particular,
 		 * a forgotten/reused slot cannot inherit an old published active bit. */
-		if (!relay_query_suspending
-		    && (relay_profile || (tdma_staged.valid && tdma_staged.p.profile))) {
+		if (!relay_query_suspending && esb_relay_profile_active_locked()) {
 			relay_query_suspending = true;
 			for (uint8_t i = 0; i < count; i++) {
 				uint32_t bit = BIT(i);
@@ -1069,6 +1080,14 @@ static void relay_query_begin(void)
 		 * receiver is already in native mode or recovering after re-entry. */
 		relay_query_recovering = false;
 	}
+}
+
+static void relay_query_begin(void)
+{
+	unsigned int key = irq_lock();
+	relay_query_update_locked();
+	int64_t now = k_uptime_get();
+	relay_query_capture_locked(now);
 	relay_query_until = now + 15000;
 	irq_unlock(key);
 }
@@ -1258,8 +1277,9 @@ static void tdma_apply_locked(const struct tdma_publication *p, int64_t now)
 	relay_applied_generation = p->settings_generation;
 	relay_query_protected_mask &= p->new_mask;
 	if (relay_query_suspending && !relay_profile && p->profile
-	    && now >= relay_query_until && relay_query_can_resume()) {
+	    && now >= relay_query_until && !esb_relay_ota_held_locked(now) && relay_query_can_resume()) {
 		relay_query_suspending = false;
+		relay_ota_protecting = false;
 		if (relay_query_protected_mask) {
 			/* Start the bounded recovery interval only at actual re-entry. */
 			relay_query_recovery_started_ms = (uint32_t)now;
@@ -2667,6 +2687,7 @@ static void relay_auto_policy_update(uint16_t members, uint32_t planned_power_do
 		relay_query_protected_mask = 0;
 		relay_query_recovering = false;
 		relay_query_suspending = false;
+		relay_ota_protecting = false;
 	}
 }
 
@@ -2769,6 +2790,8 @@ static void esb_stats_thread(void)
 			}
 			bool was_engaged = relay_coord.auto_engaged;
 			if (ota_held) {
+				relay_member_diag.planned_power_down_mask = planned_power_down & tdma_active_mask;
+				relay_query_protected_mask &= ~relay_member_diag.planned_power_down_mask;
 				relay_coord_fence_native(&relay_coord, relay_now_ms);
 			} else {
 				(void)relay_coord_tick(&relay_coord, (uint16_t)tdma_active_mask, relay_now_ms);
@@ -6898,6 +6921,7 @@ void esb_relay_set_mode(enum relay_mode mode)
 		relay_query_protected_mask = 0;
 		relay_query_recovering = false;
 		relay_query_suspending = false;
+		relay_ota_protecting = false;
 	}
 	irq_unlock(key);
 	if (changed) {
@@ -6920,15 +6944,15 @@ void esb_relay_ota_suspend(uint32_t hold_ms)
 	if (deadline > relay_ota_hold_until) {
 		relay_ota_hold_until = deadline;
 	}
+	relay_query_update_locked();
+	if (relay_query_suspending || esb_relay_profile_active_locked()) {
+		relay_ota_protecting = true;
+		relay_query_capture_locked(now);
+	}
 	if (relay_coord.enabled) {
 		relay_coord_set_enabled(&relay_coord, false);
 	}
 	relay_coord_fence_native(&relay_coord, (uint32_t)now);
-	if (!relay_query_can_resume()) {
-		relay_query_protected_mask = 0;
-		relay_query_recovering = false;
-		relay_query_suspending = false;
-	}
 	irq_unlock(key);
 	if (wake) {
 		k_sem_give(&tdma_membership_wake);

@@ -30,6 +30,9 @@ def relay_declarations(esb, member_diagnostics=True):
                        esb, re.MULTILINE)
     if len(state) != 8:
         raise ValueError(f"relay state declarations changed: {state}")
+    ota_lease = re.search(r"^static bool relay_ota_protecting;", esb, re.M)
+    if ota_lease:
+        state.append(ota_lease.group())
     stats = re.search(r"^static struct \{\n\tuint32_t arrivals;.*?\} relay_rx_stats;", esb,
                       re.MULTILINE | re.DOTALL)
     if not stats:
@@ -93,8 +96,14 @@ def relay_query_helpers(esb, membership=False):
         state.extend(_function(esb, name) for name in RELAY_ADMISSION)
         if "static bool relay_ping_capable(" in esb:
             state.append(_function(esb, "relay_ping_capable"))
+    if "static void relay_query_capture_locked(" in esb:
+        state.append("static inline bool esb_relay_ota_held_locked(int64_t now);" if membership
+                     else _function(esb, "esb_relay_ota_held_locked"))
+        capture = [_function(esb, "relay_query_capture_locked")]
+    else:
+        capture = []
     return "\n".join((*state, _function(esb, "relay_query_can_resume"),
-                      _function(esb, "relay_query_update_locked"),
+                      _function(esb, "relay_query_update_locked"), *capture,
                       _function(esb, "relay_query_begin"), ""))
 
 

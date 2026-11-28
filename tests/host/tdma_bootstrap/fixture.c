@@ -208,6 +208,7 @@ static void reset_fixture(uint8_t count, uint64_t time)
     atomic_set(&tdma_shadow_desired_changed_at_ms, 0);
     relay_query_until = 0; relay_ota_hold_until = 0; relay_query_protected_mask = 0;
     relay_query_recovery_started_ms = 0; relay_query_recovering = relay_query_suspending = false;
+    relay_ota_protecting = false;
     tdma_membership_wake.count = wake_signals = 0;
     sync_hook = NULL; mutex_hook = NULL;
     loss_invalidations = membership_notifications = effective_updates = 0;
@@ -2321,6 +2322,80 @@ static void ota_auto_disables_and_restores_relay(void)
 	puts("PASS ota relay auto-disable: exits profile 1, holds across cooldown, and restores prior mode");
 }
 
+static void ota_membership_survives_native_hold(bool after_query)
+{
+	query_case_setup(0, true);
+	esb_relay_set_mode(RELAY_MODE_FORCE);
+	now_ms = 6000;
+	if (after_query) {
+		query_case_begin(0);
+	}
+	uint32_t last_seen = atomic_get(&tdma_shadow_last_seen_ms[2]);
+	tracker_ota = true;
+	esb_relay_ota_suspend(ESB_RELAY_OTA_BEGIN_HOLD_MS);
+	service();
+	assert((relay_query_protected_mask & BIT(2)) && !relay_coord.enabled);
+	query_case_live_until(now_ms + 60000);
+	assert(!relay_profile && tdma_active_mask == 7 && relay_query_suspending);
+	assert((uint32_t)atomic_get(&tdma_shadow_last_seen_ms[2]) == last_seen);
+
+	tracker_ota = false;
+	esb_relay_ota_end();
+	query_case_live_until(relay_ota_hold_until);
+	assert(!relay_profile && relay_query_suspending);
+	relay_coord_set_enabled(&relay_coord, true);
+	service();
+	assert(tdma_staged.valid && tdma_staged.p.profile && tdma_staged.p.new_mask == 7);
+	query_case_live_until(now_ms + RELAY_LAYOUT_ACTIVATION_MS - 1);
+	assert(!relay_profile && relay_query_suspending && !relay_query_recovering);
+	query_case_live_until(now_ms + 2);
+	assert(relay_profile && tdma_active_mask == 7 && relay_query_recovering);
+	assert((uint32_t)atomic_get(&tdma_shadow_last_seen_ms[2]) == last_seen);
+
+	query_case_live_until(relay_query_recovery_started_ms + TDMA_SHADOW_LEAVE_GRACE_MS - 1);
+	assert(atomic_get(&tdma_shadow_desired_mask) & BIT(2));
+	query_case_live_until(now_ms + 1);
+	assert(!(atomic_get(&tdma_shadow_desired_mask) & BIT(2)));
+}
+
+static void ota_membership_release(void)
+{
+	for (unsigned reason = 0; reason < 3; reason++) {
+		query_case_setup(0, true);
+		now_ms = 6000;
+		tracker_ota = true;
+		esb_relay_ota_suspend(ESB_RELAY_OTA_BEGIN_HOLD_MS);
+		service();
+		query_case_live_until(23000);
+		assert(relay_query_protected_mask & BIT(2));
+		if (reason == 0) {
+			esb_relay_set_mode(RELAY_MODE_OFF);
+			service();
+		} else if (reason == 1) {
+			host_forget_id(2);
+		} else {
+			tracker_ota = false;
+			esb_relay_ota_end();
+			uint64_t deadline = relay_ota_hold_until + TDMA_SHADOW_LEAVE_GRACE_MS
+				+ RELAY_LAYOUT_ACTIVATION_MS;
+			query_case_live_until(deadline - 1);
+			assert(atomic_get(&tdma_shadow_desired_mask) & BIT(2));
+			query_case_live_until(deadline);
+		}
+		assert(!(relay_query_protected_mask & BIT(2)));
+		assert(!(atomic_get(&tdma_shadow_desired_mask) & BIT(2)));
+		tracker_ota = false;
+	}
+}
+
+static void ota_membership_cases(void)
+{
+	ota_auto_disables_and_restores_relay();
+	ota_membership_survives_native_hold(false);
+	ota_membership_survives_native_hold(true);
+	ota_membership_release();
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2) {
@@ -2331,6 +2406,10 @@ int main(int argc, char **argv)
         }
         if (!strcmp(argv[1], "relay-exit-pairing")) {
             relay_exit_pairing_changes();
+            return 0;
+        }
+        if (!strcmp(argv[1], "ota-membership")) {
+            ota_membership_cases();
             return 0;
         }
         assert(!strcmp(argv[1], "owner-store-lock-delay"));
@@ -2358,7 +2437,7 @@ int main(int argc, char **argv)
 	permission_off_keeps_control_through_exit();
 	relay_off_and_pairing_keep_b();
 	query_info_holds_profile0();
-	ota_auto_disables_and_restores_relay();
+	ota_membership_cases();
 	runtime_settings_publication();
 	member_cap_owner_blocks();
 	member_cap_native_auto();
