@@ -163,6 +163,60 @@ static void test_fast_repair(void)
 	relay_profile = 0;
 }
 
+static void test_repair_batch(void)
+{
+	reset_state();
+	relay_profile = 0;
+	struct esb_payload normal, composite = {
+		.length = 7, .pipe = 4, .rssi = 40,
+		.data = {ESB_COMPOSITE_TYPE, 3, 1, 3, 0x30, 0x31, 5},
+	};
+	make_normal(&normal, 1, 2, 5, 60);
+	esb_receive_normal(&normal, 0, false);
+	esb_receive_composite(&composite, 0);
+	CHECK(hid_count == 2);
+	struct hid_record direct[] = {hid_out[0], hid_out[1]};
+
+	reset_state();
+	relay_profile = RELAY_PROFILE_120HZ;
+	relay_origin = relay_start_anchor = 1000;
+	relay_frame_anchor = 0;
+	relay_session = 42;
+	relay_grants = (struct relay_control){
+		.frame = 10, .session = 42, .epoch = 7, .repair_count = 1,
+		.grants = {{.owner = 0, .children = BIT(2) | BIT(3)}},
+		.missing = {BIT(2) | BIT(3)},
+	};
+	struct relay_repair repair = {
+		.helper = 0, .epoch = 7, .session = 42, .count = 2,
+		.records = {
+			{.capture_frame = 10, .source = {normal.data, normal.length, 60}},
+			{.capture_frame = 10, .source = {composite.data, 5, 40}},
+		},
+	};
+	struct esb_payload packet = {.pipe = 1, .rssi = 50};
+	uint32_t start = relay_frame_start(relay_origin, 10) + RELAY_REPAIR_START + RELAY_TX_OFFSET;
+	packet.length = relay_repair_encode(packet.data, &repair);
+	esb_receive_repair(&packet, start + RELAY_AIR_TICKS(packet.length));
+	CHECK(relay_rx_stats.repair.record == 1);
+	CHECK(hid_count == 0 && shadow_seen == 0 && relay_rx_stats.arrivals == 0);
+	CHECK(!relay_coord_was_published(&relay_coord, 2, 10));
+	CHECK(!relay_coord_was_published(&relay_coord, 3, 10));
+
+	repair.records[1].source.length = composite.length;
+	packet.length = relay_repair_encode(packet.data, &repair);
+	esb_receive_repair(&packet, start + RELAY_AIR_TICKS(packet.length));
+	CHECK(hid_count == 2 && shadow_seen == (BIT(2) | BIT(3)));
+	CHECK(!memcmp(hid_out[0].pkt, direct[0].pkt, sizeof(direct[0].pkt)));
+	CHECK(!memcmp(hid_out[1].pkt, direct[1].pkt, sizeof(direct[1].pkt)));
+	CHECK(hid_out[0].rssi == 60 && hid_out[1].rssi == 50);
+	CHECK(tracker_slots[2].stats.total_received == 1 && tracker_slots[3].stats.total_received == 1);
+	CHECK(tracker_slots[2].stats.packets_in_last_second == 1);
+	CHECK(tracker_slots[3].stats.packets_in_last_second == 1);
+	CHECK(relay_rx_stats.arrivals == 2 && relay_rx_stats.repair_accepted == 2);
+	relay_profile = 0;
+}
+
 /* Host loss totals: frames skipped on the private path count like skipped
  * native sequence numbers, so status packets report the same loss. */
 static void test_private_host_stats(void)
@@ -240,28 +294,29 @@ static void test_composite_validation(void)
 {
 	struct composite_result d;
 	struct esb_payload p = {.length=5, .data={ESB_COMPOSITE_TYPE, 2, 0, 0, 1}};
-	CHECK(!composite_validate(&p, &d));
+	CHECK(!composite_validate(p.data, p.length, &d));
 	p.data[2]=1; p.data[3]=1; /* known body truncated */
-	CHECK(!composite_validate(&p, &d));
+	CHECK(!composite_validate(p.data, p.length, &d));
 	p.data[3]=0xee; /* accepted unknown legacy tail, no business prefix */
-	CHECK(composite_validate(&p, &d) && !d.business);
+	CHECK(composite_validate(p.data, p.length, &d) && d.business_count == 0);
 	p.length=19; p.data[3]=1; /* complete known pose prefix */
-	CHECK(composite_validate(&p, &d) && d.business);
+	CHECK(composite_validate(p.data, p.length, &d) && d.business_count == 1);
 	p.data[2]=2; p.length=20; p.data[18]=0xee;
-	CHECK(composite_validate(&p, &d) && d.business);
+	CHECK(composite_validate(p.data, p.length, &d) && d.business_count == 1);
 	p.data[18]=TRACKER_EVENT_ESB_TYPE;
-	CHECK(!composite_validate(&p, &d));
+	CHECK(!composite_validate(p.data, p.length, &d));
 	uint8_t event[TRACKER_EVENT_ESB_LEN];
 	struct tracker_event e={.tracker_id=2,.nonce=1,.operation_id=1,.kind=1,.event=CAL_EVENT_BEGIN};
 	CHECK(tracker_event_encode(event,&e));
 	p=(struct esb_payload){.length=20,.data={ESB_COMPOSITE_TYPE,2,1,TRACKER_EVENT_ESB_TYPE}};
 	memcpy(p.data+4,event+2,TRACKER_EVENT_BODY_LEN);
-	CHECK(composite_validate(&p,&d) && !d.business && d.event_pos==4);
+	CHECK(composite_validate(p.data, p.length, &d) && d.business_count == 0 && d.event_pos == 4);
 	p=(struct esb_payload){.length=35,.data={ESB_COMPOSITE_TYPE,2,2,1}};
 	p.data[18]=TRACKER_EVENT_ESB_TYPE;
 	memcpy(p.data+19,event+2,TRACKER_EVENT_BODY_LEN);
-	CHECK(composite_validate(&p,&d) && d.business && d.event_pos==19);
-	p.data[19]=0; CHECK(!composite_validate(&p,&d));
+	CHECK(composite_validate(p.data, p.length, &d) && d.business_count == 1 && d.event_pos == 19);
+	p.data[19] = 0;
+	CHECK(!composite_validate(p.data, p.length, &d));
 }
 
 static void test_layout_frame_anchor(void)
@@ -286,6 +341,7 @@ int main(void)
 	test_normal_stats();
 	test_composite_validation();
 	test_fast_repair();
+	test_repair_batch();
 	test_private_host_stats();
 	test_peer_report();
 	test_layout_frame_anchor();

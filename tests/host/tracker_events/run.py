@@ -229,15 +229,16 @@ def main():
                        function(esb, 'relay_auto_policy_update') +
                        function(esb, 'relay_query_begin') + '\n#endif\n')
         lengths = function(esb, 'composite_body_length')
-        composite = extract_block(esb, r'^struct composite_result\s*\{', True) + '\n' + '\n'.join(function(esb, n) for n in ('composite_validate', 'esb_execute_composite', 'esb_receive_composite'))
+        composite = ('#if !defined(CONFIG_RELAY)\n' +
+                     function(native, 'esb_forward_tracker_packet') + '\n#endif\n' +
+                     extract_block(esb_source, r'^struct composite_result\s*\{', True) + '\n' +
+                     '\n'.join(function(esb_source, name) for name in (
+                         'composite_validate', 'esb_execute_composite', 'esb_receive_composite')))
         native_membership = '\n'.join(function(native, name) for name in (
             'tdma_loss_reset_windows', 'tdma_pack_config', 'tdma_shadow_observe',
             'tdma_shadow_forget_tracker', 'tdma_shadow_merge_locked', 'tdma_slot_ticks_for',
             'tdma_recalculate'))
         membership = '#if defined(CONFIG_RELAY)\n' + membership + '\n#else\n' + native_membership + '\n#endif\n'
-        composite = ('#if defined(CONFIG_RELAY)\n' + composite + '\n#else\n' +
-                     function(native, 'esb_forward_tracker_packet') +
-                     function(native, 'esb_receive_composite') + '\n#endif\n')
         clear = function(esb_source, 'esb_clear')
         if 'tdma_revoke_pairings(' in clear:
             clear = ('#if defined(CONFIG_RELAY)\n' +

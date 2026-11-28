@@ -4188,11 +4188,7 @@ K_MSGQ_DEFINE(relay_learning_queue, sizeof(struct relay_learning_record), 16, 4)
 static uint32_t relay_learning_overflow;
 
 static void relay_learning_apply(const struct relay_learning_record *r)
-#else
-static void esb_receive_composite(const struct esb_payload *payload, uint32_t event_ticks)
-#endif
 {
-#if defined(CONFIG_RELAY)
 	unsigned key = irq_lock();
 	uint8_t helper = r->helper;
 	if (r->session == relay_session && r->epoch == relay_epoch &&
@@ -4208,22 +4204,10 @@ static void esb_receive_composite(const struct esb_payload *payload, uint32_t ev
 				relay_coord_capture(&relay_coord, helper, e->child, e->rssi, r->now);
 			}
 		}
-#else
-	/* Composite packet (type ESB_COMPOSITE_TYPE): variable length.
-	 * Format: [ESB_COMPOSITE_TYPE][tracker_id][sub_count][sub_type0][sub_data0...]...[sequence]
-	 * Each sub-packet: 1 byte type + variable data.
-	 */
-	if (payload->length < 5 || payload->data[0] != ESB_COMPOSITE_TYPE) {
-		LOG_ERR("Wrong packet length: %d", payload->length);
-		return;
-#endif
 	}
-#if defined(CONFIG_RELAY)
 	irq_unlock(key);
 }
-#endif
 
-#if defined(CONFIG_RELAY)
 static void relay_learning_submit(const struct relay_learning_record *r)
 {
 	if (k_msgq_put(&relay_learning_queue, r, K_NO_WAIT)) {
@@ -4364,128 +4348,89 @@ static void relay_hid_thread(void)
 	}
 }
 K_THREAD_DEFINE(relay_hid_thread_id, 768, relay_hid_thread, NULL, NULL, NULL, 3, 0, 0);
+#endif
 
 struct composite_result {
-	uint8_t sub_count;
-	int event_pos;
-	bool business;
+	uint8_t business_count;
+	uint8_t event_pos;
 };
 
-/* Full validation is deliberately distinct from conservative early receipts. */
-static bool composite_validate(const struct esb_payload *payload, struct composite_result *out)
+/* [type][tracker_id][sub_count][type + body]...[sequence].
+ * Unknown legacy types end the known prefix. A reachable event must be last. */
+static bool composite_validate(const uint8_t *data, uint8_t length, struct composite_result *out)
 {
-	if (payload->length < 5 || payload->data[0] != ESB_COMPOSITE_TYPE) return false;
-#endif
-	uint8_t tracker_id = payload->data[1];
-	uint8_t sub_count = payload->data[2];
-#if defined(CONFIG_RELAY)
-	bool business = false;
-#else
-
-	if (tracker_id >= stored_trackers || tracker_id >= MAX_TRACKERS) {
-		return;
+	if (length < 5) {
+		LOG_ERR("Wrong packet length: %d", length);
+		return false;
+	}
+	uint8_t sub_count = data[2];
+	if (!sub_count) {
+		return false;
 	}
 
-#endif
-	/* Validate known records before side effects. Unknown legacy tails
-	 * stop parsing, preserving the known prefix and pose accounting.
-	 * A reachable E0 must still be a valid, exact final record. */
+	*out = (struct composite_result){0};
 	int scan = 3;
-	int event_pos = 0;
-	int frame_end = payload->length - 1;
-	bool valid = sub_count != 0;
-	bool unknown_tail = false;
-	for (int i = 0; valid && i < sub_count; i++) {
+	int frame_end = length - 1;
+	for (unsigned i = 0; i < sub_count; i++) {
 		if (scan >= frame_end) {
-			valid = false;
-			break;
+			return false;
 		}
-		uint8_t type = payload->data[scan++];
+		uint8_t type = data[scan++];
 		int body_len = composite_body_length(type);
 		if (body_len < 0) {
-			unknown_tail = true;
-			break;
+			return true;
 		}
 		if (scan + body_len > frame_end) {
-			valid = false;
-			break;
+			return false;
 		}
 		if (type == TRACKER_EVENT_ESB_TYPE) {
 			struct tracker_event decoded;
-			valid = i == sub_count - 1
-				&& tracker_event_decode_body(tracker_id, &payload->data[scan],
-				                            body_len, &decoded);
-			event_pos = scan;
+			if (i != sub_count - 1U ||
+			    !tracker_event_decode_body(data[1], &data[scan], body_len, &decoded)) {
+				return false;
+			}
+			out->event_pos = scan;
+		} else {
+			out->business_count++;
 		}
-#if defined(CONFIG_RELAY)
-		if (type != TRACKER_EVENT_ESB_TYPE) business = true;
-#endif
 		scan += body_len;
 	}
-	if (!valid || (!unknown_tail && scan != frame_end)) {
-#if defined(CONFIG_RELAY)
-		return false;
-	}
-	*out = (struct composite_result){sub_count, event_pos, business};
-	return true;
+	return scan == frame_end;
 }
 
-static void esb_execute_composite(struct esb_payload *payload, uint32_t event_ticks, bool relayed,
+static void esb_execute_composite(const struct esb_payload *payload, uint32_t event_ticks, bool relayed,
                                   const struct composite_result *validated)
 {
-	/* Composite packet (type ESB_COMPOSITE_TYPE): variable length.
-	 * Format: [ESB_COMPOSITE_TYPE][tracker_id][sub_count][sub_type0][sub_data0...]...[sequence]
-	 * Each sub-packet: 1 byte type + variable data.
-	 */
 	/* Callers pass only frames that composite_validate accepted. */
-	if (payload->length < 5 || payload->data[0] != ESB_COMPOSITE_TYPE) {
-#endif
-		return;
-	}
-#if defined(CONFIG_RELAY)
-
 	uint8_t tracker_id = payload->data[1];
-	uint8_t sub_count = validated->sub_count;
-
-	if (tracker_id >= stored_trackers || tracker_id >= MAX_TRACKERS) {
-		return;
-	}
-	if (!relayed && relay_block_drop(tracker_id, payload->data[payload->length - 1])) {
-		return;
-	}
-
-	int event_pos = validated->event_pos;
-#endif
-	if (event_pos != 0) {
+	if (validated->event_pos != 0) {
 		uint8_t event_packet[TRACKER_EVENT_ESB_LEN] = {
 			TRACKER_EVENT_ESB_TYPE, tracker_id
 		};
-		memcpy(&event_packet[2], &payload->data[event_pos], TRACKER_EVENT_BODY_LEN);
+		memcpy(&event_packet[2], &payload->data[validated->event_pos], TRACKER_EVENT_BODY_LEN);
 		tracker_events_receive(event_packet, sizeof(event_packet), k_uptime_get_32());
 		/* Event retries have their own sequence and are not pose evidence. */
-		if (--sub_count == 0) {
+		if (!validated->business_count) {
 			return;
 		}
 	}
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
-#if defined(CONFIG_RELAY)
 	if (!relayed) {
 		tdma_check_slot(tracker_id, event_ticks, payload->rssi);
 	}
 #else
-	tdma_check_slot(tracker_id, event_ticks, payload->rssi);
-#endif
-#else
 	ARG_UNUSED(event_ticks);
 #endif
 
-	LOG_DBG("Received composite packet from tracker %d with %d sub-packets", tracker_id, sub_count);
+	LOG_DBG("Received composite packet from tracker %d with %d sub-packets",
+		tracker_id, payload->data[2] - (validated->event_pos != 0));
 
 	/* Sequence byte is at the very end of the composite packet */
 	uint8_t received_sequence = payload->data[payload->length - 1];
 #if defined(CONFIG_RELAY)
 	int seq_result = relay_sequence_check(tracker_id, received_sequence, relayed, (uint8_t)payload->rssi);
 #else
+	ARG_UNUSED(relayed);
 	int seq_result = check_packet_sequence(tracker_id, received_sequence);
 #endif
 	if (payload->pipe == 1 + (tracker_id % 7)) {
@@ -4514,15 +4459,10 @@ static void esb_execute_composite(struct esb_payload *payload, uint32_t event_ti
 
 	/* Parse sub-packets and reconstruct standard 16-byte packets */
 	int pos = 3;                     /* skip header: type, id, sub_count */
-	int end = payload->length - 1; /* exclude sequence byte */
 
-	for (int i = 0; i < sub_count && pos < end; i++) {
+	for (unsigned i = 0; i < validated->business_count; i++) {
 		uint8_t sub_type = payload->data[pos++];
 		int sub_len = composite_body_length(sub_type);
-
-		if (sub_len < 0 || pos + sub_len > end) {
-			break;
-		}
 
 		/* Reconstruct a standard 16-byte packet */
 		uint8_t pkt[16] = {0};
@@ -4542,19 +4482,25 @@ static void esb_execute_composite(struct esb_payload *payload, uint32_t event_ti
 	}
 }
 
-#if defined(CONFIG_RELAY)
-static void esb_receive_composite(struct esb_payload *payload, uint32_t event_ticks, bool relayed)
+static void esb_receive_composite(const struct esb_payload *payload, uint32_t event_ticks)
 {
-	if (payload->length < 5 || payload->data[0] != ESB_COMPOSITE_TYPE) {
-		LOG_ERR("Wrong packet length: %d", payload->length);
+	struct composite_result validated;
+	if (!composite_validate(payload->data, payload->length, &validated)) {
 		return;
 	}
-	struct composite_result validated;
-	if (composite_validate(payload, &validated)) {
-		esb_execute_composite(payload, event_ticks, relayed, &validated);
+	uint8_t tracker_id = payload->data[1];
+	if (tracker_id >= stored_trackers || tracker_id >= MAX_TRACKERS) {
+		return;
 	}
+#if defined(CONFIG_RELAY)
+	if (relay_block_drop(tracker_id, payload->data[payload->length - 1])) {
+		return;
+	}
+#endif
+	esb_execute_composite(payload, event_ticks, false, &validated);
 }
 
+#if defined(CONFIG_RELAY)
 /* One 17-byte pose frame, received directly or extracted from a granted repair.
  * Relayed frames skip the slot-timing diagnostic (they arrive in the head's
  * slot) and are otherwise processed exactly like direct ones, so HID output
@@ -4663,16 +4609,14 @@ static void esb_receive_repair(const struct esb_payload *payload, uint32_t event
 	relay_rx_stats.records += repair.count;
 	struct composite_result validated[RELAY_MAX_CHILDREN];
 	for (unsigned i = 0; i < repair.count; i++) {
-		struct relay_repair_record *r = &repair.records[i];
+		const struct relay_repair_record *r = &repair.records[i];
 		uint8_t child = r->source.frame[1];
 		uint16_t age = (uint16_t)(frame - r->capture_frame);
-		if (r->source.frame[0] == RELAY_COMPOSITE_TYPE) {
-			struct esb_payload part = {.length = r->source.length};
-			memcpy(part.data, r->source.frame, part.length);
-			if (!composite_validate(&part, &validated[i]) || !validated[i].business) {
-				relay_rx_stats.repair.record++;
-				return;
-			}
+		if (r->source.frame[0] == RELAY_COMPOSITE_TYPE &&
+		    (!composite_validate(r->source.frame, r->source.length, &validated[i]) ||
+		     !validated[i].business_count)) {
+			relay_rx_stats.repair.record++;
+			return;
 		}
 		if ((unsigned)child >= RC_MAX || child >= stored_trackers || age >= relay_control_cache_frames(&relay_grants)
 			|| !(relay_grants.grants[slot].children & BIT(child))
@@ -4686,7 +4630,7 @@ static void esb_receive_repair(const struct esb_payload *payload, uint32_t event
 #endif
 
 	for (unsigned i = 0; i < repair.count; i++) {
-		struct relay_repair_record *r = &repair.records[i];
+		const struct relay_repair_record *r = &repair.records[i];
 		uint8_t child = r->source.frame[1];
 		uint32_t captured = frame - (uint16_t)(frame - r->capture_frame);
 		relay_rx_stats.arrivals++;
@@ -4826,11 +4770,7 @@ static void event_handler(struct esb_evt const *event)
 			}
 #endif
 			if (!discovery && rx_payload.data[0] == ESB_COMPOSITE_TYPE) {
-#if defined(CONFIG_RELAY)
-				esb_receive_composite(&rx_payload, current_rx_ticks, false);
-#else
 				esb_receive_composite(&rx_payload, current_rx_ticks);
-#endif
 				continue;
 			}
 			switch (rx_payload.length) {

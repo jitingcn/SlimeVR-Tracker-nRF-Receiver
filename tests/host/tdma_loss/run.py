@@ -188,12 +188,11 @@ static bool normal_admit(uint8_t tracker_id, struct esb_payload payload) {
         end = source.index('if (seq_result == 3', start)
         admission = ('\nstatic bool normal_admit(uint8_t tracker_id, struct esb_payload rx_payload) {\n'
                      'do {\n' + source[start:end] + 'return true;\n} while (0);\nreturn false;\n}\n')
-    composite_args = '&payload, 0, false' if relay else '&payload, 0'
     admission += '''
 static bool composite_admit(uint8_t tracker_id, struct esb_payload payload) {
     unsigned before = fixture_pose_count;
     payload.data[1] = tracker_id;
-    esb_receive_composite(''' + composite_args + ''');
+    esb_receive_composite(&payload, 0);
     return fixture_pose_count != before;
 }
 static void restart_ping(uint8_t tracker_id) {
@@ -235,10 +234,10 @@ static void restart_ping(uint8_t tracker_id) {
         function(source, 'esb_receive_ping'),
         relay_query_helpers(source, membership=True) if relay else '',
         function(source, 'relay_auto_ladder_paused') if relay else '',
-        extract_block(source, r'^struct composite_result\s*\{', True) if relay else '',
-        function(source, 'composite_validate') if relay else '',
-        function(source, 'esb_execute_composite') if relay else '',
         function(source, 'esb_forward_tracker_packet', optional=True) if not relay else '',
+        extract_block(source, r'^struct composite_result\s*\{', True),
+        function(source, 'composite_validate'),
+        function(source, 'esb_execute_composite'),
         function(source, 'esb_receive_composite'),
         function(source, 'esb_receive_normal', optional=True),
         staging_helpers(source, recalc=True) if relay else '',

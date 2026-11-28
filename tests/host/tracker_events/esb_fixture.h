@@ -93,11 +93,7 @@ static bool hid_write_packet_n(const uint8_t *packet, uint8_t rssi) {
 #undef tracker_events_pairing_cleanup
 
 static void receive_composite(void) {
-#if defined(CONFIG_RELAY)
-    esb_receive_composite(&rx_payload, current_rx_ticks, false);
-#else
     esb_receive_composite(&rx_payload, current_rx_ticks);
-#endif
 }
 
 static void composite(void) {
