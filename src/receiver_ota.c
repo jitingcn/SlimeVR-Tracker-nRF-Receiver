@@ -131,6 +131,11 @@ static bool writer_created;
 
 /* ── Bootloader settings (Adafruit UF2 bootloader) ───────────────── */
 
+#define RCV_OTA_NEEDS_BL_SETTINGS \
+	((CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER) && !CONFIG_BOOTLOADER_MCUBOOT)
+
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE && RCV_OTA_NEEDS_BL_SETTINGS
+
 #define BANK_VALID_APP      0x01
 #define BANK_INVALID_APP    0xFF
 
@@ -145,6 +150,9 @@ struct bootloader_settings {
 	uint32_t app_image_size;
 	uint32_t sd_image_start;
 } __attribute__((packed));
+
+static struct bootloader_settings prepared_bl_settings;
+#endif
 
 /* ── OTA State ───────────────────────────────────────────────────── */
 
@@ -183,10 +191,6 @@ static struct {
 
 #if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 static const struct device *flash_dev;
-
-/* Prepared bootloader settings */
-static struct bootloader_settings prepared_bl_settings;
-static bool bl_settings_prepared;
 #endif
 
 /* ── Forward declarations ────────────────────────────────────────── */
@@ -621,8 +625,6 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	LOG_INF("RCV OTA: staging at 0x%05X (%u pages)", staging_base, image_pages);
 #endif
 
-	bl_settings_prepared = false;
-
 	/* Start background flash writer thread */
 	rcv_ota_start_writer();
 
@@ -805,7 +807,7 @@ static void rcv_ota_handle_activate(void)
 		rcv_ota.error_code = OTA_STATUS_ERROR;
 		rcv_ota_send_status();
 	}
-	/* Writer thread will do CRC16 + flash copy + reset */
+	/* Writer thread will activate the verified image and reset. */
 }
 
 /* ── ABORT ────────────────────────────────────────────────────────── */
@@ -818,7 +820,6 @@ static void rcv_ota_handle_abort(void)
 		return;
 	}
 	memset(&rcv_ota, 0, sizeof(rcv_ota));
-	bl_settings_prepared = false;
 }
 
 /* ── Flash helpers ───────────────────────────────────────────────── */
@@ -951,8 +952,11 @@ static void rcv_ota_do_verify(void)
 		return;
 	}
 
-	/* Compute CRC32 over staging area */
+	/* Both checksums cover the same staged image bytes. */
 	uint32_t crc = 0;
+#if RCV_OTA_NEEDS_BL_SETTINGS
+	uint16_t crc16 = 0xFFFF;
+#endif
 	uint8_t buf[256];
 	uint32_t addr = rcv_ota.staging_base;
 	uint32_t remaining = rcv_ota.image_size;
@@ -968,6 +972,16 @@ static void rcv_ota_do_verify(void)
 			return;
 		}
 		crc = crc32_ieee_update(crc, buf, chunk);
+#if RCV_OTA_NEEDS_BL_SETTINGS
+		/* Nordic SDK CRC-16 used by the nRF5 and Adafruit UF2 bootloaders. */
+		for (size_t i = 0; i < chunk; i++) {
+			crc16 = (uint8_t)(crc16 >> 8) | (crc16 << 8);
+			crc16 ^= buf[i];
+			crc16 ^= (uint8_t)(crc16 & 0xFF) >> 4;
+			crc16 ^= (crc16 << 8) << 4;
+			crc16 ^= ((crc16 & 0xFF) << 4) << 1;
+		}
+#endif
 		addr += chunk;
 		remaining -= chunk;
 	}
@@ -981,6 +995,16 @@ static void rcv_ota_do_verify(void)
 		return;
 	}
 
+#if RCV_OTA_NEEDS_BL_SETTINGS
+	prepared_bl_settings = (struct bootloader_settings){
+		.bank_0 = BANK_VALID_APP,
+		.bank_0_crc = crc16,
+		.bank_1 = BANK_INVALID_APP,
+		.bank_0_size = rcv_ota.image_size,
+	};
+	LOG_INF("RCV OTA: bootloader settings prepared (CRC16=0x%04X)", crc16);
+#endif
+
 	LOG_INF("RCV OTA: CRC32 verified OK");
 	rcv_ota.error_code = OTA_STATUS_VERIFY_OK;
 	rcv_ota_send_status();
@@ -988,7 +1012,7 @@ static void rcv_ota_do_verify(void)
 
 /*
  * Activation — runs in writer thread context.
- * Prepares bootloader settings, then calls RAM copier (never returns).
+ * Requests an MCUboot upgrade or calls the RAM copier (never returns).
  */
 static void rcv_ota_do_activate(void)
 {
@@ -1010,49 +1034,6 @@ static void rcv_ota_do_activate(void)
 	k_msleep(100);
 	sys_reboot(SYS_REBOOT_COLD);
 	return;
-#endif
-
-	/* Prepare bootloader settings */
-#if (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER) && !CONFIG_BOOTLOADER_MCUBOOT
-	/* Bootloader needs settings page update to validate the new app */
-	uint16_t crc16 = 0xFFFF;
-	uint8_t buf[256];
-	uint32_t addr = rcv_ota.staging_base;
-	uint32_t remaining = rcv_ota.image_size;
-	while (remaining > 0) {
-		size_t chunk = MIN(remaining, sizeof(buf));
-		int err = flash_read(flash_dev, addr, buf, chunk);
-		if (err) {
-			LOG_ERR("RCV OTA: flash read error at 0x%05X: %d", addr, err);
-			rcv_ota.state = RCV_OTA_ERROR;
-			rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
-			rcv_ota_send_status();
-			return;
-		}
-		/* Nordic SDK CRC-16 (same as nRF5 bootloader / Adafruit UF2) */
-		for (size_t i = 0; i < chunk; i++) {
-			crc16 = (uint8_t)(crc16 >> 8) | (crc16 << 8);
-			crc16 ^= buf[i];
-			crc16 ^= (uint8_t)(crc16 & 0xFF) >> 4;
-			crc16 ^= (crc16 << 8) << 4;
-			crc16 ^= ((crc16 & 0xFF) << 4) << 1;
-		}
-		addr += chunk;
-		remaining -= chunk;
-	}
-
-	prepared_bl_settings = (struct bootloader_settings){
-		.bank_0 = BANK_VALID_APP,
-		.bank_0_crc = crc16,
-		.bank_1 = BANK_INVALID_APP,
-		.padding = 0,
-		.bank_0_size = rcv_ota.image_size,
-	};
-	bl_settings_prepared = true;
-	LOG_INF("RCV OTA: bootloader settings prepared (CRC16=0x%04X)", crc16);
-#else
-	/* No bootloader — no settings page needed */
-	bl_settings_prepared = false;
 #endif
 
 	k_msleep(100); /* Let status + log flush */
@@ -1224,15 +1205,14 @@ static void rcv_ota_activate_and_reset(void)
 	params.size = rcv_ota.image_size;
 	params.page_size = RCV_OTA_FLASH_PAGE_SIZE;
 
-	if (bl_settings_prepared) {
-		params.settings_addr = RCV_OTA_BOOTLOADER_SETTINGS_ADDR;
-		memcpy(params.settings_data, &prepared_bl_settings,
-		       sizeof(prepared_bl_settings));
-		params.settings_words = sizeof(prepared_bl_settings) / 4;
-	} else {
-		params.settings_addr = 0;
-		params.settings_words = 0;
-	}
+#if RCV_OTA_NEEDS_BL_SETTINGS
+	params.settings_addr = RCV_OTA_BOOTLOADER_SETTINGS_ADDR;
+	memcpy(params.settings_data, &prepared_bl_settings, sizeof(prepared_bl_settings));
+	params.settings_words = sizeof(prepared_bl_settings) / 4;
+#else
+	params.settings_addr = 0;
+	params.settings_words = 0;
+#endif
 
 	typedef void (*flash_copy_fn)(const struct flash_copy_params *);
 	flash_copy_fn ram_copy = (flash_copy_fn)((uintptr_t)ram_func_buf | 1U);

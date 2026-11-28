@@ -173,7 +173,6 @@ static uint8_t *staging;
 static unsigned erases,writes,reads,reboots;
 static unsigned worker_erases,worker_writes,fail_erase_call,fail_write_call;
 static unsigned copies, fail_read_call;
-static uint32_t read_base;
 static int upgrade_error;
 static void erase_flash(uint32_t addr,size_t size) {
     assert(addr%4096==0 && size%4096==0);
