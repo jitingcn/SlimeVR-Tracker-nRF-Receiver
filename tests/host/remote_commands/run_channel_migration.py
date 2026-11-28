@@ -122,6 +122,7 @@ if "tdma_active_mask" not in prelude + production:
     production += "\n".join(re.findall(r"^static uint32_t tdma_active_mask;", source, re.MULTILINE)) + "\n"
 production += "\n" + relay_section(source, stats=False)
 production += "\n" + publication_function("esb_radio_collection_begin")
+production += "\n" + publication_function("esb_start_collection")
 production += "\n" + publication_function("relay_test_capacity_tps")
 production += "\n" + publication_function("channel_change_begin")
 production += "\n" + relay_query_helpers(source)

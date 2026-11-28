@@ -284,9 +284,10 @@ int esb_clear_receiver_channel(void);         // Restore default local home
  * after their admission owner releases this gate. */
 bool esb_channel_is_busy(void);
 int esb_radio_operation_begin(void);
-/* Admit raw collection or its replacement only on a native layout. Hold the
- * radio gate until the collector's active state and PONG flags are published. */
-int esb_radio_collection_begin(void);
+#ifdef CONFIG_DATA_COLLECT
+/* Start on the native layout for a paired slot, or all paired slots with UINT8_MAX. */
+int esb_start_collection(uint8_t tracker_id, uint8_t rate_hz);
+#endif
 /* USB flash-only recovery may reserve the gate after a safe startup failure. */
 int esb_radio_self_ota_begin(void);
 void esb_radio_operation_end(void);

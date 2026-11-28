@@ -254,12 +254,8 @@ uint8_t rcv_cmd_collect_start(uint8_t tracker_id)
 	if (tracker_id >= MAX_TRACKERS) {
 		return RCV_HID_ST_EINVAL;
 	}
-	if (esb_radio_collection_begin()) {
-		return RCV_HID_ST_EBUSY;
-	}
-	data_collect_start(tracker_id);
-	esb_radio_operation_end();
-	return RCV_HID_ST_OK;
+	int err = esb_start_collection(tracker_id, 0);
+	return err == 0 ? RCV_HID_ST_OK : err == -ENOENT ? RCV_HID_ST_ENOENT : RCV_HID_ST_EBUSY;
 #endif
 }
 
@@ -282,21 +278,8 @@ uint8_t rcv_cmd_collect_batch_start(uint16_t rate_hz)
 	if (rate_hz > UINT8_MAX) {
 		return RCV_HID_ST_EINVAL;
 	}
-	uint32_t mask = 0;
-	for (uint8_t i = 0; i < stored_trackers && i < MAX_TRACKERS; i++) {
-		if (stored_tracker_addr[i] != 0) {
-			mask |= BIT(i);
-		}
-	}
-	if (mask == 0) {
-		return RCV_HID_ST_ENOENT;
-	}
-	if (esb_radio_collection_begin()) {
-		return RCV_HID_ST_EBUSY;
-	}
-	data_collect_batch_start(mask, rate_hz);
-	esb_radio_operation_end();
-	return RCV_HID_ST_OK;
+	int err = esb_start_collection(UINT8_MAX, (uint8_t)rate_hz);
+	return err == 0 ? RCV_HID_ST_OK : err == -ENOENT ? RCV_HID_ST_ENOENT : RCV_HID_ST_EBUSY;
 #endif
 }
 

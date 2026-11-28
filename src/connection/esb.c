@@ -1648,7 +1648,8 @@ int esb_radio_self_ota_begin(void)
 	return radio_operation_begin(false, false);
 }
 
-int esb_radio_collection_begin(void)
+#ifdef CONFIG_DATA_COLLECT
+static int esb_radio_collection_begin(void)
 {
 	int err = radio_operation_begin(true, true);
 	if (err) {
@@ -1669,6 +1670,40 @@ int esb_radio_collection_begin(void)
 	esb_auto_loss_invalidate();
 	return 0;
 }
+
+int esb_start_collection(uint8_t tracker_id, uint8_t rate_hz)
+{
+	bool batch = tracker_id == UINT8_MAX;
+	uint32_t mask = 0;
+	int err = -ENOENT;
+
+	/* Removal forgets collection state before publishing the new roster. */
+	k_mutex_lock(&tracker_store_lock, K_FOREVER);
+	if (batch) {
+		for (uint8_t id = 0; id < stored_trackers && id < MAX_TRACKERS; id++) {
+			if (stored_tracker_addr[id] != 0) {
+				mask |= BIT(id);
+			}
+		}
+	} else if (tracker_id < MAX_TRACKERS && tracker_id < stored_trackers &&
+		   stored_tracker_addr[tracker_id] != 0) {
+		mask = BIT(tracker_id);
+	}
+	if (mask != 0) {
+		err = esb_radio_collection_begin();
+		if (err == 0) {
+			if (batch) {
+				data_collect_batch_start(mask, rate_hz);
+			} else {
+				data_collect_start(tracker_id);
+			}
+			esb_radio_operation_end();
+		}
+	}
+	k_mutex_unlock(&tracker_store_lock);
+	return err;
+}
+#endif
 
 void esb_radio_operation_end(void)
 {

@@ -25,6 +25,7 @@ parser.add_argument('--source-root', type=Path, default=HERE.parents[2])
 parser.add_argument('--case', choices=(
     'raw-only', 'single-console', 'batch-console', 'raw-reopen', 'early-vbus',
     'device-not-ready', 'callback-failure', 'disabled', 'dedicated-hid',
+    'console-commands',
 ) + timeout_cases)
 args = parser.parse_args()
 src = args.source_root.resolve() / 'src'
@@ -61,6 +62,16 @@ protocol = '#define SLIMENRF_ESB\n' + flags + '\n#include "rcv_cmd.h"\n'
 console_declarations = console[console.index('#define CONSOLE_LINE_QUEUE_DEPTH'):console.index('#define DFU_EXISTS')]
 console_functions = console[console.index('static bool console_echo_has_data_locked(void)'):
                             console.index('static void console_thread(void)\n{')]
+console_thread = function(select_relay(console, enabled=False), 'console_thread')
+console_commands = ('remove', 'clear', 'collectall', 'collect')
+console_parse = console_thread[console_thread.index('\t\tchar *argv[8]'):
+                               console_thread.index('\t\tchar *arg2')]
+console_dispatch = ' else '.join(extract.extract_block(
+    console_thread, rf'\bif \(strcmp\(argv\[0\], command_{name}\) == 0\) \{{')
+    for name in console_commands)
+console_tokens = '\n'.join(
+    re.search(rf'^[ \t]*const char command_{name}\[\] = .*;$', console_thread, re.M)[0]
+    for name in console_commands)
 raw_start = esb.index('/* Raw data collection packets (types 0x10-0x13)')
 raw_end = esb.index('LOG_ERR("Wrong packet length:', raw_start)
 raw_dispatch = esb[raw_start:raw_end]
@@ -80,14 +91,20 @@ production += collect_hid[collect_hid.index('LOG_MODULE_REGISTER'):]
 production += '\n#elif defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)\n'
 production += collect[collect.index('LOG_MODULE_REGISTER'):]
 production += '\n#endif\n#if defined(TEST_RAW_HID) || (defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID))\n'
+production += function(esb, 'esb_start_collection')
 production += '\n' + '\n'.join(function(command, name) for name in (
     'rcv_cmd_collect_start', 'rcv_cmd_collect_stop', 'rcv_cmd_collect_batch_start',
     'rcv_cmd_collect_batch_stop'))
 production += '\n#ifndef TEST_RAW_HID\n'
+production += function(command, 'rcv_cmd_clear') + function(command, 'rcv_cmd_remove')
 production += function(command, 'fill_ack') + function(command, 'rcv_cmd_process_hid')
 production += '\n' + hid[hid.index('static void handle_output_report('):hid.index('static void int_in_ready_cb(')]
 production += '\n' + function(hid, 'set_report_cb')
 production += '\n' + console_declarations + '\n' + console_functions
+production += function(console, 'strtolower') + function(console, 'parse_u8_arg')
+production += function((src / 'parse_args.c').read_text(), 'parse_args')
+production += ('\nstatic void console_command_line(char *line) {\n' + console_tokens +
+               '\ndo {\n' + console_parse + console_dispatch + '\n} while (0);\n}\n')
 production += '\n#endif\n'
 production += '''\nstatic void receive_raw(uint8_t tracker, uint16_t sequence)
 {
@@ -110,7 +127,7 @@ production += '\n#endif\n'
 
 cases = {
     'cdc': ('raw-only', 'single-console', 'batch-console', 'raw-reopen',
-            'early-vbus', 'device-not-ready', 'callback-failure') + timeout_cases,
+            'early-vbus', 'device-not-ready', 'callback-failure', 'console-commands') + timeout_cases,
     'disabled': ('disabled',),
     'hid': ('dedicated-hid',),
     'raw-hid': timeout_cases,

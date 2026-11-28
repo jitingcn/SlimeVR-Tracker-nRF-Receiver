@@ -1,13 +1,16 @@
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define MAX_TRACKERS 16
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define BIT(n) (1U << (n))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define ARG_UNUSED(x) (void)(x)
@@ -17,7 +20,16 @@
 #define LOG_WRN(...) ((void)0)
 #define LOG_ERR(...) ((void)0)
 #define LOG_DBG(...) ((void)0)
-#define printk(...) ((void)0)
+static char console_text[512];
+static void printk(const char *format, ...)
+{
+    size_t used = strlen(console_text);
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(console_text + used, sizeof(console_text) - used, format, args);
+    va_end(args);
+    assert(n >= 0 && (size_t)n < sizeof(console_text) - used);
+}
 #define K_NO_WAIT 0
 #define K_FOREVER (-1)
 #define K_MSEC(x) (x)
@@ -253,6 +265,9 @@ static uint8_t crc8_ccitt(uint8_t crc, const uint8_t *data, size_t len)
 #include "raw_state.inc"
 static uint8_t stored_trackers = 4;
 static uint64_t stored_tracker_addr[MAX_TRACKERS] = {[2] = 0x22, [3] = 0x33};
+static int tracker_store_lock;
+static void (*before_tracker_lock)(void);
+static bool collection_radio_busy, collection_radio_owned;
 struct command_record { uint8_t tracker, flag, arg; };
 static struct command_record radio_commands[32];
 static size_t radio_count;
@@ -272,14 +287,44 @@ static void esb_send_remote_command_arg(uint8_t tracker, uint8_t flag, uint8_t a
 static void esb_publish_remote_command_locked(uint8_t tracker, uint8_t flag, uint8_t arg)
 {
     assert(irq_depth);
+    if (flag == ESB_PONG_FLAG_DATA_COLLECT_ON || flag == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
+        assert(tracker_store_lock && collection_radio_owned);
+    }
     esb_send_remote_command_arg(tracker, flag, arg);
 }
 static void esb_send_remote_command(uint8_t tracker, uint8_t flag)
 {
     esb_send_remote_command_arg(tracker, flag, 0);
 }
-static int esb_radio_collection_begin(void) { return 0; }
-static void esb_radio_operation_end(void) {}
+static int esb_radio_collection_begin(void)
+{
+    assert(tracker_store_lock && !collection_radio_owned);
+    if (collection_radio_busy) return -EBUSY;
+    collection_radio_owned = true;
+    return 0;
+}
+static void esb_radio_operation_end(void)
+{
+    assert(tracker_store_lock && collection_radio_owned);
+    collection_radio_owned = false;
+}
+static int esb_clear(void)
+{
+    for (uint8_t id = 0; id < stored_trackers; id++) data_collect_forget_tracker(id);
+    stored_trackers = 0;
+    memset(stored_tracker_addr, 0, sizeof(stored_tracker_addr));
+    return 0;
+}
+static int esb_pop_pair(void)
+{
+    if (stored_trackers) {
+        uint8_t id = stored_trackers - 1;
+        data_collect_forget_tracker(id);
+        stored_trackers = id;
+        stored_tracker_addr[id] = 0;
+    }
+    return 0;
+}
 static int unexpected(void) { assert(!"unrelated command path"); return -1; }
 #define tracker_events_control(...) unexpected()
 #define remote_wom_begin(...) unexpected()
@@ -290,9 +335,7 @@ static int unexpected(void) { assert(!"unrelated command path"); return -1; }
 #define rcv_cmd_remote_flag_hid(...) unexpected()
 #define rcv_cmd_pair(...) unexpected()
 #define rcv_cmd_exit_pair(...) unexpected()
-#define rcv_cmd_clear(...) unexpected()
 #define rcv_cmd_add(...) unexpected()
-#define rcv_cmd_remove(...) unexpected()
 #define rcv_cmd_list(...) unexpected()
 #define rcv_cmd_channel_set(...) unexpected()
 #define rcv_cmd_channel_clear(...) unexpected()
@@ -331,7 +374,18 @@ static void console_serial_close(void) {}
 static void console_serial_stop(void) {}
 #endif
 
-static void k_mutex_lock(int *mutex, int timeout) { assert(!*mutex); *mutex = 1; }
+static void k_mutex_lock(int *mutex, int timeout)
+{
+#if defined(TEST_RAW_HID) || (defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID))
+    if (mutex == &tracker_store_lock && before_tracker_lock) {
+        void (*complete_roster_update)(void) = before_tracker_lock;
+        before_tracker_lock = NULL;
+        complete_roster_update();
+    }
+#endif
+    assert(!*mutex);
+    *mutex = 1;
+}
 static void k_mutex_unlock(int *mutex) { assert(*mutex); *mutex = 0; }
 static int usb_serial_transition_lock, usb_ctrl_start_sem;
 static int64_t usb_start_time_ms;
@@ -593,6 +647,53 @@ static void start_single(void)
     assert(!data_collect_batch_is_active());
     assert(radio_count == 1 && radio_commands[0].tracker == 2 && radio_commands[0].flag == 0x22);
 }
+static void expect_console(const char *command, const char *expected)
+{
+    char line[32];
+    assert(strlen(command) < sizeof(line));
+    strcpy(line, command);
+    console_text[0] = '\0';
+    console_command_line(line);
+    assert(strcmp(console_text, expected) == 0);
+}
+static void remove_last_pairing(void)
+{
+    assert(rcv_cmd_remove() == RCV_HID_ST_OK);
+}
+static void test_console_commands(void)
+{
+    start_single();
+    expect_console("clear 2", "Usage: clear\n");
+    expect_console("remove 2", "Usage: remove\n");
+    assert(stored_trackers == 4 && stored_tracker_addr[2] == 0x22 && stored_tracker_addr[3] == 0x33);
+    expect_console("collect 1", "Tracker 1 is not paired\n");
+
+    const uint8_t command[16] = {254, 0x42, 214, 0, 1};
+    const uint8_t ack[16] = {251, 0x42, 214, 4};
+    assert(set_report_cb(hdev, HID_REPORT_TYPE_OUTPUT, 0, sizeof(command), command) == 0);
+    run_work();
+    assert(ack_count == 2 && memcmp(last_ack, ack, sizeof(ack)) == 0);
+
+    collection_radio_busy = true;
+    expect_console("collect 3", "Data collection failed (status 3)\n");
+    collection_radio_busy = false;
+    before_tracker_lock = remove_last_pairing;
+    expect_console("collect 3", "Tracker 3 is not paired\n");
+    assert(!before_tracker_lock && stored_trackers == 3 && stored_tracker_addr[3] == 0);
+    assert(data_collect_is_target(2) && !data_collect_batch_is_active() && radio_count == 1);
+
+    expect_console("collectall 120", "Batch data collection started at 120 Hz\n");
+    expect_console("collect 1", "Tracker 1 is not paired\n");
+    assert(data_collect_batch_is_target(2) && !data_collect_batch_is_target(3) && radio_count == 3);
+    expect_radio(1, 2, ESB_PONG_FLAG_DATA_COLLECT_OFF, 0);
+    expect_radio(2, 2, ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON, 120);
+    expect_console("remove", "");
+    assert(stored_trackers == 2 && stored_tracker_addr[2] == 0 && !data_collect_batch_is_active());
+    expect_console("clear", "");
+    assert(stored_trackers == 0);
+    expect_console("collectall 120", "No paired trackers for batch data collection\n");
+    assert(!tracker_store_lock && !collection_radio_owned && radio_count == 3);
+}
 static void start_batch(void)
 {
     const uint8_t command[16] = {254, 0x42, 221, 0, 200, 0};
@@ -651,7 +752,9 @@ int main(int argc, char **argv)
     } else {
         assert(setup_entered && device_enabled && usb_enabled && usb_ctrl_start_sem == 1);
         configure_usb();
-        if (!strcmp(argv[1], "batch-console")) {
+        if (!strcmp(argv[1], "console-commands")) {
+            test_console_commands();
+        } else if (!strcmp(argv[1], "batch-console")) {
             start_batch();
             void (*saved_callback)(const struct device *, void *) = raw_callback;
             console_serial_start();

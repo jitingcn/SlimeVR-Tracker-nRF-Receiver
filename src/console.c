@@ -1199,8 +1199,15 @@ static void console_thread(void)
 			uint8_t rate;
 			if (!arg || !parse_u8_arg(arg, &rate)) {
 				printk("Invalid rate. Must be 0-255 Hz.\n");
-			} else if (rcv_cmd_collect_batch_start(rate) == RCV_HID_ST_OK) {
-				printk("Batch data collection started at %u Hz\n", rate);
+			} else {
+				uint8_t st = rcv_cmd_collect_batch_start(rate);
+				if (st == RCV_HID_ST_OK) {
+					printk("Batch data collection started at %u Hz\n", rate);
+				} else if (st == RCV_HID_ST_ENOENT) {
+					printk("No paired trackers for batch data collection\n");
+				} else {
+					printk("Batch data collection failed (status %u)\n", st);
+				}
 			}
 #else
 			printk("Data collection not available (build with CONFIG_DATA_COLLECT=y)\n");
@@ -1234,12 +1241,17 @@ static void console_thread(void)
 				}
 			} else if (arg) {
 				uint8_t id;
-				if (parse_u8_arg(arg, &id) && id < 255) {
-					if (rcv_cmd_collect_start(id) == RCV_HID_ST_OK) {
+				if (parse_u8_arg(arg, &id) && id < MAX_TRACKERS) {
+					uint8_t st = rcv_cmd_collect_start(id);
+					if (st == RCV_HID_ST_OK) {
 						printk("Data collection started for tracker %u\n", (unsigned)id);
 						printk("Test mode enabled on tracker (prevents sleep)\n");
 						printk("Non-target trackers will receive SHUTDOWN\n");
 						printk("Use 'collect off' to stop\n");
+					} else if (st == RCV_HID_ST_ENOENT) {
+						printk("Tracker %u is not paired\n", id);
+					} else {
+						printk("Data collection failed (status %u)\n", st);
 					}
 				} else {
 					printk("Invalid tracker ID: %s\n", arg);
