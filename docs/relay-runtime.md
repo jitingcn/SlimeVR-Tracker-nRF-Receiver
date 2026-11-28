@@ -29,7 +29,14 @@ TDMA keeps its 3.15 s lead.
 
 Start single-target or batch raw collection in native TDMA. A private layout, including one already announced for activation, returns busy without starting collection or shutting down the other trackers. Use `relay off` and wait for `engaged=0` before retrying. An exact-rate test below the private frame rate also requests a return to native; a test at the private cap can stay engaged.
 
-Tracker OTA runs on native direct TDMA. Firmware-info queries (`HID_OTA_QUERY_INFO` / `ota info`) immediately start the query suspension and wake the layout owner while preserving query membership protection for relay-dependent trackers. Admitted `HID_OTA_BEGIN` automatically disables peer relay, stages a return to native TDMA if profile 1 is active or staged, and holds on-air `ESB_OTA_BEGIN`, `OTA_SUPPRESS`, and OTA status ACK replies (except abort tombstones) until native profile 0 activates. Relay quality windows are fenced during OTA and for a 20 s post-OTA cooldown so multi-batch updates and rebooting trackers do not trip false link-quality failures or re-engage relay between batches; once the cooldown expires, relay automatically returns to the configured mode (`auto` by default, or `off`/`force` if set by the user). On an ambiguous BEGIN timeout, do not broadcast ABORT or stream a partial batch. Retry after the target's direct connection recovers.
+Tracker OTA runs on native direct TDMA. Firmware-info queries
+(`HID_OTA_QUERY_INFO` or `ota info`) request a native layout and preserve the
+current relay roster. `HID_OTA_BEGIN` also requests a native layout, but does
+not start a tracker transfer. Once the native layout is active, the receiver
+sends the first `ESB_OTA_BEGIN` only in response to a direct normal-mode PING.
+An OTA STATUS received before that send cannot confirm the BEGIN, advance
+progress, or pull DATA. If BEGIN times out, retry when the tracker has a
+direct connection.
 
 An explicit lower `repair_floor` opts into experimental on-demand repair.
 Its ceiling is the same per-member derived R, and its floor is clamped to

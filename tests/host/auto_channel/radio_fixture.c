@@ -153,8 +153,8 @@ static bool data_collect_is_target(uint8_t id) { (void)id; return false; }
 static bool data_collect_batch_is_target(uint8_t id) { (void)id; return false; }
 static void data_collect_write(const uint8_t *packet, uint8_t length, int8_t rssi)
 { (void)packet; (void)length; (void)rssi; ++downstream_pose; }
-static void esb_ota_relay_process_tracker_packet(const uint8_t *packet, uint8_t length)
-{ (void)packet; (void)length; ++downstream_command; }
+static void esb_ota_relay_process_tracker_packet(const uint8_t *packet, uint8_t length, uint32_t rx_ticks)
+{ (void)packet; (void)length; (void)rx_ticks; ++downstream_command; }
 static void esb_send_remote_command(uint8_t id, uint8_t command)
 { tracker_slots[id].tracker_remote_command = command; ++downstream_command; }
 static int k_msgq_get(void *queue, void *item, int timeout)

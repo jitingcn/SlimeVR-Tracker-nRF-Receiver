@@ -104,13 +104,17 @@ static struct esb_payload rx_payload, incoming;
 static bool incoming_ready;
 static uint32_t now_ticks;
 static unsigned shadow_count, shadow_ping_count, shadow_data_count, ota_count, confirmations;
-static unsigned tick_reads, radio_tick_reads, event_tick_reads, pong_tick_reads;
+static unsigned tick_reads, radio_tick_reads, event_tick_reads, ping_reply_tick_reads;
 static unsigned sequence_calls, slot_count, raw_count, event_count, private_count;
 enum tick_context { TICK_RADIO, TICK_EVENT };
 static enum tick_context tick_context;
 static uint32_t slot_ticks[16];
 static uint8_t raw_packets[16][64], raw_lengths[16], event_packets[16][17];
 static uint8_t ota_packets[16][64], ota_lengths[16];
+static uint32_t ota_rx_ticks[16];
+static unsigned ota_ack_calls;
+static uint8_t ota_ack_rx_type;
+static bool ota_begin_pending;
 static uint8_t sequence_last[MAX_TRACKERS];
 static bool sequence_seen[MAX_TRACKERS], raw_target;
 static struct esb_payload fifo[32];
@@ -191,11 +195,22 @@ static bool esb_ota_relay_abort_pending(uint8_t id) { (void)id; return ota_relay
 static uint8_t esb_rf_channel_decode(uint8_t channel) { return channel; }
 static void esb_ota_relay_fill_ack(uint8_t id, uint32_t pipe, struct esb_payload *ack,
                                    bool *has_ack, const uint8_t *p, uint8_t n)
-{ (void)id; (void)pipe; (void)ack; (void)has_ack; (void)p; (void)n; }
-static void esb_ota_relay_process_tracker_packet(const uint8_t *p, uint8_t n)
+{
+    ota_ack_calls++;
+    ota_ack_rx_type = p && n ? p[0] : 0;
+    if (ota_begin_pending) {
+        *ack = (struct esb_payload){
+            .length = 64, .pipe = pipe, .data = {ESB_OTA_BEGIN_TYPE, id, 0x40, [13] = 'A'},
+        };
+        ack->data[63] = crc8_ccitt(0, ack->data, 63);
+        *has_ack = true;
+    }
+}
+static void esb_ota_relay_process_tracker_packet(const uint8_t *p, uint8_t n, uint32_t rx_ticks)
 {
     assert(ota_count < 16 && n <= 64);
     memcpy(ota_packets[ota_count], p, n);
+    ota_rx_ticks[ota_count] = rx_ticks;
     ota_lengths[ota_count++] = n;
 }
 static bool tracker_events_receive(const uint8_t *p, uint8_t n, uint32_t now)
@@ -352,11 +367,15 @@ static struct esb_payload ack_for(const struct esb_payload *p, bool *has_ack)
     esb_ack_handler_cb(p->data, p->length, p->pipe, &ack, has_ack, &suppress);
     assert(!suppress);
     if (*has_ack) {
-        ++pong_tick_reads;
-		assert(ack.length >= ESB_PONG_LEN && ack.data[0] == ESB_PONG_TYPE);
-		assert(ack.data[1] == p->data[1] && ack.data[2] == p->data[2]);
-		assert(sys_get_be32(&ack.data[3]) == now_ticks);
-		assert(crc8_ccitt(0x07, ack.data, ESB_PONG_LEN - 1) == ack.data[ESB_PONG_LEN - 1]);
+        ++ping_reply_tick_reads;
+        if (ack.data[0] == ESB_PONG_TYPE) {
+            assert(ack.length >= ESB_PONG_LEN);
+            assert(ack.data[1] == p->data[1] && ack.data[2] == p->data[2]);
+            assert(sys_get_be32(&ack.data[3]) == now_ticks);
+            assert(crc8_ccitt(0x07, ack.data, ESB_PONG_LEN - 1) == ack.data[ESB_PONG_LEN - 1]);
+        } else {
+            assert(ota_begin_pending && ack.data[0] == ESB_OTA_BEGIN_TYPE);
+        }
 		printf("PROTOCOL ack pipe=%u data=", ack.pipe);
 		for (unsigned i = 0; i < ack.length; ++i) {
 			printf("%02x", ack.data[i]);
@@ -779,11 +798,53 @@ static void test_ota(uint8_t type)
 #endif
     struct esb_payload p = packet(type, 2, 3, 1, 0, 0);
     now_ticks = 132768;
-    dispatch(&p);
+    dispatch_received(&p, 132752);
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
     equal_state(&expected);
 #endif
-    assert(ota_count == 1 && shadow_count == 0);
+    assert(ota_count == 1 && shadow_count == 0 && ota_rx_ticks[0] == 132752);
+    p.pipe = 4;
+    dispatch_received(&p, 132760);
+    assert(ota_count == 1);
+}
+
+static void test_ota_begin_route(void)
+{
+    const uint8_t id = 2;
+    ota_relay_active = ota_relay_target = true;
+    ota_begin_pending = true;
+    now_ticks = 1000;
+    bool has_ack = false;
+
+    struct esb_payload p = packet(ESB_PING_TYPE, id, 4, 1, 0, ESB_PONG_FLAG_NORMAL);
+    struct esb_payload ack = ack_for(&p, &has_ack);
+    assert(has_ack && ack.data[0] == ESB_PONG_TYPE && ack.pipe == 3 && ota_ack_calls == 0);
+
+    p = packet(ESB_PING_TYPE, id, 3, 2, 0, ESB_PING_FLAG_CHANNEL_CONFIRM);
+    ack = ack_for(&p, &has_ack);
+    assert(has_ack && ack.data[0] == ESB_PONG_TYPE && ack.data[7] == ESB_PONG_FLAG_CHANNEL_CONFIRM);
+    assert(ota_ack_calls == 0);
+
+    p = packet(ESB_PING_TYPE, id, 3, 3, 0, ESB_PONG_FLAG_NORMAL);
+    relay_profile = RELAY_PROFILE_120HZ;
+    ack = ack_for(&p, &has_ack);
+    assert(has_ack && ack.data[0] == ESB_PONG_TYPE && ota_ack_calls == 0);
+    relay_profile = 0;
+
+    p = packet(ESB_PING_TYPE, id, 3, 4, 0, ESB_PONG_FLAG_NORMAL);
+    tdma_staged.valid = true;
+    tdma_staged.p.profile = RELAY_PROFILE_120HZ;
+    tdma_staged.activation_ticks = 2000;
+    ack = ack_for(&p, &has_ack);
+    assert(has_ack && ack.data[0] == ESB_PONG_TYPE && ota_ack_calls == 0);
+    tdma_staged.valid = false;
+
+    p = packet(ESB_PING_TYPE, id, 3, 5, 0, ESB_PONG_FLAG_NORMAL);
+    ack = ack_for(&p, &has_ack);
+    assert(ota_ack_calls == 1 && ota_ack_rx_type == ESB_PING_TYPE);
+    assert(has_ack && ack.pipe == 3 && !ack.noack && ack.length == 64);
+    assert(ack.data[0] == ESB_OTA_BEGIN_TYPE && ack.data[1] == id);
+    assert(ack.data[2] == 0x40 && ack.data[13] == 'A' && ack.data[63] == crc8_ccitt(0, ack.data, 63));
 }
 static void test_valid_after_invalid(void)
 {
@@ -998,7 +1059,7 @@ static void test_drain(void)
 #else
     assert(tick_reads == 0 && event_tick_reads == 0);
 #endif
-    assert(radio_tick_reads == 0 && pong_tick_reads == 0);
+    assert(radio_tick_reads == 0 && ping_reply_tick_reads == 0);
     assert(private_count == 1 && esb_pairing_msgq.count == 1);
     assert(queued_observation.home == 42 && queued_observation.generation == 7);
     assert(queued_observation.frame[0] == 'S' && queued_observation.frame[4] == 9);
@@ -1272,14 +1333,15 @@ static void test_stale_relay_pose(void)
     hid_fifo_consume(2);
 }
 
-static void assert_tick_reads(void)
+static void assert_tick_reads(unsigned relay_slot_reads)
 {
+    unsigned protocol_reads = ping_reply_tick_reads + relay_slot_reads;
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
-    assert(radio_tick_reads >= pong_tick_reads);
-    printf("DIAGNOSTIC radio=%u pong=%u event=%u\n",
-           radio_tick_reads - pong_tick_reads, pong_tick_reads, event_tick_reads);
+    assert(radio_tick_reads >= protocol_reads);
+    printf("DIAGNOSTIC radio=%u ping=%u event=%u\n",
+           radio_tick_reads - protocol_reads, ping_reply_tick_reads, event_tick_reads);
 #else
-    assert(radio_tick_reads == pong_tick_reads);
+    assert(radio_tick_reads == protocol_reads);
     assert(event_tick_reads == 0);
 #endif
     printf("PROTOCOL shadow=%u/%u seq=%u ping2=%u command=%u confirm=%u/%u/%u "
@@ -1302,7 +1364,7 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "drain") == 0) {
         test_drain();
-        assert_tick_reads();
+        assert_tick_reads(0);
         printf("PASS %s\n", argv[1]);
         return 0;
     }
@@ -1326,6 +1388,7 @@ int main(int argc, char **argv)
 		printf("PASS %s\n", argv[1]);
 		return 0;
 	}
+	unsigned relay_slot_reads = 0;
 	if (strcmp(argv[1], "valid") == 0) {
 		test_valid();
 	} else if (strcmp(argv[1], "valid-dirty") == 0) {
@@ -1340,6 +1403,10 @@ int main(int argc, char **argv)
 		test_ota(ESB_OTA_STATUS_TYPE);
 	} else if (strcmp(argv[1], "ota-info") == 0) {
 		test_ota(ESB_OTA_FW_INFO_TYPE);
+	} else if (strcmp(argv[1], "ota-begin-route") == 0) {
+		test_ota_begin_route();
+		/* The applied private layout also samples the slot clock. */
+		relay_slot_reads = 1;
 	} else if (strcmp(argv[1], "valid-after-invalid") == 0) {
 		test_valid_after_invalid();
 	} else if (strcmp(argv[1], "late-metadata") == 0) {
@@ -1355,7 +1422,7 @@ int main(int argc, char **argv)
 	} else {
 		test_invalid(argv[1]);
 	}
-	assert_tick_reads();
+	assert_tick_reads(relay_slot_reads);
 	printf("PASS %s\n", argv[1]);
 	return 0;
 }

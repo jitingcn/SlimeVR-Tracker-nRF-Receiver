@@ -81,8 +81,9 @@ struct ota_per_tracker {
 	uint8_t pending_cmd_type;            /* 0 = none */
 	uint8_t pending_cmd_data[64];
 	uint8_t pending_cmd_len;
+	uint16_t pending_cmd_send_count;    /* First send and retry diagnostics */
 	uint32_t pending_cmd_set_ticks;      /* k_uptime_ticks() when cmd was queued */
-	uint32_t pending_cmd_send_count;     /* Times sent in ACK (for diagnostics) */
+	uint32_t begin_tx_ticks;              /* First BEGIN ACK, valid while BEGIN has send_count > 0 */
 	int64_t last_hid_forward_time;       /* Throttle per-tracker HID status */
 };
 
@@ -690,17 +691,17 @@ void esb_ota_relay_process_hid(const uint8_t *data, size_t len)
 		uint32_t now = k_uptime_ticks();
 		k_spinlock_key_t key = k_spin_lock(&ota_relay_lock);
 		bool active = ota_relay.active;
-		bool target = tracker_id < MAX_TRACKERS &&
-			      ota_relay.tracker[tracker_id].participating;
+		struct ota_per_tracker *t = tracker_id < MAX_TRACKERS ? &ota_relay.tracker[tracker_id] : NULL;
+		bool target = t && t->participating && t->pending_cmd_type != ESB_OTA_BEGIN_TYPE;
 		if (active && target) {
-			set_pending_command_locked(&ota_relay.tracker[tracker_id], pkt, sizeof(pkt), now);
+			set_pending_command_locked(t, pkt, sizeof(pkt), now);
 		}
 		k_spin_unlock(&ota_relay_lock, key);
 		irq_unlock(irq_key);
 		if (!active) {
 			LOG_WRN("OTA: %s requested but no active session", verify ? "Verify" : "Activate");
 		} else if (!target) {
-			LOG_ERR("OTA: %s for non-participating tracker %u",
+			LOG_ERR("OTA: %s before BEGIN confirmed or for non-participating tracker %u",
 				verify ? "Verify" : "Activate", tracker_id);
 		} else {
 			LOG_INF("OTA: %s command queued for tracker %u",
@@ -780,6 +781,13 @@ void esb_ota_relay_fill_ack(uint8_t tracker_id, uint32_t pipe_id,
 		if (t->pending_cmd_type == ESB_OTA_BEGIN_TYPE) {
 			if (elapsed >= k_ms_to_ticks_floor32(OTA_BEGIN_TIMEOUT_MS)) {
 				goto out; /* Expiry work removes the unconfirmed target. */
+			}
+			if (t->pending_cmd_send_count == 0) {
+				/* Only a normal-mode PING proves this tracker left any old OTA. */
+				if (!rx_data || rx_len != ESB_PING_LEN || rx_data[0] != ESB_PING_TYPE) {
+					goto out;
+				}
+				t->begin_tx_ticks = now;
 			}
 		} else if (elapsed > k_ms_to_ticks_floor32(10000)) {
 			t->pending_cmd_type = 0;
@@ -861,7 +869,7 @@ out:
 
 /* ── Tracker → PC Forwarding (Event Handler Context) ─────────────── */
 
-void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len)
+void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len, uint32_t rx_ticks)
 {
 	if (len < 2) {
 		return;
@@ -898,7 +906,10 @@ void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len)
 		uint8_t num_targets = 0;
 		k_spinlock_key_t key = k_spin_lock(&ota_relay_lock);
 		struct ota_per_tracker *t = &ota_relay.tracker[tracker_id];
-		if (!t->participating) {
+		/* EVENT can drain an old poll after the RADIO IRQ sends the first BEGIN. */
+		if (!t->participating || (t->pending_cmd_type == ESB_OTA_BEGIN_TYPE &&
+		    (!t->pending_cmd_send_count || (int32_t)(rx_ticks - t->begin_tx_ticks) <= 0 ||
+		     rx_ticks - t->pending_cmd_set_ticks >= k_ms_to_ticks_floor32(OTA_BEGIN_TIMEOUT_MS)))) {
 			k_spin_unlock(&ota_relay_lock, key);
 			irq_unlock(irq_key);
 			break;

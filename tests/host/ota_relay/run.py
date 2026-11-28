@@ -60,19 +60,20 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
         stub.parent.mkdir(parents=True, exist_ok=True)
         stub.write_text('/* Host declarations are in fixture.c. */\n')
     if args.expect_unsafe:
-        builds = [('expected-unsafe', source_path, 0)]
+        builds = [('expected-unsafe', source_path, 0, True)]
     else:
         instrumented, count = assignment.subn(add_store_point, source_path.read_text())
         if count < 4:
             raise RuntimeError(f'Only {count} command metadata stores were instrumented')
         instrumented_path = root / 'esb_ota_instrumented.c'
         instrumented_path.write_text(instrumented)
-        builds = [('production', source_path, 0),
-                  ('store-instrumented', instrumented_path, 1)]
-    for name, source, enabled in builds:
+        builds = [('production', source_path, 0, True),
+                  ('store-instrumented', instrumented_path, 1, True),
+                  ('native', source_path, 0, False)]
+    for name, source, enabled, relay in builds:
         executable = root / name
         subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
-            '-DCONFIG_RELAY=1', '-std=c11', '-O0', '-g', '-Wall', '-Wextra',
+            *(['-DCONFIG_RELAY=1'] if relay else []), '-std=c11', '-O0', '-g', '-Wall', '-Wextra',
             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
             '-I', str(root), '-I', str(source_root / 'src'),
             f'-DRELAY_SOURCE="{source}"', f'-DINSTRUMENTED={enabled}',
@@ -80,4 +81,5 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
             f'-DEXPECT_UNSAFE={int(args.expect_unsafe)}',
             str(fixture), '-o', str(executable),
         ], check=True)
-        subprocess.run([str(executable)], check=True, timeout=60)
+        subprocess.run([str(executable)] + ([] if relay else ['native-handshake']),
+                       check=True, timeout=60)

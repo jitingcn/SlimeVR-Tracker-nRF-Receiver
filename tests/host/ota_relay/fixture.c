@@ -452,12 +452,26 @@ static void simple(uint8_t type, uint8_t id)
     uint8_t hid[2] = {type, id};
     esb_ota_relay_process_hid(hid, sizeof(hid));
 }
-static void status(uint8_t id, uint8_t state, uint16_t seq, uint32_t written)
+static void receive_tracker_packet(const uint8_t *packet, size_t length, uint32_t rx_ticks)
+{
+#if EXPECT_UNSAFE
+    (void)rx_ticks;
+    esb_ota_relay_process_tracker_packet(packet, length);
+#else
+    esb_ota_relay_process_tracker_packet(packet, length, rx_ticks);
+#endif
+}
+
+static void status_at(uint8_t id, uint8_t state, uint16_t seq, uint32_t written, uint32_t rx_ticks)
 {
     uint8_t packet[9] = {0x21, id, state, (uint8_t)(seq >> 8), (uint8_t)seq,
                          (uint8_t)written, (uint8_t)(written >> 8),
                          (uint8_t)(written >> 16), (uint8_t)(written >> 24)};
-    esb_ota_relay_process_tracker_packet(packet, sizeof(packet));
+    receive_tracker_packet(packet, sizeof(packet), rx_ticks);
+}
+static void status(uint8_t id, uint8_t state, uint16_t seq, uint32_t written)
+{
+    status_at(id, state, seq, written, now_ticks + 1U);
 }
 static void data(uint16_t seq, uint8_t a, uint8_t b, uint8_t c)
 {
@@ -477,6 +491,11 @@ static struct result ack(uint8_t id, uint16_t seq)
     uint8_t rx[5] = {0x21, id, 0x02, (uint8_t)(seq >> 8), (uint8_t)seq};
     return ack_with_rx(id, rx, sizeof(rx));
 }
+static struct result ping_ack(uint8_t id)
+{
+    uint8_t ping[ESB_PING_LEN] = {ESB_PING_TYPE, id};
+    return ack_with_rx(id, ping, sizeof(ping));
+}
 static void expect_ack(struct result r, const uint8_t *expected, size_t length)
 {
     assert(r.has && r.packet.pipe == 3 && !r.packet.noack);
@@ -485,6 +504,7 @@ static void expect_ack(struct result r, const uint8_t *expected, size_t length)
 static void setup_ready(uint8_t id)
 {
     begin(id, begin_a);
+    assert(ping_ack(id).packet.data[0] == ESB_OTA_BEGIN_TYPE);
     status(id, 0x01, 0, 0);
 }
 
@@ -505,7 +525,8 @@ static void run_begin_expiry(void)
     begin_expire_work.work.handler(&begin_expire_work.work);
 }
 
-static void take_ack_one(void) { preempt_ack = ack(1, 0); }
+static void take_ping_ack(void) { preempt_ack = ping_ack(0); }
+static void take_ping_ack_one(void) { preempt_ack = ping_ack(1); }
 static void cancel_zero(void) { simple(0xf7, 0); }
 static void confirm_verify(void) { status(0, 0x03, 0, 0); }
 
@@ -515,7 +536,7 @@ static void test_publication_copy(void)
         reset_world();
         watched_copy = ota_relay.tracker[0].pending_cmd_data;
         watched_byte = byte;
-        copy_irq = take_ack;
+        copy_irq = take_ping_ack;
         begin(0, begin_b);
         assert(copy_fired && deferred_irqs == 1 && delivered_irqs == 1);
         expect_ack(preempt_ack, begin_ack_b, 64);
@@ -527,7 +548,7 @@ static void test_publication_copy(void)
         simple(0xf5, 0);
         watched_copy = ota_relay.tracker[1].pending_cmd_data;
         watched_byte = byte;
-        copy_irq = take_ack_one;
+        copy_irq = take_ping_ack_one;
         begin(1, begin_a);
         assert(copy_fired && deferred_irqs == 1 && delivered_irqs == 1);
         expect_ack(preempt_ack, begin_ack_a_one, 64);
@@ -554,15 +575,6 @@ static void test_publication_copy(void)
         simple(0xf6, 0);
         assert(copy_fired && deferred_irqs == 1 && delivered_irqs == 1);
         expect_ack(ack_with_rx(0, NULL, 0), activate_ack, 4);
-
-        reset_world();
-        begin(0, begin_a);
-        watched_copy = ota_relay.tracker[0].pending_cmd_data;
-        watched_byte = byte;
-        copy_irq = take_ack;
-        simple(0xf5, 0);
-        assert(copy_fired && deferred_irqs == 1 && delivered_irqs == 1);
-        expect_ack(preempt_ack, verify_ack, 4);
     }
 }
 
@@ -629,6 +641,7 @@ static void test_confirmations(void)
             reset_world();
             if (command == 0) {
                 begin(0, begin_a);
+                expect_ack(ping_ack(0), begin_ack_a, 64);
             } else {
                 setup_ready(0);
                 simple(command == 1 ? 0xf5 : 0xf6, 0);
@@ -668,7 +681,7 @@ static void test_timeout_and_deferral(void)
     reset_world();
     begin(0, begin_a);
     data(0, 0xa1, 0xb2, 0xc3);
-    expect_ack(ack(0, 0), begin_ack_a, 64);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
     now_ticks = 15099;
     expect_ack(ack(0, 0), begin_ack_a, 64);
     now_ticks = 15100;
@@ -681,7 +694,7 @@ static void test_timeout_and_deferral(void)
     now_ticks = 0xfffffff0u;
     begin(0, begin_a);
     now_ticks = 14983;
-    expect_ack(ack(0, 0), begin_ack_a, 64);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
     now_ticks = 14984;
     assert(!ack(0, 0).has);
     run_begin_expiry();
@@ -762,6 +775,7 @@ static void test_ring(void)
     expect_ack(ack(0, 0), abort_at_100, sizeof(abort_at_100));
     now_ticks = 10100;
     begin(0, begin_a);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
     status(0, 0x01, 0, 0);
     assert(!ack(0, 0).has);
 }
@@ -802,7 +816,7 @@ static void test_reservation(void)
     begin(0, begin_a);
     assert(esb_ota_relay_is_target(0) && !esb_ota_relay_abort_pending(0));
     assert(radio_begins == 2 && radio_ends == 1 && !radio_owned);
-    expect_ack(ack(0, 0), begin_ack_a, 64);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
 
     reset_world();
     esb_ota_relay_console_cmd(15, "abort");
@@ -814,7 +828,7 @@ static void test_reservation(void)
     begin(0, begin_a);
     assert(esb_ota_relay_is_target(0) && !esb_ota_relay_abort_pending(15));
     assert(radio_begins == 2 && radio_ends == 1 && !radio_owned);
-    expect_ack(ack(0, 0), begin_ack_a, 64);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
 
     for (unsigned gate = 0; gate < 4; gate++) {
         reset_world();
@@ -832,9 +846,10 @@ static void test_reservation(void)
         begin(0, begin_a);
         assert(esb_ota_relay_is_target(0));
         assert(radio_begins == 2 && radio_ends == 1 && !radio_owned);
-        expect_ack(ack(0, 0), begin_ack_a, 64);
+        expect_ack(ping_ack(0), begin_ack_a, 64);
     }
 
+#if defined(CONFIG_RELAY)
     /* Admitting a first target suspends relay; finishing the last target arms
      * the post-OTA cooldown across terminal status, abort, expiry and forget. */
     reset_world();
@@ -844,6 +859,8 @@ static void test_reservation(void)
     assert(relay_ends == 0);
     begin(3, begin_a);
     assert(esb_ota_relay_is_target(3) && relay_suspends == 1);
+    assert(ping_ack(2).packet.data[0] == ESB_OTA_BEGIN_TYPE);
+    assert(ping_ack(3).packet.data[0] == ESB_OTA_BEGIN_TYPE);
     status(2, OTA_STATUS_COMPLETE, 0, 0);
     assert(esb_ota_relay_is_active() && relay_ends == 0);
     status(3, OTA_STATUS_COMPLETE, 0, 0);
@@ -864,6 +881,7 @@ static void test_reservation(void)
     begin(1, begin_a);
     simple(HID_OTA_ABORT, 0xFF);
     assert(!esb_ota_relay_is_active() && relay_ends == 1);
+#endif
 
     reset_world();
     radio_begin_hook = fill_capacity;
@@ -877,7 +895,7 @@ static void test_reservation(void)
     assert(ota_relay.num_targets == 4 && esb_ota_relay_is_target(0));
     assert(radio_begins == 2 && radio_ends == 1);
     expect_begin_status(1, 0, OTA_STATUS_IDLE, OTA_BEGIN_DETAIL_BUSY);
-    expect_ack(ack(0, 0), begin_ack_a, 64);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
 
     reset_world();
     radio_begin_hook = begin_one;
@@ -886,13 +904,13 @@ static void test_reservation(void)
     expect_begin_status(0, 0, OTA_STATUS_IDLE, OTA_BEGIN_DETAIL_BUSY);
     assert(radio_begins == 2 && radio_ends == 1 && !radio_owned);
     assert(!ack(0, 0).has);
-    expect_ack(ack(1, 0), begin_ack_a_one, 64);
+    expect_ack(ping_ack(1), begin_ack_a_one, 64);
     begin(0, begin_b);
     assert(!esb_ota_relay_is_target(0) && esb_ota_relay_is_target(1));
     expect_begin_status(1, 0, OTA_STATUS_IDLE, OTA_BEGIN_DETAIL_BUSY);
     begin(0, begin_a);
     assert(esb_ota_relay_is_target(0) && esb_ota_relay_is_target(1));
-    expect_ack(ack(0, 0), begin_ack_a, 64);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
 
     reset_world();
     setup_ready(0);
@@ -904,7 +922,7 @@ static void test_reservation(void)
     assert(radio_begins == 1 && radio_ends == 1 && !radio_owned);
     assert(radio_claims == 1 && radio_releases == 1 && loss_invalidations == 1);
     expect_ack(ack(0, 0), abort_at_100, sizeof(abort_at_100));
-    expect_ack(ack(1, 0), begin_ack_a_one, 64);
+    expect_ack(ping_ack(1), begin_ack_a_one, 64);
 
     for (unsigned at = 1; at <= 2; at++) {
         reset_world();
@@ -918,7 +936,7 @@ static void test_reservation(void)
         expect_ack(ack(0, 0), abort_at_100, sizeof(abort_at_100));
         assert(esb_ota_relay_is_target(1));
         assert(radio_begins == 1 && radio_ends == 1 && abort_clears == 2);
-        expect_ack(ack(1, 0), begin_ack_a_one, 64);
+        expect_ack(ping_ack(1), begin_ack_a_one, 64);
     }
 }
 
@@ -926,7 +944,7 @@ static void test_begin_duplicate_and_late(void)
 {
     reset_world();
     begin(0, begin_a);
-    expect_ack(ack(0, 0), begin_ack_a, 64);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
     now_ticks = 150;
     begin(0, begin_a);
     assert(report_count == 0 && abort_clears == 1 && relay_suspends == 1);
@@ -948,7 +966,7 @@ static void test_begin_duplicate_and_late(void)
 
     reset_world();
     begin(0, begin_a);
-    expect_ack(ack(0, 0), begin_ack_a, 64); /* ACK could have reached the tracker. */
+    expect_ack(ping_ack(0), begin_ack_a, 64);
     now_ticks = 3100;
     begin(1, begin_a);
     now_ticks = 15100;
@@ -974,7 +992,7 @@ static void test_begin_duplicate_and_late(void)
     /* Once the batch ends, a new session can admit tracker 0 again. */
     begin(0, begin_a);
     assert(esb_ota_relay_is_target(0));
-    expect_ack(ack(0, 0), begin_ack_a, 64);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
 }
 
 static void test_cancellation(void)
@@ -1014,7 +1032,7 @@ static void test_cancellation(void)
     begin(1, begin_a);
     assert(esb_ota_relay_is_target(1) && !esb_ota_relay_abort_pending(1));
     assert(abort_clears == 3);
-    expect_ack(ack(1, 0), begin_ack_a_one, 64);
+    expect_ack(ping_ack(1), begin_ack_a_one, 64);
 
     reset_world();
     setup_ready(0);
@@ -1026,7 +1044,7 @@ static void test_cancellation(void)
     assert(esb_ota_relay_is_target(0) && esb_ota_relay_is_target(1));
     assert(!esb_ota_relay_abort_pending(0) && abort_clears == 3);
     assert(radio_begins == 1 && radio_ends == 1 && !radio_owned);
-    expect_ack(ack(0, 0), begin_ack_a, 64);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
 
     for (size_t byte = 1; byte <= sizeof(ota_relay.tracker[0]); byte++) {
         reset_world();
@@ -1039,7 +1057,7 @@ static void test_cancellation(void)
         assert(copy_fired && deferred_irqs == 1 && delivered_irqs == 1);
         assert(!preempt_ack.has && !esb_ota_relay_abort_pending(0));
         begin(0, begin_a);
-        expect_ack(ack(0, 0), begin_ack_a, 64);
+        expect_ack(ping_ack(0), begin_ack_a, 64);
     }
 
     reset_world();
@@ -1088,7 +1106,7 @@ static void test_forwarding_and_external_calls(void)
 
     uint8_t fw[66] = {0x22, 0};
     for (unsigned i = 2; i < 66; i++) fw[i] = (uint8_t)i;
-    esb_ota_relay_process_tracker_packet(fw, sizeof(fw));
+    receive_tracker_packet(fw, sizeof(fw), now_ticks);
     assert(work_submits == 1 && submitted_work);
     submitted_work->handler(submitted_work);
     assert(sleeps == 6 && report_count == 8);
@@ -1120,7 +1138,7 @@ static void receive_fw_info(uint8_t id, uint8_t tag)
 {
     uint8_t packet[66] = {0x22, id};
     for (unsigned i = 2; i < sizeof(packet); i++) packet[i] = tag + i;
-    esb_ota_relay_process_tracker_packet(packet, sizeof(packet));
+    receive_tracker_packet(packet, sizeof(packet), now_ticks);
 }
 
 static void expect_fw_info(unsigned first, uint8_t id, uint8_t tag, unsigned chunks)
@@ -1180,6 +1198,52 @@ static void test_fw_info_mailbox(void)
         if (forgotten == 0) expect_fw_info(2, 1, 80, 6);
     }
 }
+
+static void test_begin_waits_for_ping(void)
+{
+    reset_world();
+    begin(0, begin_a);
+    data(0, 0xa1, 0xb2, 0xc3);
+    simple(HID_OTA_VERIFY, 0);
+    simple(HID_OTA_ACTIVATE, 0);
+    status(0, OTA_STATUS_READY, 1, 3);
+    status(0, OTA_STATUS_ERROR, 0, 0);
+    assert(!ack(0, 0).has && !report_count && esb_ota_relay_is_target(0));
+
+    now_ticks = 110;
+    expect_ack(ping_ack(0), begin_ack_a, 64);
+    status_at(0, OTA_STATUS_READY, 1, 3, 109);
+    status_at(0, OTA_STATUS_ERROR, 0, 0, 110);
+    assert(!report_count && esb_ota_relay_is_target(0));
+    expect_ack(ack(0, 0), begin_ack_a, 64);
+    now_ticks++;
+    status_at(0, OTA_STATUS_READY, 0, 0, now_ticks);
+    expect_begin_status(0, 0, OTA_STATUS_READY, 0);
+    assert(confirmed_type == ESB_OTA_BEGIN_TYPE && confirmed_sends == 2);
+    expect_ack(ack(0, 0), data_a, 7);
+
+    reset_world();
+    now_ticks = UINT32_MAX;
+    begin(0, begin_a);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
+    now_ticks = 0;
+    status_at(0, OTA_STATUS_BOARD_MISMATCH, 0, 0, now_ticks);
+    expect_begin_status(0, 0, OTA_STATUS_BOARD_MISMATCH, 0);
+    assert(!esb_ota_relay_is_target(0));
+
+    reset_world();
+    begin(0, begin_a);
+    expect_ack(ping_ack(0), begin_ack_a, 64);
+    now_ticks += 15000U;
+    status_at(0, OTA_STATUS_READY, 0, 0, now_ticks);
+    assert(!report_count && !ack(0, 0).has);
+    run_begin_expiry();
+    expect_begin_status(0, 0, OTA_STATUS_ERROR, 0);
+    assert(!esb_ota_relay_is_target(0));
+#if !defined(CONFIG_RELAY)
+    assert(relay_wait_txs == 0 && relay_suspends == 0 && relay_ends == 0);
+#endif
+}
 #endif
 
 #if EXPECT_UNSAFE
@@ -1203,12 +1267,19 @@ static void test_expected_unsafe(void)
 }
 #endif
 
-int main(void)
+int main(int argc, char **argv)
 {
+    (void)argv;
+    assert(argc == 1 || argc == 2);
 #if EXPECT_UNSAFE
     test_expected_unsafe();
     puts("OTA relay expected-unsafe mixed ACK observed");
 #else
+    test_begin_waits_for_ping();
+    if (argc == 2) {
+        puts("OTA relay normal-PING admission replay passed");
+        return 0;
+    }
     test_publication_copy();
     test_publication_stores();
     test_confirmation_preemption();

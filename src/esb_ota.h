@@ -110,9 +110,9 @@ void esb_ota_forget_tracker(uint8_t tracker_id);
 void esb_ota_relay_process_hid(const uint8_t *data, size_t len);
 
 /**
- * Called from esb_ack_handler_cb (radio ISR context) when a tracker
- * in OTA mode sends a status/poll packet. Fills the ACK payload
- * with the OTA data packet matching the tracker's next_seq.
+ * Called from esb_ack_handler_cb (radio ISR context) for normal PINGs
+ * and OTA STATUS polls. The first BEGIN is returned only on a PING.
+ * Once BEGIN is confirmed, STATUS polls pull DATA by next_seq.
  *
  * Uses seq-indexed lookup: the tracker's next_seq from the STATUS
  * packet directly indexes the ring buffer. If the ACK is lost,
@@ -123,7 +123,7 @@ void esb_ota_relay_process_hid(const uint8_t *data, size_t len);
  * @param pipe_id      ESB pipe
  * @param ack_payload  ACK payload to fill
  * @param has_ack      Set to true if ACK payload was filled
- * @param rx_data      Received packet data (STATUS), or NULL
+ * @param rx_data      Received PING or STATUS
  * @param rx_len       Length of rx_data
  */
 void esb_ota_relay_fill_ack(uint8_t tracker_id, uint32_t pipe_id,
@@ -137,8 +137,9 @@ void esb_ota_relay_fill_ack(uint8_t tracker_id, uint32_t pipe_id,
  *
  * @param data   Received ESB packet data
  * @param len    Packet length
+ * @param rx_ticks Radio receive tick attached to this packet in the RX FIFO
  */
-void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len);
+void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len, uint32_t rx_ticks);
 
 /**
  * Process OTA commands from the console.

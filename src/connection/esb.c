@@ -3636,16 +3636,15 @@ static void esb_ack_handler_cb(
 			return;
 		}
 
-		/* If OTA session has a pending command for this tracker
-		 * (e.g., BEGIN before tracker enters OTA mode), override the
-		 * standard PONG with the OTA payload once native TDMA is active. */
-		if (!channel_confirm && !staged_pong
+		/* Only a direct normal PING may start OTA, once native TDMA is active. */
+		if (!channel_confirm && !staged_pong && tracker_id < stored_trackers
+		    && pipe_id == 1U + tracker_id % 7U
 #if defined(CONFIG_RELAY)
 		    && !relay_ota_wait
 #endif
-		    && esb_ota_relay_is_active() && esb_ota_relay_is_target(tracker_id)) {
+		    && esb_ota_relay_is_target(tracker_id)) {
 			bool ota_has_ack = false;
-			esb_ota_relay_fill_ack(tracker_id, pipe_id, ack_payload, &ota_has_ack, NULL, 0);
+			esb_ota_relay_fill_ack(tracker_id, pipe_id, ack_payload, &ota_has_ack, pdu_data, data_length);
 			if (ota_has_ack) {
 				*has_ack_payload = true;
 			}
@@ -3685,6 +3684,9 @@ static void esb_ack_handler_cb(
 	/* ---- OTA status/poll packets from tracker in OTA mode ---- */
 	if (data_length >= 2 && pdu_data[0] == ESB_OTA_STATUS_TYPE) {
 		uint8_t tracker_id = pdu_data[1];
+		if (tracker_id >= stored_trackers || pipe_id != 1U + tracker_id % 7U) {
+			return;
+		}
 #if defined(CONFIG_RELAY)
 		if (!esb_relay_profile_active_locked() || esb_ota_relay_abort_pending(tracker_id))
 #endif
@@ -4856,7 +4858,10 @@ static void event_handler(struct esb_evt const *event)
 				 * into ESB RX overflow during tracker OTA.
 				 */
 				if (rx_payload.data[0] == ESB_OTA_STATUS_TYPE || rx_payload.data[0] == ESB_OTA_FW_INFO_TYPE) {
-					esb_ota_relay_process_tracker_packet(rx_payload.data, rx_payload.length);
+					uint8_t id = rx_payload.data[1];
+					if (id < stored_trackers && rx_payload.pipe == 1U + id % 7U) {
+						esb_ota_relay_process_tracker_packet(rx_payload.data, rx_payload.length, rx_payload.rx_ticks);
+					}
 					break;
 				}
 
@@ -4937,7 +4942,10 @@ static void event_handler(struct esb_evt const *event)
 				/* OTA packets from tracker (status, firmware info) */
 				uint8_t pkt_type = rx_payload.data[0];
 				if (pkt_type == ESB_OTA_STATUS_TYPE || pkt_type == ESB_OTA_FW_INFO_TYPE) {
-					esb_ota_relay_process_tracker_packet(rx_payload.data, rx_payload.length);
+					uint8_t id = rx_payload.data[1];
+					if (rx_payload.length >= 2 && id < stored_trackers && rx_payload.pipe == 1U + id % 7U) {
+						esb_ota_relay_process_tracker_packet(rx_payload.data, rx_payload.length, rx_payload.rx_ticks);
+					}
 					break;
 				}
 
