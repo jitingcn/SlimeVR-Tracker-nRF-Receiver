@@ -19,6 +19,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.modules.setdefault("hid", types.ModuleType("hid"))
 spec = importlib.util.spec_from_file_location("hid_cmd", ROOT / "scripts/hid_cmd.py")
 sender = importlib.util.module_from_spec(spec)

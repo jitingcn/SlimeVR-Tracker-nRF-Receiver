@@ -103,6 +103,7 @@ static inline void host_log(const char *format, ...) { (void)format; }
 def load_client(root):
     # Only the external USB transport dependency is stubbed. Parser and pump
     # are imported intact, and the mixed-report test supplies device.read().
+    sys.path.insert(0, str(root / 'scripts'))
     sys.modules.setdefault('hid', types.ModuleType('hid'))
     spec = importlib.util.spec_from_file_location('event_test_hid_cmd', root / 'scripts/hid_cmd.py')
     module = importlib.util.module_from_spec(spec)

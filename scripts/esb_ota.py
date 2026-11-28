@@ -28,6 +28,8 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from hid_interfaces import PID, VID, main_hid_devices
+
 try:
     import hid
 except ImportError:
@@ -36,8 +38,6 @@ except ImportError:
 
 # ── HID Device ──────────────────────────────────────────────────────
 
-VID = 0x1209
-PID = 0x7690
 REPORT_SIZE = 64  # HID IN/OUT report size (bytes)
 
 # ── HID OTA Report Types ────────────────────────────────────────────
@@ -336,17 +336,8 @@ def looks_like_sd_plus_app(firmware: FirmwareImage, device_base: int) -> bool:
 # ── HID Communication ──────────────────────────────────────────────
 
 def enumerate_receivers() -> list[dict]:
-    """Enumerate all connected SlimeNRF receivers."""
-    devices = hid.enumerate(VID, PID)
-    # Deduplicate by path (some OSes list multiple interfaces)
-    seen = set()
-    unique = []
-    for d in devices:
-        path = d["path"]
-        if path not in seen:
-            seen.add(path)
-            unique.append(d)
-    return unique
+    """Enumerate the main HID interface of connected receivers."""
+    return main_hid_devices(hid)
 
 
 def select_receiver(devices: list[dict], index: int | None = None) -> bytes:
@@ -446,11 +437,13 @@ class OTAClient:
     """Communicates with the receiver via USB HID for OTA firmware updates."""
 
     def __init__(self, device_path: bytes | None = None):
+        if device_path is None:
+            devices = enumerate_receivers()
+            if len(devices) != 1:
+                raise ValueError("Select a unique main HID interface with --receiver N")
+            device_path = devices[0]["path"]
         self.dev = hid.device()
-        if device_path:
-            self.dev.open_path(device_path)
-        else:
-            self.dev.open(VID, PID)
+        self.dev.open_path(device_path)
         self.dev.set_nonblocking(True)
         info = self.dev.get_product_string()
         print(f"Connected: {info}")

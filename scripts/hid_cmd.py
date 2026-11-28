@@ -41,14 +41,14 @@ import threading
 import time
 from typing import Callable
 
+from hid_interfaces import PID, VID, main_hid_devices
+
 try:
     import hid
 except ImportError:
     print("Error: hidapi not installed. Run: pip install hidapi")
     sys.exit(1)
 
-VID = 0x1209
-PID = 0x7690
 REPORT_SIZE = 64
 
 RCV_HID_TYPE_CMD_ACK = 251
@@ -269,25 +269,7 @@ def scale_sens(v: float) -> int:
 
 
 def enumerate_receivers() -> list[dict]:
-    devices = hid.enumerate(VID, PID)
-    # A vendor data path must never be opened as the control interface, even
-    # when another enumeration row omits its usage page.
-    raw_paths = {d["path"] for d in devices if d.get("usage_page") == 0xFF00}
-    unique = {d["path"]: d for d in devices
-              if d["path"] not in raw_paths and d.get("usage_page") == 0x01}
-    for d in devices:
-        if d.get("usage_page") not in (None, 0) or d["path"] in raw_paths:
-            continue
-        serial = d.get("serial_number")
-        if not serial:
-            continue
-        candidates = {item["path"] for item in devices
-                      if item.get("serial_number") == serial
-                      and item["path"] not in raw_paths
-                      and item.get("usage_page") in (0x01, None, 0)}
-        if len(candidates) == 1:
-            unique.setdefault(d["path"], d)
-    return list(unique.values())
+    return main_hid_devices(hid)
 
 
 class HidCmdClient:

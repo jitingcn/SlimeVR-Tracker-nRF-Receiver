@@ -128,6 +128,7 @@ class HidDevice:
 
 def load_ota(device):
     fake_hid = types.ModuleType("hid")
+    sys.path.insert(0, str(ROOT / "scripts"))
     fake_hid.device = lambda: device
     name = "_slimenrf_ota_query_regression"
     spec = importlib.util.spec_from_file_location(name, ROOT / "scripts/esb_ota.py")

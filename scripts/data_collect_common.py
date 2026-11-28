@@ -8,10 +8,8 @@ import queue
 import threading
 import time
 
-SLIME_VID = 0x1209
-SLIME_PID = 0x7690
-DC_USAGE_PAGE = 0xFF00
-CONTROL_USAGE_PAGE = 0x01
+from hid_interfaces import main_hid_devices
+
 COLLECTMETA_OPCODE = 223
 META_MASK_ALL = 0x3F
 META_MASK_BASIC = 1 << 0
@@ -135,21 +133,7 @@ def auto_hid_control_sender(
         warn("Metadata repair control unavailable: hidapi is not installed; use --control-port.")
         return None
 
-    matches = []
-    for item in hid.enumerate(SLIME_VID, SLIME_PID):
-        serial_number = item.get("serial_number")
-        if not serial_number or str(serial_number) != str(receiver_serial):
-            continue
-        if data_hid_path is not None and item.get("path") == data_hid_path:
-            continue
-        usage_page = item.get("usage_page")
-        # The data endpoint is 0xFF00. Prefer the receiver's standard/control
-        # endpoint and reject ambiguous vendor endpoints rather than guessing.
-        if usage_page == DC_USAGE_PAGE:
-            continue
-        if usage_page not in (0x01, CONTROL_USAGE_PAGE, None):
-            continue
-        matches.append(item)
+    matches = main_hid_devices(hid, receiver_serial=receiver_serial, data_hid_path=data_hid_path)
 
     if len(matches) != 1:
         if not matches:
