@@ -111,28 +111,31 @@ int main(void) {
 }
 '''
 collection_common = common + r'''
-static bool dc_active, dc_batch_active;
+static bool dc_active;
 static uint8_t dc_target_tracker_id;
 static uint32_t dc_batch_mask;
 '''
+session = (args.source_root / 'src/data_collect_session.h').read_text()
+collection_common += '\n'.join(function(session, name) for name in (
+    'data_collect_is_active', 'data_collect_get_target_id', 'data_collect_batch_is_active',
+    'data_collect_batch_is_target'))
 collection_checks = r'''
 static void check_membership(void) {
     dc_active=true;
     dc_target_tracker_id=2;
-    dc_batch_active=false;
     dc_batch_mask=0;
     data_collect_forget_tracker(5);
-    assert(dc_active && dc_target_tracker_id==2);
+    assert(data_collect_is_active() && data_collect_get_target_id()==2);
     data_collect_forget_tracker(2);
-    assert(!dc_active && dc_target_tracker_id==UINT8_MAX && !depth);
-    dc_batch_active=true;
+    assert(!data_collect_is_active() && data_collect_get_target_id()==UINT8_MAX && !depth);
     dc_batch_mask=BIT(2)|BIT(5);
     data_collect_forget_tracker(2);
-    assert(dc_batch_active && dc_batch_mask==BIT(5) && !depth);
+    assert(data_collect_batch_is_active() && !data_collect_batch_is_target(2) &&
+           data_collect_batch_is_target(5) && !data_collect_batch_is_target(255) && !depth);
     data_collect_forget_tracker(5);
-    assert(!dc_batch_active && dc_batch_mask==0 && !depth);
+    assert(!data_collect_batch_is_active() && !data_collect_batch_is_target(5) && !depth);
     data_collect_forget_tracker(255);
-    assert(!depth && dc_batch_mask==0);
+    assert(!depth && !data_collect_batch_is_active());
 }
 '''
 cdc = (args.source_root / 'src/data_collect.c').read_text()
@@ -152,22 +155,36 @@ int main(void) {
 hid = (args.source_root / 'src/data_collect_hid.c').read_text()
 hid_fixture = collection_common + r'''
 #define DC_FIFO_SIZE 64U
+#define DC_EP_BUSY_FLAG 0
+#define LOG_WRN(...)
+struct device { int unused; };
+static const struct device usb_hid;
+static const struct device *dc_hdev = &usb_hid;
+static uint8_t dc_fifo[DC_FIFO_SIZE][64];
+static atomic_t dc_ep_busy[1];
+static unsigned dc_frames_sent, dc_send_work;
+static void atomic_clear_bit(atomic_t *p, unsigned bit) { *p &= (atomic_val_t)~BIT(bit); }
+static void k_work_submit(unsigned *work) { assert(work == &dc_send_work); (*work)++; }
 static atomic_t dc_fifo_read, dc_fifo_write;
 static const uint8_t *dc_submitted_report;
 ''' + '\n'.join(function(hid, name) for name in (
-    'dc_fifo_next', 'dc_reset_fifo_locked', 'data_collect_forget_tracker')) + collection_checks + r'''
+    'dc_fifo_next', 'dc_fifo_advance_read', 'dc_input_report_done_cb',
+    'dc_reset_fifo_locked', 'data_collect_forget_tracker')) + collection_checks + r'''
 int main(void) {
     dc_fifo_read=5; dc_fifo_write=20;
     check_membership();
     assert(dc_fifo_read==20 && dc_fifo_write==20);
-    static const uint8_t inflight[64]={0x13};
-    dc_submitted_report=inflight;
+    dc_submitted_report=dc_fifo[63];
+    dc_ep_busy[0]=1;
     dc_fifo_read=63; dc_fifo_write=7;
+    dc_batch_mask=BIT(2);
     data_collect_forget_tracker(2);
-    assert(dc_fifo_read==63 && dc_fifo_write==0 && dc_submitted_report==inflight);
-    dc_submitted_report=NULL;
-    dc_fifo_read=0;
-    assert(dc_fifo_read==dc_fifo_write);
+    assert(!data_collect_batch_is_active() && !data_collect_batch_is_target(2));
+    assert(dc_fifo_read==63 && dc_fifo_write==0 && dc_submitted_report==dc_fifo[63]);
+    assert(dc_ep_busy[0]==1 && dc_frames_sent==0);
+    dc_input_report_done_cb(&usb_hid, dc_fifo[63]);
+    assert(dc_fifo_read==0 && dc_fifo_read==dc_fifo_write && dc_submitted_report==NULL);
+    assert(dc_ep_busy[0]==0 && dc_frames_sent==1 && dc_send_work==1);
     puts("HID slot forget behavior passed");
 }
 '''

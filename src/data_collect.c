@@ -217,7 +217,6 @@ int data_collect_init(void)
 
 	cdc_ready = true;
 	dc_active = false;
-	dc_batch_active = false;
 	dc_batch_mask = 0;
 	k_timer_start(&dc_timer, K_SECONDS(1), K_SECONDS(1));
 
@@ -236,35 +235,9 @@ void data_collect_forget_tracker(uint8_t tracker_id)
 		dc_target_tracker_id = UINT8_MAX;
 	}
 	dc_batch_mask &= ~BIT(tracker_id);
-	dc_batch_active = dc_batch_mask != 0;
 	/* CDC frames share one byte ring; discard queued old-slot frames. */
 	dc_discard_buffer();
 	irq_unlock(key);
-}
-
-bool data_collect_is_active(void)
-{
-	return dc_active;
-}
-
-uint8_t data_collect_get_target_id(void)
-{
-	return dc_target_tracker_id;
-}
-
-bool data_collect_batch_is_active(void)
-{
-	return dc_batch_active;
-}
-
-bool data_collect_batch_is_target(uint8_t tracker_id)
-{
-	return dc_batch_active && tracker_id < MAX_TRACKERS && (dc_batch_mask & BIT(tracker_id)) != 0;
-}
-
-bool data_collect_is_target(uint8_t tracker_id)
-{
-	return dc_active && tracker_id == dc_target_tracker_id;
 }
 
 void data_collect_write(const uint8_t *data, uint8_t len, uint8_t rssi)

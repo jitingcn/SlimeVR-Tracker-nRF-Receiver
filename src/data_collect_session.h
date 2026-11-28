@@ -13,12 +13,36 @@ static void dc_reset_stats_locked(int64_t now);
 
 static bool dc_active;
 static uint8_t dc_target_tracker_id;
-static bool dc_batch_active;
 static uint32_t dc_batch_mask;
 
 #define DC_TIMEOUT_MS 60000
 static int64_t dc_last_rx_time;
 static bool dc_timeout_pending;
+
+bool data_collect_is_active(void)
+{
+	return dc_active;
+}
+
+uint8_t data_collect_get_target_id(void)
+{
+	return dc_target_tracker_id;
+}
+
+bool data_collect_is_target(uint8_t tracker_id)
+{
+	return dc_active && tracker_id == dc_target_tracker_id;
+}
+
+bool data_collect_batch_is_active(void)
+{
+	return dc_batch_mask != 0;
+}
+
+bool data_collect_batch_is_target(uint8_t tracker_id)
+{
+	return tracker_id < MAX_TRACKERS && (dc_batch_mask & BIT(tracker_id)) != 0;
+}
 
 /* Called only for accepted data, in the ESB EVENT ISR. Even if USB cannot
  * forward this packet, the tracker is still producing data.
@@ -42,7 +66,7 @@ struct dc_stopped {
 
 static struct dc_stopped dc_stop_locked(bool batch)
 {
-	if (!(batch ? dc_batch_active : dc_active)) {
+	if (!(batch ? data_collect_batch_is_active() : dc_active)) {
 		return (struct dc_stopped){0};
 	}
 
@@ -57,7 +81,6 @@ static struct dc_stopped dc_stop_locked(bool batch)
 		.batch = batch,
 	};
 	if (batch) {
-		dc_batch_active = false;
 		dc_batch_mask = 0;
 	} else {
 		dc_active = false;
@@ -111,7 +134,7 @@ void data_collect_batch_stop(void)
 static void dc_start(uint8_t tracker_id, uint32_t mask, uint16_t rate_hz, bool batch)
 {
 	unsigned int key = irq_lock();
-	struct dc_stopped stopped = dc_stop_locked(dc_batch_active);
+	struct dc_stopped stopped = dc_stop_locked(data_collect_batch_is_active());
 	if (stopped.mask == 0) {
 		dc_reset_output_locked();
 	}
@@ -121,7 +144,6 @@ static void dc_start(uint8_t tracker_id, uint32_t mask, uint16_t rate_hz, bool b
 	dc_timeout_pending = false;
 	if (batch) {
 		dc_batch_mask = mask;
-		dc_batch_active = mask != 0;
 		for (uint8_t id = 0; id < MAX_TRACKERS; id++) {
 			if (mask & BIT(id)) {
 				esb_publish_remote_command_locked(id, ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON, (uint8_t)rate_hz);
@@ -150,7 +172,7 @@ void data_collect_batch_start(uint32_t mask, uint16_t rate_hz)
 
 static bool dc_expired_locked(void)
 {
-	return (dc_active || dc_batch_active) && k_uptime_get() - dc_last_rx_time > DC_TIMEOUT_MS;
+	return (dc_active || data_collect_batch_is_active()) && k_uptime_get() - dc_last_rx_time > DC_TIMEOUT_MS;
 }
 
 static void dc_timeout_work_handler(struct k_work *work)
@@ -162,7 +184,7 @@ static void dc_timeout_work_handler(struct k_work *work)
 	 * recheck and commit the local stop and all OFF flags in one transaction.
 	 */
 	if (dc_timeout_pending && dc_expired_locked()) {
-		stopped = dc_stop_locked(dc_batch_active);
+		stopped = dc_stop_locked(data_collect_batch_is_active());
 	}
 	dc_timeout_pending = false;
 	irq_unlock(key);

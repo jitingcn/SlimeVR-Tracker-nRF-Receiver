@@ -222,7 +222,7 @@ static void dc_timeout_timer_handler(struct k_timer *timer)
 	ARG_UNUSED(timer);
 	int64_t now = k_uptime_get();
 
-	if ((dc_active || dc_batch_active) && now - dc_last_stats_time >= DC_STATS_INTERVAL_MS) {
+	if ((dc_active || data_collect_batch_is_active()) && now - dc_last_stats_time >= DC_STATS_INTERVAL_MS) {
 		uint32_t period_sent = dc_frames_sent - dc_last_stats_sent;
 		uint32_t period_dropped = dc_frames_dropped - dc_last_stats_dropped;
 		uint32_t period_received = dc_frames_received - dc_last_stats_received;
@@ -261,7 +261,6 @@ int data_collect_init(void)
 	}
 
 	dc_active = false;
-	dc_batch_active = false;
 	dc_batch_mask = 0;
 	dc_frames_sent = 0;
 	dc_frames_dropped = 0;
@@ -280,7 +279,7 @@ SYS_INIT(data_collect_init, APPLICATION, CONFIG_KERNEL_INIT_PRIORITY_DEVICE);
 
 void data_collect_write(const uint8_t *data, uint8_t len, uint8_t rssi)
 {
-	if (!dc_hdev || (!dc_active && !dc_batch_active)) {
+	if (!dc_hdev || (!dc_active && !data_collect_batch_is_active())) {
 		return;
 	}
 
@@ -363,33 +362,7 @@ void data_collect_forget_tracker(uint8_t tracker_id)
 		dc_target_tracker_id = UINT8_MAX;
 	}
 	dc_batch_mask &= ~BIT(tracker_id);
-	dc_batch_active = dc_batch_mask != 0;
 	/* Preserve USB ownership of an in-flight report, discard queued frames. */
 	dc_reset_fifo_locked();
 	irq_unlock(key);
-}
-
-bool data_collect_is_active(void)
-{
-	return dc_active;
-}
-
-uint8_t data_collect_get_target_id(void)
-{
-	return dc_target_tracker_id;
-}
-
-bool data_collect_batch_is_active(void)
-{
-	return dc_batch_active;
-}
-
-bool data_collect_batch_is_target(uint8_t tracker_id)
-{
-	return dc_batch_active && tracker_id < MAX_TRACKERS && (dc_batch_mask & BIT(tracker_id)) != 0U;
-}
-
-bool data_collect_is_target(uint8_t tracker_id)
-{
-	return dc_active && tracker_id == dc_target_tracker_id;
 }
