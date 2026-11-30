@@ -80,14 +80,18 @@ functions = [
     "esb_send_remote_command_test_off_all_tx", "esb_send_remote_command_test_off_all",
     "esb_request_metadata",
 ]
-start = source.index("/* Migration owns an ACK overlay")
+start = source.index("/* Sticky on an unsafe teardown")
 end = source.index("bool esb_channel_is_busy", start)
 production = (source[start:end] + "\nstatic int channel_change_begin(uint8_t, uint8_t, bool, uint8_t, uint32_t);\n"
               "static uint16_t relay_test_capacity_tps(void);\n")
+production = '\n'.join(re.findall(
+    r'^static (?:atomic_t|int64_t) (?:radio_operation_busy|channel_change_pending|channel_change_timeout);',
+    source, re.M)) + '\n' + production
 production += '\n'.join(re.findall(
     r'^static uint32_t decision_\w+[^;]*;', source, re.MULTILINE)) + '\n'
 production += extract.function(header, "esb_rf_channel_encode")
 production += extract.function(header, "esb_rf_channel_decode")
+production += extract.function(source, "esb_rf_channel_resolve")
 production += "\n".join(publication_function(name) for name in functions)
 # Execute exactly the production migration selection and channel wire encoding,
 # with only the unrelated TDMA/metadata ACK fields omitted.

@@ -26,7 +26,7 @@ from relay_support import relay_section, relay_query_helpers, staging_helpers
 
 def function(source, name, occurrence=0):
     matches = list(re.finditer(
-        rf"^(?:static\s+)?(?:int|void|bool|uint32_t)\s+{name}\s*\([^;]*?\)\s*\{{",
+        rf"^(?:static\s+)?(?:int|void|bool|uint8_t|uint32_t)\s+{name}\s*\([^;]*?\)\s*\{{",
         source, re.M))
     start = matches[occurrence].start()
     opening = source.index("{", matches[occurrence].start())
@@ -53,6 +53,7 @@ lifecycle = "\n\n".join(function(esb, name) for name in (
     "esb_initialize_quiet", "esb_home_beacon_send", "esb_radio_operation_stop",
     "radio_operation_begin", "esb_radio_operation_begin", "esb_radio_operation_end",
     "channel_apply"))
+lifecycle = function(esb, "esb_rf_channel_resolve") + '\n' + lifecycle
 lifecycle = startup + "\nstatic atomic_t radio_startup_state;\n\n" + lifecycle
 ack = function(esb, "esb_ack_handler_cb").split("/* ---- Discovery pairing packets", 1)[0]
 ack += "\n downstream_ack++; (void)pipe_id; (void)ack_payload;\n}\n"

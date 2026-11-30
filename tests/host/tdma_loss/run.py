@@ -160,6 +160,7 @@ def production_bodies(source, header=''):
         snapshot = '#define ESB_AUTO_LOSS_TRACKERS 16\n'
         snapshot += block(header, header.index('struct esb_auto_loss_snapshot')) + ';\n'
         snapshot += function(header, 'esb_rf_channel_decode')
+        snapshot += function(source, 'esb_rf_channel_resolve', optional=True)
         snapshot += function(source, 'esb_auto_loss_fence', optional=True)
         snapshot += function(source, 'decision_accept', optional=True)
         snapshot += function(source, 'esb_auto_loss_invalidate')
@@ -169,8 +170,8 @@ def production_bodies(source, header=''):
         snapshot += function(source, 'esb_auto_loss_rebase', optional=True)
         snapshot += function(source, 'esb_reset_all_stats')
 
-    relay = 'static void esb_receive_normal(' in source
-    if relay:
+    relay = 'static int relay_sequence_check(' in source
+    if 'static void esb_receive_normal(' in source:
         # The 17-byte path is its own function; admission = forwarded to HID.
         admission = '''
 static bool normal_admit(uint8_t tracker_id, struct esb_payload payload) {
@@ -258,12 +259,13 @@ def parse_args():
         default=Path(os.environ.get('SOURCE_ROOT', default_root)),
     )
     parser.add_argument('--case', action='append')
+    parser.add_argument('--native', action='store_true', help='compile without peer relay')
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    source = select_relay((args.source_root / 'src/connection/esb.c').read_text())
+    source = select_relay((args.source_root / 'src/connection/esb.c').read_text(), enabled=not args.native)
     header = (args.source_root / 'src/connection/esb.h').read_text()
     fixture = Path(__file__).with_name('fixture.c').read_text()
     prelude, scenarios = fixture.split('/* PRODUCTION BODIES */')
@@ -288,7 +290,7 @@ def main():
             diagnostic_flags = ['-DCONFIG_TDMA_DIAGNOSTICS=1'] if diagnostics else []
             subprocess.run(compiler + flags + diagnostic_flags + [
                 '-I', str(args.source_root / 'src'), '-I', str(args.source_root / 'src/connection'), str(generated), '-o', str(binary)], check=True)
-            defaults = RELAY_CASES + CASES if 'static void esb_receive_normal(' in source else CASES
+            defaults = RELAY_CASES + CASES if 'static int relay_sequence_check(' in source else CASES
             for case in args.case or defaults:
                 subprocess.run([str(binary), case], check=True)
                 print(f'PASS diagnostics={int(diagnostics)} {case}', flush=True)

@@ -26,7 +26,8 @@ static void host_warning(const char *format, ...) { (void)format; }
 #define ESB_PONG_FLAG_TEST_MODE_OFF 32
 #define ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON 52
 #define RF_CHANNEL 1
-#define RADIO_RF_CHANNEL 22
+#define CONFIG_RADIO_RF_CHANNEL 22
+#define RADIO_RF_CHANNEL CONFIG_RADIO_RF_CHANNEL
 #define SYS_STATUS_CONNECTION_ERROR 1
 #define CONFIG_DATA_COLLECT 1
 #define RCV_HID_ST_OK 0

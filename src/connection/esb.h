@@ -77,6 +77,10 @@ static inline uint8_t esb_rf_channel_decode(uint8_t stored)
 	}
 	return stored;
 }
+
+/* Convert a decoded channel to its physical RF channel. */
+uint8_t esb_rf_channel_resolve(uint8_t channel);
+
 // Remote command flags for PONG data[7]
 #define ESB_PONG_FLAG_NORMAL 0x00
 #define ESB_PONG_FLAG_SHUTDOWN 0x01
@@ -201,7 +205,6 @@ void esb_auto_loss_fence(void);
  * The next edge of every stream is anchor-only, including an early returner
  * whose last packet predates this baseline. Snapshot and fence are atomic. */
 void esb_auto_loss_rebase(struct esb_auto_loss_snapshot *out);
-void esb_write_sync(uint16_t led_clock);
 
 // Statistics display control
 bool esb_toggle_stats_detailed(void);                   // Toggle detailed stats on/off
@@ -313,12 +316,6 @@ bool esb_pairing_is_active(void);
 int esb_auto_channel_request(uint8_t channel, uint8_t expected_home, uint32_t generation);
 uint8_t esb_get_receiver_channel(void);         // Get current receiver RF channel (returns 0xFF if default)
 
-// Convenience wrappers for specific commands
-static inline void esb_request_tracker_shutdown(uint8_t tracker_id)
-{
-	esb_send_remote_command(tracker_id, ESB_PONG_FLAG_SHUTDOWN);
-}
-
 static inline void esb_request_all_shutdown(void)
 {
 	esb_send_remote_command_all(ESB_PONG_FLAG_SHUTDOWN);
@@ -338,7 +335,6 @@ void esb_relay_ota_suspend(uint32_t hold_ms);
 void esb_relay_ota_wait_control_tx(void);
 /* Hold native TDMA across inter-batch gaps and tracker reboots after OTA ends. */
 void esb_relay_ota_end(void);
-#endif
 /* Test hook: drop percent% of id's direct uplink (pose and PINGs). */
 void esb_relay_block(uint8_t id, uint8_t percent);
 bool esb_relay_block_mask(uint16_t mask, uint8_t seconds);
@@ -347,5 +343,6 @@ int esb_relay_layout_set(const char *name, uint16_t value);
 void esb_relay_print_status(void);
 void esb_relay_print_diagnostics(void);
 void esb_relay_print_pool(void);
+#endif
 
 #endif

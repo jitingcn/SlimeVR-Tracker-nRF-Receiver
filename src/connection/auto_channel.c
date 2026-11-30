@@ -240,8 +240,7 @@ static uint32_t random_next(void)
 
 static uint8_t effective_channel(void)
 {
-	uint8_t channel = esb_get_receiver_channel();
-	return channel == 0xFF ? CONFIG_RADIO_RF_CHANNEL : channel;
+	return esb_rf_channel_resolve(esb_get_receiver_channel());
 }
 
 static void reset_sweep(void)

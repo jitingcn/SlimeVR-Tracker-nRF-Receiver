@@ -255,7 +255,7 @@ static void test_private_host_stats(void)
 	CHECK(hid_out[2].pkt[4] == 2 && hid_out[2].pkt[5] == 2);
 	CHECK(esb_forward_tracker_packet(status, 60));
 	CHECK(hid_out[3].pkt[4] == 0 && hid_out[3].pkt[5] == 0);
-	CHECK(priv.gap_events == native.gap_events && priv.normal_packets == native.normal_packets);
+	CHECK(priv.normal_packets == native.normal_packets);
 	relay_direct_pose = false;
 	relay_profile = 0;
 }

@@ -138,17 +138,14 @@ static const uint16_t tdma_cap_ladder[] = {220, 180, 150, 130, 115};
 struct packet_stats {
 	uint32_t total_received;    // Total number of packets received (excluding duplicates)
 	uint32_t normal_packets;    // Number of packets received in normal sequence
-	uint32_t gap_events;        // Number of gap events (potential packet loss)
 	uint32_t out_of_order;      // Number of out-of-order packets
 	uint32_t duplicate_packets; // Number of duplicate packets
 	uint32_t restart_events;    // Number of restart events
 	uint32_t total_gaps;        // Total number of gaps (estimated packet loss)
-	uint32_t last_sequence;     // Last normal sequence number
 	uint64_t last_packet_time;  // Timestamp of the last received packet
-	bool first_packet;          // Flag indicating if it's the first packet
 	// TPS calculation related
-	uint32_t packets_in_last_second; // Number of packets in the last second
 	uint64_t last_tps_time;          // Last TPS calculation timestamp
+	uint32_t packets_in_last_second; // Number of packets in the last second
 	uint32_t current_tps;            // Current TPS (packets per second)
 	/* Cumulative cursor for counts already admitted in type-3 records. */
 	uint32_t status_reported_received;
@@ -286,6 +283,8 @@ static void tdma_loss_reset_windows(void)
 }
 
 static atomic_t radio_operation_busy;
+static atomic_t channel_change_pending;
+static int64_t channel_change_timeout;
 
 static inline uint32_t tdma_pack_config(uint8_t slot, uint8_t total, uint8_t slot_ticks, uint8_t epoch)
 {
@@ -982,8 +981,6 @@ static uint16_t relay_test_capacity_tps(void)
 {
 	return relay_profile ? relay_receiver_geometry.tps : 0;
 }
-static atomic_t channel_change_pending;
-static int64_t channel_change_timeout;
 
 static bool relay_layout_stageable(uint8_t direct)
 {
@@ -1616,9 +1613,6 @@ static void tdma_recalculate(bool forced)
 	}
 }
 
-/* Migration owns an ACK overlay, never the generic command slots. Delivery
- * echoes are not execution barriers: a tracker may move before echoing. */
-static atomic_t radio_operation_busy;
 /* Sticky on an unsafe teardown: never reinitialize/release a faulted RADIO. */
 static bool esb_radio_fault;
 enum esb_radio_startup {
@@ -1627,11 +1621,10 @@ enum esb_radio_startup {
 	ESB_RADIO_STARTUP_FAILED,
 };
 static atomic_t radio_startup_state;
-static atomic_t channel_change_pending;
+/* Migration owns an ACK overlay; echoes are not execution barriers. */
 static uint8_t pending_channel;
 static uint8_t channel_command;
 static uint32_t channel_target_mask;
-static int64_t channel_change_timeout;
 static bool channel_change_automatic;
 static uint32_t channel_change_generation;
 static uint8_t channel_change_old_home;
@@ -1895,10 +1888,7 @@ void esb_get_auto_loss_snapshot(struct esb_auto_loss_snapshot *out)
 	out->ready_mask = decision_ready_mask & tdma_active_mask;
 	out->layout_epoch = tdma_config_epoch;
 	out->cap_pending = tdma_cap_level != tdma_published_cap_level;
-	out->home = esb_rf_channel_decode(receiver_rf_channel);
-	if (out->home == ESB_RF_CHANNEL_DEFAULT) {
-		out->home = RADIO_RF_CHANNEL;
-	}
+	out->home = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
 	out->eligible = esb_loss_operations_idle();
 	uint32_t desired = (uint32_t)atomic_get(&tdma_shadow_desired_mask);
 	out->relay_eligible = out->eligible
@@ -2564,8 +2554,6 @@ static int check_packet_sequence(uint8_t tracker_id, uint8_t received_seq)
 		tracker_slots[tracker_id].last_packet_sequence = received_seq;
 		tracker_slots[tracker_id].sequence_initialized = true;
 		stats->normal_packets++;
-		stats->last_sequence = received_seq;
-		stats->first_packet = false;
 		decision_accept(tracker_id, 0);
 		LOG_DBG("First packet: tracker=%d, seq=%d", tracker_id, received_seq);
 		return 0;
@@ -2588,7 +2576,6 @@ static int check_packet_sequence(uint8_t tracker_id, uint8_t received_seq)
 		packet_stats_count(stats);
 		tracker_slots[tracker_id].last_packet_sequence = received_seq;
 		stats->normal_packets++;
-		stats->last_sequence = received_seq;
 		decision_accept(tracker_id, 0);
 		LOG_DBG("Normal packet: tracker=%d, seq=%d", tracker_id, received_seq);
 		return 0;
@@ -2632,7 +2619,6 @@ static int check_packet_sequence(uint8_t tracker_id, uint8_t received_seq)
 		decision_ready_mask &= ~BIT(tracker_id);
 		decision_fence_mask |= BIT(tracker_id);
 		tracker_slots[tracker_id].last_packet_sequence = received_seq;
-		stats->last_sequence = received_seq;
 		// Restart events are kept at WARNING level because this is important information
 		LOG_WRN(
 			"Tracker restart detected: tracker=%d, last_seq=%d, new_seq=%d, jump=%d",
@@ -2648,12 +2634,10 @@ static int check_packet_sequence(uint8_t tracker_id, uint8_t received_seq)
 	if (diff_forward > 0 && diff_forward <= 80) {
 		stats->total_received++;
 		packet_stats_count(stats);
-		stats->gap_events++;
 		uint8_t gaps = diff_forward - 1;
 		stats->total_gaps += gaps; // Estimate number of lost packets
 		decision_accept(tracker_id, gaps);
 		tracker_slots[tracker_id].last_packet_sequence = received_seq;
-		stats->last_sequence = received_seq;
 		// Log single gap only at DEBUG level to reduce output (summary statistics will show total gaps)
 		LOG_DBG("Gap detected: tracker=%d, seq=%d, gap=%d (forward=%d)", tracker_id, received_seq, gaps, diff_forward);
 		return 1;
@@ -2970,8 +2954,6 @@ static uint16_t raw_arq_expected_seq;
 static bool raw_arq_seq_initialized;
 static uint16_t raw_arq_gap_queue[RAW_ARQ_MAX_GAPS];
 static uint8_t raw_arq_gap_count;
-static uint32_t raw_arq_gaps_detected;
-static uint32_t raw_arq_retransmits_received;
 
 /* Called from esb_ack_handler_cb (ISR context) when raw data packet arrives.
  * Updates gap queue and builds ACK payload with retransmit requests. */
@@ -3000,7 +2982,6 @@ static void raw_arq_process_isr(uint16_t received_seq, struct esb_payload *ack_p
 		for (uint16_t i = 0; i < to_add; i++) {
 			raw_arq_gap_queue[raw_arq_gap_count++] = (uint16_t)(expected + i);
 		}
-		raw_arq_gaps_detected += (uint32_t)diff;
 		raw_arq_expected_seq = received_seq + 1;
 	} else if (diff < 0 && diff > -100) {
 		/* Retransmitted (out-of-order) packet: remove from gap queue */
@@ -3009,7 +2990,6 @@ static void raw_arq_process_isr(uint16_t received_seq, struct esb_payload *ack_p
 				/* O(1) swap-delete — ISR must stay short */
 				raw_arq_gap_queue[i] = raw_arq_gap_queue[raw_arq_gap_count - 1];
 				raw_arq_gap_count--;
-				raw_arq_retransmits_received++;
 				break;
 			}
 		}
@@ -3057,8 +3037,6 @@ static void raw_arq_reset(void)
 {
 	raw_arq_seq_initialized = false;
 	raw_arq_gap_count = 0;
-	raw_arq_gaps_detected = 0;
-	raw_arq_retransmits_received = 0;
 }
 
 #if defined(CONFIG_RELAY)
@@ -3183,7 +3161,6 @@ static void relay_host_stats_publish(uint8_t id, uint8_t skipped)
 	struct packet_stats *stats = &tracker_slots[id].stats;
 	stats->total_received++;
 	if (skipped) {
-		stats->gap_events++;
 		stats->total_gaps += skipped;
 	} else {
 		stats->normal_packets++;
@@ -4205,7 +4182,6 @@ static void esb_receive_ping(const struct esb_payload *payload, uint32_t event_t
 		uint16_t confirmed_token = 0;
 #if defined(CONFIG_RELAY)
 		if (ping_ack_flag == ESB_PONG_FLAG_OTA_QUERY_INFO) {
-			unsigned int key = irq_lock();
 			/* Expand the queued 32-bit RX timestamp against current uptime.
 			 * The receive timestamp predates the ACK for this same PING. */
 			uint64_t now_ticks = k_uptime_ticks();
@@ -4221,7 +4197,6 @@ static void esb_receive_ping(const struct esb_payload *payload, uint32_t event_t
 				tracker_slots[tracker_id].query_advertised = false;
 				relay_query_begin();
 			}
-			irq_unlock(key);
 		} else
 #endif
 		{
@@ -4629,7 +4604,6 @@ static void esb_receive_composite(const struct esb_payload *payload, uint32_t ev
 	esb_execute_composite(payload, event_ticks, false, &validated);
 }
 
-#if defined(CONFIG_RELAY)
 /* One 17-byte pose frame, received directly or extracted from a granted repair.
  * Relayed frames skip the slot-timing diagnostic (they arrive in the head's
  * slot) and are otherwise processed exactly like direct ones, so HID output
@@ -4655,10 +4629,15 @@ static void esb_receive_normal(struct esb_payload *payload, uint32_t event_ticks
 	}
 
 	uint8_t received_sequence = payload->data[16];
+#if defined(CONFIG_RELAY)
 	if (!relayed && relay_block_drop(tracker_id, received_sequence)) {
 		return;
 	}
 	int seq_result = relay_sequence_check(tracker_id, received_sequence, relayed, (uint8_t)payload->rssi);
+#else
+	ARG_UNUSED(relayed);
+	int seq_result = check_packet_sequence(tracker_id, received_sequence);
+#endif
 	if (payload->pipe == 1 + (tracker_id % 7)) {
 		tdma_shadow_observe(tracker_id, TDMA_SHADOW_EVIDENCE_DATA);
 	}
@@ -4688,14 +4667,17 @@ static void esb_receive_normal(struct esb_payload *payload, uint32_t event_ticks
 		);
 	}
 
-	// Forward packet for other cases (normal, potential loss, reboot)
+#if defined(CONFIG_RELAY)
 	if (payload->data[0] == 0) {
 		relay_take_caps(tracker_id, payload->data);
 	}
-	relay_hid_packet(payload->data,
-					   payload->rssi); // write to hid endpoint
+	relay_hid_packet(payload->data, payload->rssi);
+#else
+	esb_forward_tracker_packet(payload->data, payload->rssi);
+#endif
 }
 
+#if defined(CONFIG_RELAY)
 static void esb_receive_peer_report(const struct esb_payload *payload, uint32_t event_ticks)
 {
 	struct relay_peer_report report;
@@ -4976,7 +4958,7 @@ static void event_handler(struct esb_evt const *event)
 					LOG_WRN("Unexpected pairing packet type %u", step);
 				}
 				break;
-			} break;
+			}
 			case ESB_PING_LEN: {
 				/*
 				 * OTA STATUS/FW_INFO share PING length (13). Must not run PING
@@ -5011,60 +4993,8 @@ static void event_handler(struct esb_evt const *event)
 				/* Non-PING length-13 OTA types handled at case entry. */
 			} break;
 			case 17: // 16 bytes data + 1 byte sequence number
-#if defined(CONFIG_RELAY)
 				esb_receive_normal(&rx_payload, current_rx_ticks, false);
 				break;
-#else
-			{
-				if (rx_payload.data[0] > 223) {
-					break;
-				}
-				uint8_t tracker_id = rx_payload.data[1];
-
-#if defined(CONFIG_TDMA_DIAGNOSTICS)
-				// TDMA Slot Check for Data (Type 17)
-				tdma_check_slot(tracker_id, current_rx_ticks, rx_payload.rssi);
-#endif
-
-				if (tracker_id >= stored_trackers || tracker_id >= MAX_TRACKERS) {
-					continue;
-				}
-
-				uint8_t received_sequence = rx_payload.data[16];
-				int seq_result = check_packet_sequence(tracker_id, received_sequence);
-				if (rx_payload.pipe == 1 + (tracker_id % 7)) {
-					tdma_shadow_observe(tracker_id, TDMA_SHADOW_EVIDENCE_DATA);
-				}
-				// Decide whether to forward the packet based on the sequence check result
-				// seq_result: 0=normal, 1=potential loss, 2=out of order, 3=reboot, 4=duplicate
-				if (seq_result == 4) {
-					LOG_DBG("TRK %d: Duplicate packet seq=%d, dropped", tracker_id, received_sequence);
-					// Drop duplicate packet
-					break;
-				}
-				if (seq_result == 2) {
-					LOG_DBG("TRK %d: Out-of-order packet seq=%d, dropped", tracker_id, received_sequence);
-					// Drop out-of-order packet to avoid incorrect pose calculation
-					break;
-				}
-
-				if (seq_result == 3 && atomic_get(&test_all_state_valid)) {
-					/* Quick reboot with ambiguous PING counter: drop the
-					 * sticky confirmation and re-arm the grace. The pending
-					 * command itself is left alone — ACK PONGs are PING-
-					 * driven; the PING restart/timeout path parks the flag
-					 * before the next ACK. */
-					atomic_and(&test_all_confirmed_mask, (atomic_val_t)~BIT(tracker_id));
-					atomic_set(
-						&test_all_ready_after_ms[tracker_id],
-						(atomic_val_t)((uint32_t)k_uptime_get() + TEST_ALL_JOIN_CONFIG_GRACE_MS)
-					);
-				}
-
-				// Forward packet for other cases (normal, potential loss, reboot)
-				esb_forward_tracker_packet(rx_payload.data, rx_payload.rssi);
-			} break;
-#endif
 			default: {
 				/* OTA packets from tracker (status, firmware info) */
 				uint8_t pkt_type = rx_payload.data[0];
@@ -5224,11 +5154,7 @@ static int esb_initialize_internal(bool tx, bool quiet)
 	err = esb_init(&config);
 
 	if (!err) {
-		// Use saved channel if available, otherwise use default (stored is encoded)
-		uint8_t channel_to_use = esb_rf_channel_decode(receiver_rf_channel);
-		if (channel_to_use == ESB_RF_CHANNEL_DEFAULT) {
-			channel_to_use = RADIO_RF_CHANNEL;
-		}
+		uint8_t channel_to_use = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
 		err = esb_set_rf_channel(channel_to_use);
 		if (!err && !quiet) {
 			LOG_INF("Set RF channel to %u", channel_to_use);
@@ -6756,8 +6682,8 @@ void esb_set_remote_confirm_cb(esb_remote_confirm_cb_t cb)
 static int channel_apply(uint8_t encoded)
 {
 	uint8_t old = receiver_rf_channel;
-	uint8_t decoded = esb_rf_channel_decode(encoded);
-	uint8_t old_decoded = esb_rf_channel_decode(old);
+	uint8_t home = esb_rf_channel_resolve(esb_rf_channel_decode(encoded));
+	uint8_t old_home = esb_rf_channel_resolve(esb_rf_channel_decode(old));
 	int err = esb_stop_rx();
 	if (err) {
 		return err;
@@ -6767,7 +6693,7 @@ static int channel_apply(uint8_t encoded)
 		esb_rx_discontinuity();
 	}
 	if (!err) {
-		err = esb_set_rf_channel(decoded == ESB_RF_CHANNEL_DEFAULT ? RADIO_RF_CHANNEL : decoded);
+		err = esb_set_rf_channel(home);
 	}
 	if (!err) {
 		err = esb_start_rx();
@@ -6783,8 +6709,7 @@ static int channel_apply(uint8_t encoded)
 		}
 		if (!restore) {
 			esb_rx_discontinuity();
-			restore = esb_set_rf_channel(old_decoded == ESB_RF_CHANNEL_DEFAULT
-				? RADIO_RF_CHANNEL : old_decoded);
+			restore = esb_set_rf_channel(old_home);
 		}
 		if (!restore) {
 			restore = esb_start_rx();
@@ -6799,8 +6724,6 @@ static int channel_apply(uint8_t encoded)
 		return err;
 	}
 	receiver_rf_channel = encoded;
-	uint8_t home = decoded == ESB_RF_CHANNEL_DEFAULT ? RADIO_RF_CHANNEL : decoded;
-	uint8_t old_home = old_decoded == ESB_RF_CHANNEL_DEFAULT ? RADIO_RF_CHANNEL : old_decoded;
 	if (home != old_home) {
 		LOG_INF("Receiver home channel changed from %u to %u", old_home, home);
 	}
@@ -6832,10 +6755,7 @@ static int channel_change_begin(uint8_t encoded, uint8_t command, bool manual,
 		return -EBUSY;
 	}
 #endif
-	uint8_t home = esb_rf_channel_decode(receiver_rf_channel);
-	if (home == ESB_RF_CHANNEL_DEFAULT) {
-		home = RADIO_RF_CHANNEL;
-	}
+	uint8_t home = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
 	if (!manual && (!auto_channel_decision_valid(generation) ||
 			home != expected_home || esb_pairing)) {
 		irq_unlock(key);
@@ -6873,10 +6793,7 @@ static void channel_change_poll(void)
 		LOG_ERR("Receiver channel migration failed: %d", err);
 	}
 	if (channel_change_automatic) {
-		uint8_t home = esb_rf_channel_decode(receiver_rf_channel);
-		if (home == ESB_RF_CHANNEL_DEFAULT) {
-			home = RADIO_RF_CHANNEL;
-		}
+		uint8_t home = esb_rf_channel_resolve(esb_rf_channel_decode(receiver_rf_channel));
 		auto_channel_migration_complete(channel_change_generation,
 			channel_change_old_home, home,
 			err == 0 && home != channel_change_old_home);
@@ -6945,6 +6862,11 @@ int esb_clear_receiver_channel(void)
 uint8_t esb_get_receiver_channel(void)
 {
 	return esb_rf_channel_decode(receiver_rf_channel);
+}
+
+uint8_t esb_rf_channel_resolve(uint8_t channel)
+{
+	return channel == ESB_RF_CHANNEL_DEFAULT ? CONFIG_RADIO_RF_CHANNEL : channel;
 }
 
 /* Thread context only; failed reads never replace the published roster. */

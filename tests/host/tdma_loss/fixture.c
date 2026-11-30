@@ -89,7 +89,8 @@ static void test_all_invalidate_tracker(uint8_t id, int64_t at)
 #define BUILD_ASSERT(x) _Static_assert(x, #x)
 #define ESB_RF_CHANNEL_DEFAULT 255
 #define ESB_RF_CHANNEL_ZERO_ENC 128
-#define RADIO_RF_CHANNEL 22
+#define CONFIG_RADIO_RF_CHANNEL 22
+#define RADIO_RF_CHANNEL CONFIG_RADIO_RF_CHANNEL
 static bool self_ota, esb_pairing, esb_clearing, esb_radio_fault, busy;
 static bool abort_pending[MAX_TRACKERS];
 static uint8_t receiver_rf_channel = ESB_RF_CHANNEL_DEFAULT;

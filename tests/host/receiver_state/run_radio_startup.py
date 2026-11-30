@@ -35,7 +35,8 @@ boot += '\n' + function(esb, 'esb_thread')
 scan_defines = '\n'.join(re.findall(
     r'^#define (?:RSSI_SCAN_(?:FIRST_CHANNEL|LAST_CHANNEL|SAMPLES_PER_CH|SWEEPS|INTER_SWEEP_MS)|RSSI_SAMPLE_MAX)\b[^\n]*',
     scan, re.M))
-scan_body = scan[scan.index('static uint8_t get_current_effective_channel'):]
+scan_body = function(esb, 'esb_rf_channel_resolve') + '\n'
+scan_body += scan[scan.index('static uint8_t get_current_effective_channel'):]
 hid = (SRC / 'rcv_hid_cmd.h').read_text()
 statuses = '\n'.join(re.findall(r'^#define RCV_HID_ST_(?:EBUSY|STARTED)\b[^\n]*', hid, re.M))
 control = '\n'.join(function(commands, name) for name in (

@@ -215,11 +215,7 @@ disable:
 
 static uint8_t get_current_effective_channel(void)
 {
-	uint8_t ch = esb_get_receiver_channel();
-	if (ch == 0xFF) {
-		ch = CONFIG_RADIO_RF_CHANNEL;
-	}
-	return ch;
+	return esb_rf_channel_resolve(esb_get_receiver_channel());
 }
 
 static bool better_channel(
