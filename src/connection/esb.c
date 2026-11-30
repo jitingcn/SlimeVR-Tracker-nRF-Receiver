@@ -4404,7 +4404,8 @@ static void relay_learning_thread(void)
 		}
 	}
 }
-K_THREAD_DEFINE(relay_learning_thread_id, 1536, relay_learning_thread, NULL, NULL, NULL, 3, 0, 0);
+K_THREAD_DEFINE(relay_learning_thread_id, 1536, relay_learning_thread,
+	NULL, NULL, NULL, RELAY_LEARNING_THREAD_PRIORITY, 0, 0);
 
 /* Copy accepted output records; timestamp, sequence and freeze evidence stay
  * in the ISR. 128 records cover >40 ms at three records per pose at 1300 Hz. */
@@ -4463,7 +4464,8 @@ static void relay_hid_thread(void)
 		if (!relay_hid_step(&record, &pending)) k_usleep(200);
 	}
 }
-K_THREAD_DEFINE(relay_hid_thread_id, 768, relay_hid_thread, NULL, NULL, NULL, 3, 0, 0);
+K_THREAD_DEFINE(relay_hid_thread_id, 768, relay_hid_thread,
+	NULL, NULL, NULL, RELAY_HID_THREAD_PRIORITY, 0, 0);
 #endif
 
 struct composite_result {
@@ -8166,5 +8168,5 @@ static void relay_control_thread(void)
 	}
 }
 K_THREAD_DEFINE(relay_control_thread_id, 1536, relay_control_thread,
-	NULL, NULL, NULL, 1, 0, 0);
+	NULL, NULL, NULL, RELAY_CONTROL_THREAD_PRIORITY, 0, 0);
 #endif
