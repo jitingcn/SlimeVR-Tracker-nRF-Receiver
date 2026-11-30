@@ -334,11 +334,11 @@ static void button_thread(void)
 			// Handle long press actions with proper sequencing
 			if (hold_duration >= 10000 && !long_press_10s_handled) // 10 seconds - DFU mode
 			{
-				LOG_INF("DFU mode requested (10s)");
-				set_led(SYS_LED_PATTERN_ERROR_D, SYS_LED_PRIORITY_HIGHEST);
-				sys_enter_dfu(false);
 				long_press_10s_handled = true;
-				return; // Exit thread as system will reboot
+#if DFU_EXISTS
+				LOG_INF("DFU mode requested (10s)");
+				sys_enter_dfu(false);
+#endif
 			}
 			// Note: 5s function is no longer triggered during hold, only checked on release
 		}
