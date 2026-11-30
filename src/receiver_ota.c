@@ -14,6 +14,7 @@
 #include "connection/esb.h"
 #include "hid.h"
 #include "build_defines.h"
+#include "ota_workspace.h"
 #include "thread_priority.h"
 
 #include <zephyr/kernel.h>
@@ -94,18 +95,6 @@ LOG_MODULE_REGISTER(receiver_ota, LOG_LEVEL_INF);
 
 K_THREAD_STACK_DEFINE(rcv_ota_writer_stack, RCV_OTA_WRITER_STACK_SIZE);
 static struct k_thread rcv_ota_writer_thread;
-
-/* Double-buffered page write request */
-struct page_write_req {
-	union {
-		uint8_t data[RCV_OTA_FLASH_PAGE_SIZE];
-		uint32_t words[RCV_OTA_FLASH_PAGE_SIZE / sizeof(uint32_t)];
-	};
-	uint32_t addr;
-	uint16_t len;
-};
-
-static struct page_write_req page_write_reqs[2];
 
 /* Per-slot semaphores: ensure a slot's data is not overwritten while
  * the writer thread is still flash-writing from it. */
@@ -748,7 +737,7 @@ static void rcv_ota_handle_data(const uint8_t *data, size_t len)
 			return;
 		}
 
-		memcpy(&page_write_reqs[slot].data[rcv_ota.page_buf_offset], &payload[copied], chunk);
+		memcpy(&ota_workspace.pages[slot].data[rcv_ota.page_buf_offset], &payload[copied], chunk);
 		rcv_ota.page_buf_offset += chunk;
 		copied += chunk;
 
@@ -885,7 +874,7 @@ static void rcv_ota_writer_fn(void *p1, void *p2, void *p3)
 			continue;
 		}
 
-		struct page_write_req *req = &page_write_reqs[cmd];
+		struct page_write_req *req = &ota_workspace.pages[cmd];
 		uint32_t addr = req->addr;
 		int err;
 
@@ -1041,7 +1030,7 @@ static void rcv_ota_do_activate(void)
 {
 #if RCV_OTA_NEEDS_BL_SETTINGS
 	/* VERIFY drains all queued DATA writes before this slot is reused. */
-	uint32_t *settings = page_write_reqs[0].words;
+	uint32_t *settings = ota_workspace.pages[0].words;
 	int err = flash_read(flash_dev, RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
 			     settings, RCV_OTA_SETTINGS_WORDS * sizeof(*settings));
 	if (err) {
@@ -1098,7 +1087,7 @@ static int rcv_ota_flush_page_buf(void)
 
 	/* The producer already owns this slot while the page is nonempty. */
 	uint8_t slot = rcv_ota.next_write_slot;
-	struct page_write_req *req = &page_write_reqs[slot];
+	struct page_write_req *req = &ota_workspace.pages[slot];
 
 	/* Fill remainder with 0xFF */
 	if (rcv_ota.page_buf_offset < RCV_OTA_FLASH_PAGE_SIZE) {

@@ -65,13 +65,16 @@ typedef atomic_int atomic_t;
 #define atomic_get(a) atomic_load(a)
 #define atomic_set(a,v) atomic_store(a,v)
 #define atomic_clear(a) atomic_store(a,0)
-static bool radio_owned;
-static int esb_radio_self_ota_begin(void) {
-    if (radio_owned) return -EBUSY;
-    radio_owned = true;
-    return 0;
-}
-static void esb_radio_operation_end(void) { assert(radio_owned); radio_owned = false; }
+#define atomic_cas(a, old, new) atomic_compare_exchange_strong(a, &(int){old}, new)
+#define MAX_TRACKERS 16
+static atomic_t radio_operation_busy;
+#define radio_owned (atomic_get(&radio_operation_busy) != 0)
+static bool esb_radio_fault, tracker_ota_active;
+bool receiver_ota_is_active(void);
+static bool esb_ota_relay_is_active(void) { return tracker_ota_active; }
+static bool esb_ota_relay_abort_pending(uint8_t id) { return false; }
+static bool data_collect_is_active(void) { return false; }
+static bool data_collect_batch_is_active(void) { return false; }
 static void esb_auto_loss_invalidate(void) {}
 static bool raw_off_timeout;
 static unsigned raw_stop_calls;
@@ -328,24 +331,26 @@ static void timeout_case(bool aborting) {
     /* Full queue: failed shutdown enqueue must not prevent retirement. */
     uint8_t cmd=WRITER_CMD_VERIFY; for(int i=0;i<4;i++) assert(!k_msgq_put(&page_write_msgq,&cmd,0));
     typeof(rcv_ota) saved=rcv_ota;
-    struct page_write_req saved_reqs[2]; memcpy(saved_reqs,page_write_reqs,sizeof(saved_reqs));
+    struct page_write_req saved_reqs[2]; memcpy(saved_reqs,ota_workspace.pages,sizeof(saved_reqs));
     unsigned old_erases=erases,old_resets=slot_resets,old_purges=purges,old_creates=creates;
     join_failures=2;
     if(aborting) command(HID_OTA_ABORT); else begin(2048);
     assert(last_status[2]==OTA_STATUS_TIMEOUT);
     assert(!memcmp(&saved,&rcv_ota,sizeof(saved)));
+    assert(esb_radio_tracker_ota_begin()==-EBUSY && !radio_owned);
     pending_admission();
     assert(!memcmp(&saved,&rcv_ota,sizeof(saved)));
     /* A second BEGIN must retry join even after the cooperative flag is off. */
     begin(2048);
     assert(joins==2 && last_status[2]==OTA_STATUS_TIMEOUT);
     assert(!memcmp(&saved,&rcv_ota,sizeof(saved)));
-    assert(!memcmp(saved_reqs,page_write_reqs,sizeof(saved_reqs)));
+    assert(!memcmp(saved_reqs,ota_workspace.pages,sizeof(saved_reqs)));
     assert(k_sem_take(slot_sems[saved.next_write_slot],K_NO_WAIT)==-EBUSY);
     assert(erases==old_erases && slot_resets==old_resets && purges==old_purges && creates==old_creates);
     release_and_wait(); assert(writes==1);
     for(uint32_t i=0;i<4096;i++) assert(staging[i]==data_image_byte(i));
     assert(staging[4096]==0xff);
+    assert(esb_radio_tracker_ota_begin()==-EBUSY && !radio_owned);
     if(aborting) {
         command(HID_OTA_ABORT); assert(rcv_ota.state==RCV_OTA_IDLE);
         assert(!k_sem_take(slot_sems[saved.next_write_slot],K_NO_WAIT));
@@ -353,6 +358,9 @@ static void timeout_case(bool aborting) {
     }
     else { begin(2048); assert(rcv_ota.state==RCV_OTA_READY && rcv_ota.image_size==2048); command(HID_OTA_ABORT); }
     assert(rcv_ota_writer_thread.joined);
+    assert(esb_radio_tracker_ota_begin()==0);
+    ota_workspace.ring[0].length=5;
+    esb_radio_operation_end();
 }
 static void verify_timeout(void) {
     begin(256); memset(staging,0x33,256); hold_read=true;
@@ -465,13 +473,31 @@ static void activation_eligibility(void) {
 static void raw_stop_admission(void) {
     command(HID_OTA_QUERY_INFO);
     assert(raw_stop_calls == 0);
+    assert(esb_radio_tracker_ota_begin()==0);
+    tracker_ota_active = true;
+    memset(ota_workspace.ring, 0x5a, sizeof(ota_workspace.ring));
+    esb_radio_operation_end();
+    begin(2048);
+    assert(last_status[2]==OTA_STATUS_IDLE && !receiver_ota_is_active());
+    data_report(0, 60, 60);
+    command(HID_OTA_VERIFY);
+    command(HID_OTA_ACTIVATE);
+    command(HID_OTA_ABORT);
+    assert(!raw_stop_calls && !creates && !erases);
+    const uint8_t *ring = (const uint8_t *)ota_workspace.ring;
+    for(size_t i=0; i<sizeof(ota_workspace.ring); i++) assert(ring[i]==0x5a);
+    tracker_ota_active = false;
     raw_off_timeout = true;
     begin(2048);
     assert(raw_stop_calls == 1 && last_status[2] == OTA_STATUS_TIMEOUT);
     assert(!radio_owned && rcv_ota.state == RCV_OTA_IDLE && creates == 0 && erases == 0);
+    assert(esb_radio_tracker_ota_begin()==0);
+    for(size_t i=0; i<sizeof(ota_workspace.ring); i++) assert(ring[i]==0x5a);
+    esb_radio_operation_end();
     raw_off_timeout = false;
     begin(2048);
     assert(raw_stop_calls == 2 && creates == 1 && rcv_ota.state == RCV_OTA_READY);
+    assert(esb_radio_tracker_ota_begin()==-EBUSY && !radio_owned);
     command(HID_OTA_ABORT);
 }
 static void acl_admission(void) {

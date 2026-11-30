@@ -59,6 +59,14 @@ parser.add_argument('--case', action='append', choices=CASES)
 args = parser.parse_args()
 src = args.source_root / 'src'
 copy_header = without_includes((src / 'receiver_ota_copy.h').read_text())
+workspace_header = without_includes((src / 'ota_workspace.h').read_text())
+radio = (src / 'connection' / 'esb.c').read_text()
+radio_admission = '\n'.join([
+    re.search(r'^enum esb_radio_startup \{[^}]*\};', radio, re.M)[0],
+    'static atomic_t radio_startup_state = ESB_RADIO_READY;',
+    *(function(radio, name) for name in ('radio_operation_begin', 'esb_radio_tracker_ota_begin',
+                                        'esb_radio_self_ota_begin', 'esb_radio_operation_end')),
+])
 receiver = without_includes((src / 'receiver_ota.c').read_text())
 receiver = receiver.replace(function(receiver, 'rcv_ota_send_fw_info'),
                             'static void rcv_ota_send_fw_info(void) {}')
@@ -139,13 +147,14 @@ static void delay_cycles(uint32_t n) {}
     common = prelude[:prelude.index('struct k_sem {')]
     ram = (scenario_dir / 'ram_cases.inc').read_text().replace('/* NVMC_MODEL */', model)
     return common + ram.replace('/* PRODUCTION_SOURCE */', '\n'.join([
-        constants, copy_header, ram_header, ram_receiver, with_nvmc_model(engine),
+        constants, radio_admission, copy_header, ram_header, ram_receiver, with_nvmc_model(engine),
     ]))
 
 
 with tempfile.TemporaryDirectory(prefix='receiver-ota-writer-') as directory:
     root = Path(directory)
-    writer_source = '\n'.join([prelude, constants, copy_header, receiver, copy_source, tests])
+    writer_source = '\n'.join([prelude, constants, radio_admission, copy_header, workspace_header,
+                               'union ota_workspace ota_workspace;', receiver, copy_source, tests])
     for mcuboot, uf2, nrf52833 in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 0, 1), (0, 1, 1)):
         selected = [case for case in cases if writer_case(case, mcuboot, uf2, nrf52833)]
         run_cases(root, writer_source, selected, mcuboot=mcuboot, uf2=uf2, nrf52833=nrf52833)

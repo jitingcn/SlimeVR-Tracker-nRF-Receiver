@@ -44,13 +44,11 @@ static int32_t atomic_get(const atomic_t *p) { return *p; }
 static int32_t atomic_set(atomic_t *p, int32_t v) { int32_t old=*p; *p=v; return old; }
 '''
 ota = select_relay((args.source_root / 'src/esb_ota.c').read_text())
-ota_decls = ota[ota.index('struct ota_tx_entry {'):ota.index('static void fw_info_send_work_handler')]
+ota_decls = ota[ota.index('struct ota_per_tracker {'):ota.index('static void fw_info_send_work_handler')]
 ota_fixture = common + r'''
 #define OTA_MAX_PARALLEL 4
 #define OTA_BEGIN_PACKET_SIZE 64
-#define OTA_DATA_HEADER_SIZE 4
-#define OTA_DATA_MAX_PAYLOAD 60
-#define OTA_TX_RING_SIZE 128
+#define OTA_FW_INFO_PACKET_SIZE 66
 struct k_spinlock { unsigned int unused; };
 typedef unsigned int k_spinlock_key_t;
 static bool relay_locked;

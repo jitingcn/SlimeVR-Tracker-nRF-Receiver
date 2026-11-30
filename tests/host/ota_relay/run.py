@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
     radio_path = root / 'radio_admission.c'
     radio_path.write_text(radio_functions)
     for name in ('esb.h', 'zephyr/kernel.h', 'zephyr/sys/byteorder.h',
-                 'zephyr/sys/crc.h', 'zephyr/logging/log.h'):
+                 'zephyr/sys/crc.h', 'zephyr/logging/log.h', 'zephyr/toolchain.h'):
         stub = root / name
         stub.parent.mkdir(parents=True, exist_ok=True)
         stub.write_text('/* Host declarations are in fixture.c. */\n')
@@ -72,11 +72,13 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
         instrumented_path.write_text(instrumented)
         builds = [('production', source_path, 0, True),
                   ('store-instrumented', instrumented_path, 1, True),
-                  ('native', source_path, 0, False)]
+                  ('native', source_path, 0, False),
+                  ('ram-engine', source_path, 0, False)]
     for name, source, enabled, relay in builds:
         executable = root / name
         subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
             *(['-DCONFIG_RELAY=1', '-DCONFIG_DATA_COLLECT=1'] if relay else []),
+            *(['-DCONFIG_RECEIVER_OTA_RAM_ENGINE=1'] if name == 'ram-engine' else []),
             '-std=c11', '-O0', '-g', '-Wall', '-Wextra',
             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
             '-I', str(root), '-I', str(source_root / 'src'),

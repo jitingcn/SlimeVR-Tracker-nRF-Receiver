@@ -10,6 +10,8 @@
 #define CONFIG_ESB_MAX_PAYLOAD_LENGTH 64
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define __DMB() ((void)0)
+#define __ramfunc
+#define FUNC_NORETURN
 
 #include "globals.h"
 
@@ -383,6 +385,16 @@ static void test_after_store(void *address)
 #undef memset
 #undef memcpy
 
+#if !EXPECT_UNSAFE
+_Static_assert(sizeof(ota_workspace.ring) == 8064, "tracker DATA ring size");
+#if CONFIG_RECEIVER_OTA_RAM_ENGINE
+_Static_assert(sizeof(ota_workspace) == 8064, "RAM engine has no staging slots");
+#else
+_Static_assert(sizeof(ota_workspace.pages) == 8208, "receiver staging slots size");
+_Static_assert(sizeof(ota_workspace) == 8208, "shared staging workspace size");
+#endif
+#endif
+
 static const uint8_t begin_a[64] = {
     [0] = 0xf2, [2] = 0x40, [6] = 0x44, [7] = 0x33,
     [8] = 0x22, [9] = 0x11, [11] = 1, [12] = 1,
@@ -426,6 +438,7 @@ static void reset_world(void)
     memset(ota_abort_expiry_ticks, 0, sizeof(ota_abort_expiry_ticks));
     memset(&fw_info_pending, 0, sizeof(fw_info_pending));
 #if !EXPECT_UNSAFE
+    memset(&ota_workspace, 0, sizeof(ota_workspace));
     memset(&ota_relay_lock, 0, sizeof(ota_relay_lock));
 #endif
     now_ticks = 100;
@@ -735,7 +748,7 @@ static void test_ring(void)
         setup_ready(0);
         data(0, 0xa1, 0xb2, 0xc3);
         expect_ack(ack(0, 0), data_a, 7);
-        watched_copy = ota_relay.ring[0].data;
+        watched_copy = ota_workspace.ring[0].data;
         watched_byte = byte;
         copy_irq = take_ack;
         data(0, 0xd4, 0xe5, 0xf6);
@@ -757,7 +770,7 @@ static void test_ring(void)
     expect_ack(ack(1, 0), first, 7);
     simple(0xf7, 1);
     assert(esb_ota_relay_is_active() && !esb_ota_relay_is_target(1));
-    watched_copy = ota_relay.ring[0].data;
+    watched_copy = ota_workspace.ring[0].data;
     watched_byte = 1;
     copy_irq = take_ack;
     data(128, 0xaa, 0xbb, 0xcc);
@@ -770,7 +783,7 @@ static void test_ring(void)
 
     reset_world();
     setup_ready(0);
-    watched_copy = ota_relay.ring[0].data;
+    watched_copy = ota_workspace.ring[0].data;
     watched_byte = 2;
     copy_irq = cancel_zero;
     data(0, 0xa1, 0xb2, 0xc3);
@@ -860,8 +873,13 @@ static void test_reservation(void)
         esb_radio_fault = gate == 0;
         receiver_ota_active = gate == 1;
         collect_active = true;
+        memset(&ota_workspace, 0x5a, sizeof(ota_workspace));
         begin(0, begin_a);
         assert(!esb_ota_relay_is_active() && !ack(0, 0).has);
+        data(0, 0xa1, 0xb2, 0xc3);
+        simple(HID_OTA_ABORT, 0xff);
+        const unsigned char *bytes = (const unsigned char *)&ota_workspace;
+        for (size_t i = 0; i < sizeof(ota_workspace); i++) assert(bytes[i] == 0x5a);
         assert(radio_begins == 1 && radio_ends == 0 && !radio_owned);
         assert(loss_invalidations == 0 && abort_clears == 0 && collect_active && raw_stops == 0);
         expect_begin_status(0, 0, gate ? OTA_STATUS_IDLE : OTA_STATUS_ERROR,
@@ -884,10 +902,20 @@ static void test_reservation(void)
     }
     reset_world();
     collect_active = raw_stop_timeout = true;
+    memset(&ota_workspace, 0x5a, sizeof(ota_workspace));
+    ota_workspace.ring[0] = (struct ota_tx_entry){{0, 0, 0x5a}, 5};
     begin(0, begin_a);
     expect_begin_status(0, 0, OTA_STATUS_TIMEOUT, 0);
     assert(!esb_ota_relay_is_active() && !collect_active && !radio_owned);
     assert(raw_stops == 1 && !ack(0, 0).has);
+    assert(ota_workspace.ring[0].length == 5);
+    /* Starting after staging reuse must reject old slot bytes, even for a hole below ring_head. */
+    raw_stop_timeout = false;
+    setup_ready(0);
+    data(1, 0xa1, 0xb2, 0xc3);
+    assert(!ack(0, 0).has);
+    const uint8_t fresh[] = {ESB_OTA_DATA_TYPE, 0, 0, 1, 0xa1, 0xb2, 0xc3};
+    expect_ack(ack(0, 1), fresh, sizeof(fresh));
 
 #if defined(CONFIG_RELAY)
     /* Admitting a first target suspends relay; finishing the last target arms

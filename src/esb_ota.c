@@ -42,6 +42,7 @@
 #include "hid.h"
 #include "globals.h"
 #include "connection/esb.h"
+#include "ota_workspace.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/sys/byteorder.h>
@@ -68,10 +69,7 @@ LOG_MODULE_REGISTER(esb_ota_relay, LOG_LEVEL_INF);
  * re-sends the same next_seq and gets the same packet again.
  * No per-tracker read cursor (ring_tail) is needed.
  */
-struct ota_tx_entry {
-	uint8_t data[OTA_DATA_HEADER_SIZE - 2 + OTA_DATA_MAX_PAYLOAD]; /* Sequence + firmware bytes */
-	uint8_t length;                     /* Wire length; 0 = empty */
-};
+union ota_workspace ota_workspace;
 
 /* Per-tracker OTA state */
 struct ota_per_tracker {
@@ -105,8 +103,6 @@ static struct {
 	uint8_t begin_body[OTA_BEGIN_PACKET_SIZE - 3];
 	uint32_t begin_expired_mask;          /* Targets whose BEGIN expired in this batch */
 
-	/* Shared seq-indexed ring buffer (same data for all targets) */
-	struct ota_tx_entry ring[OTA_TX_RING_SIZE];
 	uint32_t ring_head;                   /* Next seq to be written (by HID thread) */
 
 	/* Per-tracker state (indexed by tracker_id, not target index) */
@@ -581,7 +577,7 @@ static void begin_target(const uint8_t *data, size_t len)
 			reset_session_locked();
 			memcpy(ota_relay.begin_body, &pkt[2], sizeof(ota_relay.begin_body));
 			for (size_t i = 0; i < OTA_TX_RING_SIZE; i++) {
-				ota_relay.ring[i].length = 0;
+				ota_workspace.ring[i].length = 0;
 			}
 		}
 		ota_relay.target_ids[ota_relay.num_targets++] = tracker_id;
@@ -676,7 +672,7 @@ void esb_ota_relay_process_hid(const uint8_t *data, size_t len)
 		/* Keep the wire sequence and payload; the ACK supplies type and target ID. */
 		uint16_t seq = sys_get_be16(&data[2]);
 		uint32_t idx = seq & OTA_TX_RING_MASK;
-		struct ota_tx_entry *entry = &ota_relay.ring[idx];
+		struct ota_tx_entry *entry = &ota_workspace.ring[idx];
 
 		size_t packet_len = MIN(len, OTA_DATA_HEADER_SIZE + OTA_DATA_MAX_PAYLOAD);
 		memcpy(entry->data, &data[2], packet_len - 2);
@@ -802,7 +798,7 @@ void esb_ota_relay_fill_ack(uint8_t tracker_id, uint32_t pipe_id,
 	if (command != ESB_OTA_BEGIN_TYPE && rx_data && rx_len >= 5 &&
 	    rx_data[0] == ESB_OTA_STATUS_TYPE) {
 		uint16_t seq = sys_get_be16(&rx_data[3]);
-		const struct ota_tx_entry *slot = &ota_relay.ring[seq & OTA_TX_RING_MASK];
+		const struct ota_tx_entry *slot = &ota_workspace.ring[seq & OTA_TX_RING_MASK];
 		if (seq < ota_relay.ring_head && slot->length && sys_get_be16(slot->data) == seq) {
 			entry = slot;
 		}

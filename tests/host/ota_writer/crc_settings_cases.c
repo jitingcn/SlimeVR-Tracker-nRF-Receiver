@@ -48,12 +48,14 @@ static bool crc_settings_case(const char *name) {
         wait_for_exit();
         assert(reads==4 && reboots==0);
         assert(last_read_addr==RCV_OTA_BOOTLOADER_SETTINGS_ADDR && last_read_size==28);
+        assert(esb_radio_tracker_ota_begin()==-EBUSY && !radio_owned);
         if(settings_error) {
             assert(rcv_ota.state==RCV_OTA_ERROR && last_status[2]==OTA_STATUS_FLASH_ERROR);
             assert(!copies && !settings_erases && !settings_writes);
             assert(flash_memory[RCV_OTA_FLASH_BASE]==0x42);
             assert(!memcmp(settings,initial_settings,sizeof(initial_settings)));
         } else {
+            assert(ota_workspace.pages[0].words[0]==0x89440001);
             assert(copies==1);
             assert_settings(0x89440001,521);
             assert_settings_marker_last(1);

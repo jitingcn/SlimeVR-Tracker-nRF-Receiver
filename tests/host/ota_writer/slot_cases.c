@@ -117,9 +117,9 @@ static void slot_boundary(void)
     assert(rcv_ota.next_write_slot == 1 && rcv_ota.page_buf_offset == 44);
     slot_expect_count(0, 0);
     slot_expect_count(1, 0);
-    assert(!memcmp(page_write_reqs[0].data + 4080, slot_expected_block + 240, 16));
-    assert(!memcmp(page_write_reqs[1].data, slot_expected_block, 44));
-    slot_expect_bytes(page_write_reqs[0].data, 0, 4096);
+    assert(!memcmp(ota_workspace.pages[0].data + 4080, slot_expected_block + 240, 16));
+    assert(!memcmp(ota_workspace.pages[1].data, slot_expected_block, 44));
+    slot_expect_bytes(ota_workspace.pages[0].data, 0, 4096);
 
     release_leaf_gate();
     wait_slot_free(0);
@@ -163,7 +163,7 @@ static void slot_tail(bool padded)
     data_report(68, padded ? 60 : 17, 17);
     wait_leaf();
     assert(rcv_ota.page_buf_offset == 1 && rcv_ota.next_write_slot == 1);
-    assert(page_write_reqs[1].data[0] == 0x03);
+    assert(ota_workspace.pages[1].data[0] == 0x03);
     slot_expect_count(0, 0);
     slot_expect_count(1, 0);
 
@@ -194,8 +194,8 @@ static void slot_exact_page(void)
 static void slot_blocked(void)
 {
     slot_begin_checked(4096, SLOT_CRC_4096);
-    memset(page_write_reqs[0].data, 0x6c, sizeof(page_write_reqs[0].data));
-    memset(page_write_reqs[1].data, 0x93, sizeof(page_write_reqs[1].data));
+    memset(ota_workspace.pages[0].data, 0x6c, sizeof(ota_workspace.pages[0].data));
+    memset(ota_workspace.pages[1].data, 0x93, sizeof(ota_workspace.pages[1].data));
     fail_sem_take = 1;
     data_report(0, 60, 60);
     slot_expect_status(OTA_STATUS_FLASH_ERROR, 0, 0);
@@ -203,8 +203,8 @@ static void slot_blocked(void)
     slot_expect_count(0, 1);
     slot_expect_count(1, 1);
     for (size_t i = 0; i < 4096; i++) {
-        assert(page_write_reqs[0].data[i] == 0x6c);
-        assert(page_write_reqs[1].data[i] == 0x93);
+        assert(ota_workspace.pages[0].data[i] == 0x6c);
+        assert(ota_workspace.pages[1].data[i] == 0x93);
     }
     command(HID_OTA_ABORT);
 
@@ -215,22 +215,22 @@ static void slot_blocked(void)
     slot_send_range(69, 136, 12289, false);
     assert(rcv_ota.page_buf_offset == 4064);
     uint8_t first[4096];
-    memcpy(first, page_write_reqs[0].data, sizeof(first));
+    memcpy(first, ota_workspace.pages[0].data, sizeof(first));
     data_report(136, 60, 60);
     slot_expect_status(OTA_STATUS_FLASH_ERROR, 136, 8160);
     assert(rcv_ota.page_buf_offset == 0 && rcv_ota.next_write_slot == 0);
     slot_expect_count(0, 0);
     slot_expect_count(1, 0);
-    assert(!memcmp(first, page_write_reqs[0].data, sizeof(first)));
-    slot_expect_bytes(page_write_reqs[0].data, 0, 4096);
-    slot_expect_bytes(page_write_reqs[1].data, 4096, 4096);
+    assert(!memcmp(first, ota_workspace.pages[0].data, sizeof(first)));
+    slot_expect_bytes(ota_workspace.pages[0].data, 0, 4096);
+    slot_expect_bytes(ota_workspace.pages[1].data, 4096, 4096);
     uint8_t second[4096];
-    memcpy(second, page_write_reqs[1].data, sizeof(second));
+    memcpy(second, ota_workspace.pages[1].data, sizeof(second));
     data_report(136, 60, 60);
     command(HID_OTA_VERIFY);
     slot_expect_status(OTA_STATUS_FLASH_ERROR, 136, 8160);
-    assert(!memcmp(first, page_write_reqs[0].data, sizeof(first)));
-    assert(!memcmp(second, page_write_reqs[1].data, sizeof(second)));
+    assert(!memcmp(first, ota_workspace.pages[0].data, sizeof(first)));
+    assert(!memcmp(second, ota_workspace.pages[1].data, sizeof(second)));
 
     release_leaf_gate();
     wait_slot_free(0);
@@ -254,7 +254,7 @@ static void slot_invalid_begin(void)
 static void slot_queue_failure(void)
 {
     slot_begin_checked(8193, SLOT_CRC_8193);
-    memset(page_write_reqs[1].data, 0x6c, sizeof(page_write_reqs[1].data));
+    memset(ota_workspace.pages[1].data, 0x6c, sizeof(ota_workspace.pages[1].data));
     slot_send_range(0, 68, 8193, false);
     fail_command = 0;
     data_report(68, 60, 60);
@@ -263,8 +263,8 @@ static void slot_queue_failure(void)
     assert(rcv_ota.next_write_slot == 0 && rcv_ota.page_buf_flash_addr == rcv_ota.staging_base);
     slot_expect_count(0, 0);
     slot_expect_count(1, 1);
-    slot_expect_bytes(page_write_reqs[0].data, 0, 4096);
-    for (size_t i = 0; i < 4096; i++) assert(page_write_reqs[1].data[i] == 0x6c);
+    slot_expect_bytes(ota_workspace.pages[0].data, 0, 4096);
+    for (size_t i = 0; i < 4096; i++) assert(ota_workspace.pages[1].data[i] == 0x6c);
     data_report(68, 60, 60);
     command(HID_OTA_VERIFY);
     slot_expect_status(OTA_STATUS_FLASH_ERROR, 68, 4080);
@@ -281,7 +281,7 @@ static void slot_queue_failure(void)
     assert(rcv_ota.page_buf_offset == 0);
     assert(!writer_created && erases == old_erases);
     slot_expect_count(0, 1);
-    slot_expect_bytes(page_write_reqs[0].data, 0, 4096);
+    slot_expect_bytes(ota_workspace.pages[0].data, 0, 4096);
 
     fail_command = -1;
     slot_begin_checked(4097, SLOT_CRC_4097);
@@ -293,8 +293,8 @@ static void slot_queue_failure(void)
     assert(rcv_ota.page_buf_offset == 1);
     assert(rcv_ota.next_write_slot == 1);
     slot_expect_count(1, 0);
-    assert(page_write_reqs[1].data[0] == 0x03);
-    for (size_t i = 1; i < 4096; i++) assert(page_write_reqs[1].data[i] == 0xff);
+    assert(ota_workspace.pages[1].data[0] == 0x03);
+    for (size_t i = 1; i < 4096; i++) assert(ota_workspace.pages[1].data[i] == 0xff);
     fail_command = -1;
     command(HID_OTA_ABORT);
     assert(!receiver_ota_is_active());
@@ -317,7 +317,7 @@ static void slot_flash_failure(bool erase_failure)
     slot_expect_count(0, 0);
     slot_expect_count(1, 0);
     uint8_t partial[44];
-    memcpy(partial, page_write_reqs[1].data, sizeof(partial));
+    memcpy(partial, ota_workspace.pages[1].data, sizeof(partial));
     slot_expect_bytes(partial, 4096, sizeof(partial));
 
     release_leaf_gate();
@@ -327,7 +327,7 @@ static void slot_flash_failure(bool erase_failure)
     data_report(69, 60, 60);
     slot_expect_status(OTA_STATUS_FLASH_ERROR, 69, 4140);
     assert(rcv_ota.page_buf_offset == 44);
-    assert(!memcmp(partial, page_write_reqs[1].data, sizeof(partial)));
+    assert(!memcmp(partial, ota_workspace.pages[1].data, sizeof(partial)));
     if (!erase_failure) {
         for (size_t i = 0; i < 4096; i++) assert(staging[i] == 0xff);
     }
@@ -371,8 +371,8 @@ static void slot_join_timeout(void)
     assert(rcv_ota.page_buf_offset == 44 && rcv_ota.next_write_slot == 1);
     typeof(rcv_ota) saved = rcv_ota;
     uint8_t first[4096], partial[44];
-    memcpy(first, page_write_reqs[0].data, sizeof(first));
-    memcpy(partial, page_write_reqs[1].data, sizeof(partial));
+    memcpy(first, ota_workspace.pages[0].data, sizeof(first));
+    memcpy(partial, ota_workspace.pages[1].data, sizeof(partial));
     slot_expect_count(0, 0);
     slot_expect_count(1, 0);
 
@@ -386,8 +386,8 @@ static void slot_join_timeout(void)
     begin_with_crc(4096, SLOT_CRC_4096);
     slot_expect_status(OTA_STATUS_TIMEOUT, 69, 4140);
     assert(!memcmp(&saved, &rcv_ota, sizeof(saved)));
-    assert(!memcmp(first, page_write_reqs[0].data, sizeof(first)));
-    assert(!memcmp(partial, page_write_reqs[1].data, sizeof(partial)));
+    assert(!memcmp(first, ota_workspace.pages[0].data, sizeof(first)));
+    assert(!memcmp(partial, ota_workspace.pages[1].data, sizeof(partial)));
     slot_expect_count(0, 0);
     slot_expect_count(1, 0);
 
@@ -414,9 +414,9 @@ static void slot_complete_before_put_returns(uint8_t cmd)
     assert(!slot_immediate_done);
     wait_slot_free(0);
     assert(k_sem_take(slot_sems[0], K_NO_WAIT) == 0);
-    memset(page_write_reqs[0].data, 0xc7, sizeof(page_write_reqs[0].data));
-    page_write_reqs[0].addr = 0x13579bdf;
-    page_write_reqs[0].len = 1234;
+    memset(ota_workspace.pages[0].data, 0xc7, sizeof(ota_workspace.pages[0].data));
+    ota_workspace.pages[0].addr = 0x13579bdf;
+    ota_workspace.pages[0].len = 1234;
     k_sem_give(slot_sems[0]);
     slot_immediate_done = true;
 }
@@ -430,9 +430,9 @@ static void slot_immediate(void)
     after_put = NULL;
     assert(slot_immediate_done && writes == 1);
     assert(rcv_ota.next_write_slot == 1 && rcv_ota.page_buf_offset == 44);
-    assert(page_write_reqs[0].addr == 0x13579bdf && page_write_reqs[0].len == 1234);
-    for (size_t i = 0; i < 4096; i++) assert(page_write_reqs[0].data[i] == 0xc7);
-    slot_expect_bytes(page_write_reqs[1].data, 4096, 44);
+    assert(ota_workspace.pages[0].addr == 0x13579bdf && ota_workspace.pages[0].len == 1234);
+    for (size_t i = 0; i < 4096; i++) assert(ota_workspace.pages[0].data[i] == 0xc7);
+    slot_expect_bytes(ota_workspace.pages[1].data, 4096, 44);
     slot_expect_bytes(staging, 0, 4096);
     slot_expect_count(0, 1);
     slot_expect_count(1, 0);

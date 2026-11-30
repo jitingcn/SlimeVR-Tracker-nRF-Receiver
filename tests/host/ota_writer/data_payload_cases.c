@@ -29,13 +29,13 @@ static int slot_sem_count(unsigned slot) {
 }
 
 static void snapshot_slots(struct slot_snapshot *snapshot) {
-    memcpy(snapshot->requests, page_write_reqs, sizeof(snapshot->requests));
+    memcpy(snapshot->requests, ota_workspace.pages, sizeof(snapshot->requests));
     for (unsigned slot = 0; slot < 2; slot++)
         snapshot->sem_count[slot] = slot_sem_count(slot);
 }
 
 static void assert_slots_unchanged(const struct slot_snapshot *snapshot) {
-    assert(!memcmp(snapshot->requests, page_write_reqs, sizeof(snapshot->requests)));
+    assert(!memcmp(snapshot->requests, ota_workspace.pages, sizeof(snapshot->requests)));
     for (unsigned slot = 0; slot < 2; slot++)
         assert(snapshot->sem_count[slot] == slot_sem_count(slot));
 }
@@ -76,14 +76,14 @@ static void data_payload_image(uint32_t size, bool padded) {
         assert(rcv_ota.next_write_slot == slot);
         assert(slot_sem_count(slot) == 0);
         for (uint32_t i = 0; i < rcv_ota.bytes_written; i++)
-            assert(page_write_reqs[slot].data[i] == data_image_byte(i));
-        assert(!memcmp(page_write_reqs[slot].data + rcv_ota.page_buf_offset,
+            assert(ota_workspace.pages[slot].data[i] == data_image_byte(i));
+        assert(!memcmp(ota_workspace.pages[slot].data + rcv_ota.page_buf_offset,
                        snapshot.requests[slot].data + rcv_ota.page_buf_offset,
                        RCV_OTA_FLASH_PAGE_SIZE - rcv_ota.page_buf_offset));
-        assert(page_write_reqs[slot].addr == snapshot.requests[slot].addr);
-        assert(page_write_reqs[slot].len == snapshot.requests[slot].len);
-        assert(!memcmp(&page_write_reqs[1 - slot], &snapshot.requests[1 - slot],
-                       sizeof(page_write_reqs[0])));
+        assert(ota_workspace.pages[slot].addr == snapshot.requests[slot].addr);
+        assert(ota_workspace.pages[slot].len == snapshot.requests[slot].len);
+        assert(!memcmp(&ota_workspace.pages[1 - slot], &snapshot.requests[1 - slot],
+                       sizeof(ota_workspace.pages[0])));
 
         typeof(rcv_ota) accepted = rcv_ota;
         snapshot_slots(&snapshot);
