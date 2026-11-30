@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define CONFIG_ESB_MAX_PAYLOAD_LENGTH 64
+#define CONFIG_ESB_MAX_PAYLOAD_LENGTH 72
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define __DMB() ((void)0)
 #define __ramfunc
@@ -17,7 +17,7 @@
 
 struct esb_evt;
 struct esb_payload {
-    uint8_t data[64];
+    uint8_t data[CONFIG_ESB_MAX_PAYLOAD_LENGTH];
     uint8_t length;
     uint32_t pipe;
     bool noack;
@@ -191,6 +191,17 @@ static uint8_t crc8_ccitt(uint8_t crc, const void *buffer, size_t size)
         }
     }
     return crc;
+}
+static uint32_t crc32_ieee(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (unsigned b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
+        }
+    }
+    return ~crc;
 }
 
 uint8_t stored_trackers = 4;
@@ -386,12 +397,12 @@ static void test_after_store(void *address)
 #undef memcpy
 
 #if !EXPECT_UNSAFE
-_Static_assert(sizeof(ota_workspace.ring) == 8064, "tracker DATA ring size");
+_Static_assert(sizeof(ota_workspace.ring) == 8576, "tracker DATA ring size");
 #if CONFIG_RECEIVER_OTA_RAM_ENGINE
-_Static_assert(sizeof(ota_workspace) == 8064, "RAM engine has no staging slots");
+_Static_assert(sizeof(ota_workspace) == 8576, "RAM engine has no staging slots");
 #else
 _Static_assert(sizeof(ota_workspace.pages) == 8208, "receiver staging slots size");
-_Static_assert(sizeof(ota_workspace) == 8208, "shared staging workspace size");
+_Static_assert(sizeof(ota_workspace) == 8576, "shared staging workspace size");
 #endif
 #endif
 
@@ -903,7 +914,7 @@ static void test_reservation(void)
     reset_world();
     collect_active = raw_stop_timeout = true;
     memset(&ota_workspace, 0x5a, sizeof(ota_workspace));
-    ota_workspace.ring[0] = (struct ota_tx_entry){{0, 0, 0x5a}, 5};
+    ota_workspace.ring[0] = (struct ota_tx_entry){.data = {0, 0, 0x5a}, .length = 5};
     begin(0, begin_a);
     expect_begin_status(0, 0, OTA_STATUS_TIMEOUT, 0);
     assert(!esb_ota_relay_is_active() && !collect_active && !radio_owned);
@@ -1363,6 +1374,55 @@ static void test_expected_unsafe(void)
 }
 #endif
 
+static void test_data_crc32_negotiation(void)
+{
+    reset_world();
+    setup_ready(0);
+    setup_ready(1);
+
+    uint8_t hid[64] = {HID_OTA_DATA, 0xff, 0, 0};
+    for (size_t i = 4; i < sizeof(hid); i++) hid[i] = (uint8_t)(0xA0 + i);
+    esb_ota_relay_process_hid(hid, sizeof(hid));
+
+    /* Full 13-byte status with valid CRC-8 and capability bit selects 0x26. */
+    uint8_t cap_status[OTA_STATUS_PACKET_SIZE] = {
+        ESB_OTA_STATUS_TYPE, 0, OTA_STATUS_RECEIVING, 0, 0, 0, 0, 0, 0,
+        OTA_STATUS_CAP_DATA_CRC32, 0, 0, 0,
+    };
+    cap_status[12] = crc8_ccitt(0, cap_status, 12);
+
+    /* Corrupted 13-byte status (bad CRC-8) must neither enable CRC32 nor advance seq. */
+    uint8_t bad_status[OTA_STATUS_PACKET_SIZE];
+    memcpy(bad_status, cap_status, sizeof(bad_status));
+    bad_status[1] = 1;
+    bad_status[4] = 5;
+    bad_status[12] ^= 0xFF;
+    assert(!ack_with_rx(1, bad_status, sizeof(bad_status)).has);
+    assert(ota_relay.tracker[1].next_seq == 0 && !ota_relay.tracker[1].data_crc32);
+    size_t before_reports = report_count;
+    receive_tracker_packet(bad_status, sizeof(bad_status), now_ticks + 1U);
+    assert(report_count == before_reports);
+
+    /* Tracker 0 advertises CRC32 -> gets 68-byte 0x26 packet with LE IEEE CRC32. */
+    uint8_t expected_crc[68];
+    expected_crc[0] = ESB_OTA_DATA_CRC32_TYPE;
+    expected_crc[1] = 0;
+    memcpy(&expected_crc[2], &hid[2], 62);
+    sys_put_le32(crc32_ieee(&hid[2], 62), &expected_crc[64]);
+    expect_ack(ack_with_rx(0, cap_status, sizeof(cap_status)), expected_crc, sizeof(expected_crc));
+
+    /* Tracker 1 is legacy (byte[9] == 0) -> gets 64-byte 0x20 packet from same ring. */
+    uint8_t legacy_status[OTA_STATUS_PACKET_SIZE] = {
+        ESB_OTA_STATUS_TYPE, 1, OTA_STATUS_RECEIVING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    legacy_status[12] = crc8_ccitt(0, legacy_status, 12);
+    uint8_t expected_legacy[64];
+    expected_legacy[0] = ESB_OTA_DATA_TYPE;
+    expected_legacy[1] = 1;
+    memcpy(&expected_legacy[2], &hid[2], 62);
+    expect_ack(ack_with_rx(1, legacy_status, sizeof(legacy_status)), expected_legacy, sizeof(expected_legacy));
+}
+
 int main(int argc, char **argv)
 {
     (void)argv;
@@ -1382,6 +1442,7 @@ int main(int argc, char **argv)
     test_confirmations();
     test_timeout_and_deferral();
     test_ring();
+    test_data_crc32_negotiation();
     test_batch_begin();
     test_reservation();
     test_begin_duplicate_and_late();

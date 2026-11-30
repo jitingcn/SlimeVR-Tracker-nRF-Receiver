@@ -8,7 +8,8 @@
 
 struct ota_tx_entry {
 	uint8_t data[OTA_DATA_HEADER_SIZE - 2 + OTA_DATA_MAX_PAYLOAD]; /* Sequence + firmware bytes */
-	uint8_t length; /* Wire length; 0 = empty */
+	uint8_t length; /* Wire length without CRC32 trailer; 0 = empty */
+	uint8_t crc32[OTA_DATA_CRC32_SIZE]; /* LE IEEE CRC-32 of data[0..length-3] */
 };
 
 #if !CONFIG_RECEIVER_OTA_RAM_ENGINE

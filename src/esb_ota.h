@@ -33,6 +33,9 @@
  */
 #define OTA_DATA_HEADER_SIZE    4
 #define OTA_DATA_MAX_PAYLOAD    60
+#define OTA_DATA_CRC32_SIZE     4
+#define OTA_STATUS_PACKET_SIZE  13
+#define OTA_STATUS_CAP_DATA_CRC32 0x01
 
 #define OTA_STATUS_IDLE             0x00
 #define OTA_STATUS_READY            0x01

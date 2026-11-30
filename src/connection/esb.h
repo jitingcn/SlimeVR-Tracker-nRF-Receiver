@@ -153,7 +153,8 @@ uint8_t esb_rf_channel_resolve(uint8_t channel);
 #define ESB_OTA_FW_INFO_TYPE 0x22  // Firmware info report (tracker → receiver)
 #define ESB_OTA_BEGIN_TYPE 0x23    // Begin OTA session (receiver → tracker)
 #define ESB_OTA_VERIFY_TYPE 0x24   // Request CRC verification (receiver → tracker)
-#define ESB_OTA_ACTIVATE_TYPE 0x25 // Activate new firmware (receiver → tracker)
+#define ESB_OTA_ACTIVATE_TYPE 0x25   // Activate new firmware (receiver → tracker)
+#define ESB_OTA_DATA_CRC32_TYPE 0x26 // OTA firmware data + LE32 CRC32 (receiver → tracker)
 
 int esb_initialize(bool);
 /* Internal background transactions suppress only routine initialization INFO. */

@@ -74,6 +74,7 @@ union ota_workspace ota_workspace;
 /* Per-tracker OTA state */
 struct ota_per_tracker {
 	bool participating;                  /* Is this tracker in the OTA session? */
+	bool data_crc32;                     /* Tracker advertised CRC32 DATA support */
 	uint8_t status;                      /* Last status from this tracker */
 	uint16_t next_seq;                   /* Last confirmed next_seq from STATUS */
 	uint8_t pending_cmd_type;            /* 0 = none */
@@ -304,6 +305,7 @@ static void reset_session_locked(void)
 	ota_relay.begin_expired_mask = 0;
 	for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
 		ota_relay.tracker[i].participating = false;
+		ota_relay.tracker[i].data_crc32 = false;
 		ota_relay.tracker[i].status = OTA_STATUS_IDLE;
 		ota_relay.tracker[i].next_seq = 0;
 		ota_relay.tracker[i].pending_cmd_type = 0;
@@ -582,6 +584,7 @@ static void begin_target(const uint8_t *data, size_t len)
 		}
 		ota_relay.target_ids[ota_relay.num_targets++] = tracker_id;
 		t->participating = true;
+		t->data_crc32 = false;
 		t->status = OTA_STATUS_IDLE;
 		t->next_seq = 0;
 		t->last_hid_forward_time = 0;
@@ -676,6 +679,8 @@ void esb_ota_relay_process_hid(const uint8_t *data, size_t len)
 
 		size_t packet_len = MIN(len, OTA_DATA_HEADER_SIZE + OTA_DATA_MAX_PAYLOAD);
 		memcpy(entry->data, &data[2], packet_len - 2);
+		/* Precompute outside the radio ISR; covers seq + payload. */
+		sys_put_le32(crc32_ieee(entry->data, packet_len - 2), entry->crc32);
 		entry->length = packet_len;
 
 		/* Advance ring_head to track the highest seq written + 1 */
@@ -797,6 +802,16 @@ void esb_ota_relay_fill_ack(uint8_t tracker_id, uint32_t pipe_id,
 	const struct ota_tx_entry *entry = NULL;
 	if (command != ESB_OTA_BEGIN_TYPE && rx_data && rx_len >= 5 &&
 	    rx_data[0] == ESB_OTA_STATUS_TYPE) {
+		if (rx_len >= OTA_STATUS_PACKET_SIZE) {
+			if (crc8_ccitt(0, rx_data, OTA_STATUS_PACKET_SIZE - 1) !=
+			    rx_data[OTA_STATUS_PACKET_SIZE - 1]) {
+				goto out;
+			}
+			if (rx_data[2] != OTA_STATUS_VERIFY_FAIL &&
+			    (rx_data[9] & OTA_STATUS_CAP_DATA_CRC32)) {
+				t->data_crc32 = true;
+			}
+		}
 		uint16_t seq = sys_get_be16(&rx_data[3]);
 		const struct ota_tx_entry *slot = &ota_workspace.ring[seq & OTA_TX_RING_MASK];
 		if (seq < ota_relay.ring_head && slot->length && sys_get_be16(slot->data) == seq) {
@@ -808,9 +823,17 @@ void esb_ota_relay_fill_ack(uint8_t tracker_id, uint32_t pipe_id,
 	}
 
 	if (entry) {
-		ack_payload->length = entry->length;
-		ack_payload->data[0] = ESB_OTA_DATA_TYPE;
-		memcpy(&ack_payload->data[2], entry->data, entry->length - 2);
+		if (t->data_crc32 &&
+		    entry->length + OTA_DATA_CRC32_SIZE <= CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
+			ack_payload->length = entry->length + OTA_DATA_CRC32_SIZE;
+			ack_payload->data[0] = ESB_OTA_DATA_CRC32_TYPE;
+			memcpy(&ack_payload->data[2], entry->data, entry->length - 2);
+			memcpy(&ack_payload->data[entry->length], entry->crc32, OTA_DATA_CRC32_SIZE);
+		} else {
+			ack_payload->length = entry->length;
+			ack_payload->data[0] = ESB_OTA_DATA_TYPE;
+			memcpy(&ack_payload->data[2], entry->data, entry->length - 2);
+		}
 	} else if (command) {
 		ack_payload->data[0] = command;
 		if (command == ESB_OTA_BEGIN_TYPE) {
@@ -850,6 +873,11 @@ void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len, uint3
 	switch (type) {
 	case ESB_OTA_STATUS_TYPE: {
 		if (len < 3 || tracker_id >= MAX_TRACKERS) {
+			break;
+		}
+		if (len >= OTA_STATUS_PACKET_SIZE &&
+		    crc8_ccitt(0, data, OTA_STATUS_PACKET_SIZE - 1) !=
+		    data[OTA_STATUS_PACKET_SIZE - 1]) {
 			break;
 		}
 
