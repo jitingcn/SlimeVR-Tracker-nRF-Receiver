@@ -29,10 +29,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--source-root', type=Path, default=Path(__file__).resolve().parents[3])
 parser.add_argument('--case', action='append', choices=CASES)
 args = parser.parse_args()
-source = (args.source_root / 'src/receiver_ota.c').read_text()
-# Keep production declarations and every lifecycle function, replacing only the
-# unrelated board-info leaf and hardware-only RAM copier.
-source = source[:source.index('/* ── RAM-resident flash copier')]
+source = (args.source_root / 'src/receiver_ota_copy.h').read_text()
+source += (args.source_root / 'src/receiver_ota.c').read_text()
+# Replace the unrelated board-info leaf; the fixture supplies the hardware copier.
 source = re.sub(r'^#include[^\n]*\n', '', source, flags=re.M)
 start = source.index('static void rcv_ota_send_fw_info(void)\n{')
 end = source.index('/* ── STATUS', start)

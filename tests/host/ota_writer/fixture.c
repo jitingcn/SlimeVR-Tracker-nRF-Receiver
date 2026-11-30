@@ -41,6 +41,8 @@ static struct { struct { uint32_t ADDR, SIZE, PERM; } ACL[8]; } acl;
 #define RECEIVER_OTA_ID 0xFE
 #define K_FOREVER (-1)
 #define K_NO_WAIT 0
+#define __ramfunc
+#define FUNC_NORETURN
 #define K_MSEC(x) (x)
 #define K_THREAD_STACK_DEFINE(n,s) char n[s]
 #define K_SEM_DEFINE(n,c,m) struct k_sem n = {PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,c}
@@ -257,7 +259,9 @@ static void wait_slot_free(unsigned slot) {
 }
 static void wait_writer_idle(void) { wait_msgq_idle(&page_write_msgq); }
 
-static void rcv_ota_activate_and_reset(void) {
+void rcv_ota_flash_copy_and_reset(uint32_t src_addr, uint32_t dst_addr, uint32_t size,
+                                  uint32_t settings_addr, const uint32_t *settings_data,
+                                  uint32_t settings_words) {
 #if TEST_UF2
     copies++;
 #else

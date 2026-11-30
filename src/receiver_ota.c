@@ -9,6 +9,7 @@
  */
 
 #include "receiver_ota.h"
+#include "receiver_ota_copy.h"
 #include "esb_ota.h"
 #include "connection/esb.h"
 #include "hid.h"
@@ -29,7 +30,7 @@
 #else
 #define RCV_OTA_USE_MCUBOOT 0
 #endif
-#include <hal/nrf_nvmc.h>
+#include <hal/nrf_acl.h>
 #if CONFIG_RECEIVER_OTA_RAM_ENGINE
 #include "receiver_ota_ram.h"
 #include <zephyr/logging/log_ctrl.h>
@@ -45,7 +46,6 @@ LOG_MODULE_REGISTER(receiver_ota, LOG_LEVEL_INF);
 
 /* MBR occupies 0x0-0x1000 and must not be overwritten via OTA */
 #define RCV_OTA_FLASH_BASE      MAX(PARTITION_NODE_OFFSET(DT_CHOSEN(zephyr_code_partition)), 0x1000)
-#define RCV_OTA_FLASH_PAGE_SIZE  4096
 
 /*
  * App partition end address (before NVS storage).
@@ -209,7 +209,6 @@ static void rcv_ota_start_writer(void);
 static int rcv_ota_stop_writer(void);
 static void rcv_ota_do_verify(void);
 static void rcv_ota_do_activate(void);
-static void rcv_ota_activate_and_reset(void);
 #else
 static void rcv_ota_enter_ram_engine(uint32_t image_size, uint32_t image_crc32,
 				     uint32_t flash_base);
@@ -1084,13 +1083,23 @@ static void rcv_ota_do_activate(void)
 	rcv_ota_send_status();
 	k_msleep(100);
 	sys_reboot(SYS_REBOOT_COLD);
-	return;
+#elif !defined(CONFIG_BOOTLOADER_MCUBOOT)
+	LOG_WRN("RCV OTA: Copying %u bytes from staging 0x%05X to final 0x%05X",
+		rcv_ota.image_size, rcv_ota.staging_base, rcv_ota.target_flash_base);
+	k_msleep(300); /* Let status + log flush. */
+
+#if RCV_OTA_NEEDS_BL_SETTINGS
+	uint32_t settings_data[sizeof(prepared_bl_settings) / sizeof(uint32_t)];
+
+	memcpy(settings_data, &prepared_bl_settings, sizeof(prepared_bl_settings));
+	rcv_ota_flash_copy_and_reset(rcv_ota.staging_base, rcv_ota.target_flash_base,
+				     rcv_ota.image_size, RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
+				     settings_data, ARRAY_SIZE(settings_data));
+#else
+	rcv_ota_flash_copy_and_reset(rcv_ota.staging_base, rcv_ota.target_flash_base,
+				     rcv_ota.image_size, 0, NULL, 0);
 #endif
-
-	k_msleep(100); /* Let status + log flush */
-
-	rcv_ota_activate_and_reset();
-	/* Never reached */
+#endif
 }
 
 static int rcv_ota_flush_page_buf(void)
@@ -1124,147 +1133,6 @@ static int rcv_ota_flush_page_buf(void)
 	rcv_ota.page_buf_offset = 0;
 
 	return 0;
-}
-#endif /* !CONFIG_RECEIVER_OTA_RAM_ENGINE */
-
-/* ── RAM-resident flash copier ───────────────────────────────────── */
-
-#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
-/*
- * Copies staging area to app region with IRQs disabled.
- * Same approach as tracker OTA: copy function to RAM, disable IRQs + MPU, execute.
- */
-
-struct flash_copy_params {
-	uint32_t src_addr;
-	uint32_t dst_addr;
-	uint32_t size;
-	uint32_t page_size;
-	uint32_t settings_addr;
-	uint32_t settings_data[8];
-	uint32_t settings_words;
-};
-
-__attribute__((noinline))
-static void rcv_ota_flash_copy_from_ram(const struct flash_copy_params *p)
-{
-	uint32_t pages = (p->size + p->page_size - 1) / p->page_size;
-
-	for (uint32_t i = 0; i < pages; i++) {
-		uint32_t dst_page = p->dst_addr + i * p->page_size;
-		uint32_t src_page = p->src_addr + i * p->page_size;
-
-		/* Feed hardware WDT */
-		((volatile uint32_t *)0x40010600)[0] = 0x6E524635;
-
-		uint32_t remaining = p->size - i * p->page_size;
-		uint32_t words = p->page_size / 4;
-		if (remaining < p->page_size) {
-			words = (remaining + 3) / 4;
-		}
-
-		/* Compare — skip identical pages */
-		const volatile uint32_t *cmp_dst = (const volatile uint32_t *)dst_page;
-		const volatile uint32_t *cmp_src = (const volatile uint32_t *)src_page;
-		bool page_match = true;
-		for (uint32_t w = 0; w < words; w++) {
-			if (cmp_dst[w] != cmp_src[w]) {
-				page_match = false;
-				break;
-			}
-		}
-		if (page_match) {
-			continue;
-		}
-
-		/* Erase destination page */
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Een;
-		__DSB();
-		NRF_NVMC->ERASEPAGE = dst_page;
-		while (!NRF_NVMC->READY) {}
-
-		/* Write from staging */
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Wen;
-		__DSB();
-
-		volatile uint32_t *dst = (volatile uint32_t *)dst_page;
-		const volatile uint32_t *src = (const volatile uint32_t *)src_page;
-
-		for (uint32_t w = 0; w < words; w++) {
-			dst[w] = src[w];
-			while (!NRF_NVMC->READY) {}
-		}
-	}
-
-	NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren;
-	__DSB();
-
-	/* Write bootloader settings if requested */
-	if (p->settings_addr != 0) {
-		((volatile uint32_t *)0x40010600)[0] = 0x6E524635;
-
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Een;
-		__DSB();
-		NRF_NVMC->ERASEPAGE = p->settings_addr;
-		while (!NRF_NVMC->READY) {}
-
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Wen;
-		__DSB();
-		volatile uint32_t *dst = (volatile uint32_t *)p->settings_addr;
-		for (uint32_t w = 0; w < p->settings_words; w++) {
-			dst[w] = p->settings_data[w];
-			while (!NRF_NVMC->READY) {}
-		}
-
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren;
-		__DSB();
-	}
-
-	/* Reset */
-	SCB->AIRCR = (0x5FA << SCB_AIRCR_VECTKEY_Pos) | SCB_AIRCR_SYSRESETREQ_Msk;
-	__DSB();
-	for (;;) {}
-}
-
-static void rcv_ota_activate_and_reset(void)
-{
-	LOG_WRN("RCV OTA: Copying %u bytes from staging 0x%05X to final 0x%05X",
-		rcv_ota.image_size, rcv_ota.staging_base, rcv_ota.target_flash_base);
-
-	k_msleep(200);
-
-	/* Copy flash copier function to RAM */
-	static uint8_t __aligned(4) ram_func_buf[768];
-	uintptr_t func_addr = (uintptr_t)rcv_ota_flash_copy_from_ram;
-	uintptr_t func_start = func_addr & ~1U;
-	memcpy(ram_func_buf, (void *)func_start, sizeof(ram_func_buf));
-
-	static struct flash_copy_params params;
-	params.src_addr = rcv_ota.staging_base;
-	params.dst_addr = rcv_ota.target_flash_base;
-	params.size = rcv_ota.image_size;
-	params.page_size = RCV_OTA_FLASH_PAGE_SIZE;
-
-#if RCV_OTA_NEEDS_BL_SETTINGS
-	params.settings_addr = RCV_OTA_BOOTLOADER_SETTINGS_ADDR;
-	memcpy(params.settings_data, &prepared_bl_settings, sizeof(prepared_bl_settings));
-	params.settings_words = sizeof(prepared_bl_settings) / 4;
-#else
-	params.settings_addr = 0;
-	params.settings_words = 0;
-#endif
-
-	typedef void (*flash_copy_fn)(const struct flash_copy_params *);
-	flash_copy_fn ram_copy = (flash_copy_fn)((uintptr_t)ram_func_buf | 1U);
-
-	__disable_irq();
-
-	MPU->CTRL = 0;
-	__DSB();
-	__ISB();
-
-	ram_copy(&params);
-	/* Never reached */
 }
 #endif /* !CONFIG_RECEIVER_OTA_RAM_ENGINE */
 

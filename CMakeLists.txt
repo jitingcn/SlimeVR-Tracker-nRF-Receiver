@@ -111,6 +111,13 @@ if(CONFIG_RECEIVER_OTA_RAM_ENGINE)
 else()
   list(FILTER app_sources EXCLUDE REGEX ".*receiver_ota_ram\\.c$")
 endif()
+if(CONFIG_RECEIVER_OTA_RAM_ENGINE OR CONFIG_BOOTLOADER_MCUBOOT)
+  list(FILTER app_sources EXCLUDE REGEX ".*receiver_ota_copy\\.c$")
+else()
+  set_source_files_properties(src/receiver_ota_copy.c PROPERTIES
+    COMPILE_OPTIONS "-fno-lto;-Os;-fno-jump-tables;-fno-tree-loop-distribute-patterns;-fno-builtin;-fno-stack-protector"
+  )
+endif()
 # NORDIC SDK APP START
 target_sources(app PRIVATE ${app_sources})
 # NORDIC SDK APP END
