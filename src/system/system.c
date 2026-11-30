@@ -33,9 +33,16 @@ LOG_MODULE_REGISTER(system, LOG_LEVEL_INF);
 #if DT_NODE_HAS_PROP(DT_ALIAS(sw0), gpios)
 #define BUTTON_EXISTS true
 static const struct gpio_dt_spec button0 = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
-/* Written by the GPIO IRQ; the button thread takes both under irq_lock(). */
+#define BUTTON_SEQUENCE_MS 1000
+/* The GPIO IRQ records releases even while the button thread scans for trackers. */
 static int64_t press_time = 0;
-static int64_t last_press_duration = 0;
+static struct button_release {
+	int64_t at;
+	int64_t duration;
+} button_releases[8];
+static uint8_t button_release_head, button_release_count;
+static bool button_releases_lost;
+static int64_t button_dropped_at;
 bool button_held_from_init;
 static void button_thread(void);
 /* Equal with the LED worker; below ESB. */
@@ -224,10 +231,24 @@ static void button_pressed(const struct device *dev, struct gpio_callback *cb, u
 	if (!pressed && button_held_from_init) { // after first depress, now allow events that need unambiguous button hold
 		button_held_from_init = false;
 	}
-	if (press_time && !pressed && current_time - press_time > 50) // debounce
-		last_press_duration = current_time - press_time;
-	else if (press_time && pressed) // unusual press event on button already pressed
+	if (press_time && pressed) // unusual press event on button already pressed
 		return;
+	if (press_time && current_time - press_time > 50) // debounce
+	{
+		/* After overflow, discard the rest of that sequence as well. */
+		if (button_dropped_at && current_time - button_dropped_at <= BUTTON_SEQUENCE_MS) {
+			button_dropped_at = current_time;
+		} else if (button_release_count == ARRAY_SIZE(button_releases)) {
+			button_release_count = 0;
+			button_releases_lost = true;
+			button_dropped_at = current_time;
+		} else {
+			button_dropped_at = 0;
+			uint8_t tail = (button_release_head + button_release_count) % ARRAY_SIZE(button_releases);
+			button_releases[tail] = (struct button_release){current_time, current_time - press_time};
+			button_release_count++;
+		}
+	}
 	press_time = pressed ? current_time : 0;
 }
 
@@ -286,7 +307,7 @@ void sys_request_system_reboot(void)
 static void button_thread(void)
 {
 	int num_presses = 0;
-	int64_t last_press = 0;
+	int64_t last_release = 0;
 	int64_t press_start_time = 0;
 #if DFU_EXISTS
 	bool long_press_10s_handled = false;
@@ -296,12 +317,29 @@ static void button_thread(void)
 
 	while (1)
 	{
-		int64_t current_time = k_uptime_get();
+		struct button_release release = {0};
 		unsigned int key = irq_lock();
+		int64_t current_time = k_uptime_get();
 		int64_t pressed_at = press_time;
-		int64_t press_duration = last_press_duration;
-		last_press_duration = 0;
+		bool releases_lost = button_releases_lost;
+		button_releases_lost = false;
+		if (releases_lost) {
+			num_presses = 0;
+			last_release = 0;
+		}
+		/* A queued release can still join the sequence after its wall-clock deadline. */
+		int64_t next_at = button_release_count ? button_releases[button_release_head].at : current_time;
+		bool sequence_complete = last_release && next_at - last_release > BUTTON_SEQUENCE_MS;
+		if (button_release_count && !sequence_complete) {
+			release = button_releases[button_release_head];
+			button_release_head = (button_release_head + 1) % ARRAY_SIZE(button_releases);
+			button_release_count--;
+		}
 		irq_unlock(key);
+		if (releases_lost)
+			LOG_WRN("Button release queue overflow");
+
+		int64_t press_duration = release.duration;
 
 		// A debounced release counts even if the thread missed the press.
 		if (press_duration)
@@ -317,21 +355,22 @@ static void button_thread(void)
 				}
 				// Reset counters
 				num_presses = 0;
-				last_press = 0;
+				last_release = 0;
 			}
 			else if (press_duration < 5000) // Only short presses count for press sequences
 			{
 				num_presses++;
 				LOG_INF("Button pressed %d times (duration: %lldms)", num_presses, press_duration);
-				last_press = k_uptime_get();
+				last_release = release.at;
 			}
 			else
 			{
 				LOG_INF("Long press completed (duration: %lldms)", press_duration);
 				// Reset counters
 				num_presses = 0;
-				last_press = 0;
+				last_release = 0;
 			}
+			continue;
 		}
 
 		if (pressed_at != press_start_time)
@@ -378,7 +417,7 @@ static void button_thread(void)
 		}
 
 		// Handle multiple press patterns (only for short presses)
-		if (last_press && k_uptime_get() - last_press > 1000 && num_presses > 0)
+		if (sequence_complete)
 		{
 			LOG_INF("Button sequence completed: %d presses", num_presses);
 
@@ -407,7 +446,8 @@ static void button_thread(void)
 			}
 
 			num_presses = 0;
-			last_press = 0;
+			last_release = 0;
+			continue;
 		}
 
 		k_msleep(50); // Reduce check interval to improve responsiveness

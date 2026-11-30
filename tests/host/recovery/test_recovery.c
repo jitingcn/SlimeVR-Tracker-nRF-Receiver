@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <setjmp.h>
+#include <string.h>
 
 #define ARG_UNUSED(x) (void)(x)
 #define CODE_UNREACHABLE __builtin_unreachable()
@@ -40,12 +41,10 @@ static struct { volatile uint32_t RESETREAS; } reset_regs;
 #define POWER_RESETREAS_VBUS_Msk (1u << 20)
 #define RESET_RESETREAS_VBUS_Msk POWER_RESETREAS_VBUS_Msk
 static unsigned locks, barriers, panics, logs, reboots, confirms;
-static void (*button_sleep_hook)(void);
-static unsigned button_snapshots;
+static void (*button_sleep_hook)(unsigned ms);
 static uint32_t inject_marker;
 static unsigned int irq_lock(void) {
     assert(locks == 0);
-    if (button_sleep_hook) button_snapshots++;
     if (inject_marker) { power_regs.GPREGRET = inject_marker; inject_marker = 0; }
     return locks++;
 }
@@ -92,8 +91,11 @@ static void k_sleep(int64_t ms) {
 }
 static void k_msleep(unsigned ms) {
     assert(!locks);
-    now += ms;
-    if (button_sleep_hook) button_sleep_hook();
+    if (button_sleep_hook) {
+        button_sleep_hook(ms);
+    } else {
+        now += ms;
+    }
 }
 static bool boot_is_img_confirmed(void) { assert(now >= 60000); return confirmed; }
 static int boot_write_img_confirmed(void) { confirms++; return confirm_error; }
@@ -118,10 +120,25 @@ static void set_status(int status, bool enabled) {
     button_status = enabled;
 }
 static bool button_read(void) { return pin_pressed; }
-static int esb_clear(void) { assert(!"unexpected pairing clear"); return 0; }
-static void esb_request_all_shutdown(void) { assert(!"unexpected shutdown"); }
-static void esb_finish_pair(void) { assert(!"unexpected pairing exit"); }
-static void esb_start_pairing(void) { assert(!locks); pairing_starts++; }
+#define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX_TRACKERS 1
+#define snprintk snprintf
+static uint32_t esb_scan_active_mask(int64_t scan_start_time);
+static void esb_publish_flag_mask(uint8_t command_flag, uint32_t mask, uint16_t token);
+static const char *esb_pong_flag_name(uint8_t command_flag);
+static char button_actions[8];
+static unsigned button_action_count;
+static int64_t button_action_at;
+static void record_button_action(char action) {
+    assert(!locks && button_action_count + 1 < ARRAY_SIZE(button_actions));
+    button_actions[button_action_count++] = action;
+    button_actions[button_action_count] = '\0';
+    button_action_at = now;
+}
+static int esb_clear(void) { record_button_action('C'); return 0; }
+static void esb_finish_pair(void) { record_button_action('E'); }
+static void esb_start_pairing(void) { record_button_action('P'); pairing_starts++; }
 static void sys_enter_dfu(bool ota) { assert(!locks && !ota); dfu_requests++; }
 
 struct device;
@@ -140,6 +157,21 @@ static unsigned pin_reads;
 #define gpio_pin_get_dt(pin) ((void)(pin), ++pin_reads, 1)
 #include "production.inc"
 
+static uint32_t esb_scan_active_mask(int64_t scan_start_time) {
+    assert(!locks && now - scan_start_time == 1000);
+    return 1;
+}
+
+static void esb_publish_flag_mask(uint8_t command_flag, uint32_t mask, uint16_t token) {
+    assert(command_flag == ESB_PONG_FLAG_SHUTDOWN && mask == 1 && !token);
+    record_button_action('S');
+}
+
+static const char *esb_pong_flag_name(uint8_t command_flag) {
+    assert(command_flag == ESB_PONG_FLAG_SHUTDOWN);
+    return "SHUTDOWN";
+}
+
 static void button_edge(bool pressed) {
     assert(!locks);
     pin_pressed = pressed;
@@ -147,9 +179,10 @@ static void button_edge(bool pressed) {
 }
 
 static jmp_buf button_exit;
-static void button_poll(void) {
+static void button_poll(unsigned ms) {
     static unsigned step;
-    assert(button_snapshots == step + 1);
+    assert(ms == 50);
+    now += ms;
     switch (step++) {
     case 0:
         assert(!button_status);
@@ -199,6 +232,7 @@ static void button_poll(void) {
 }
 
 static void button_gestures(void) {
+    unsigned actions_before = button_action_count;
     /* The first complete press arrives before the worker observes either edge. */
     now = 10;
     button_edge(true);
@@ -207,6 +241,86 @@ static void button_gestures(void) {
     button_sleep_hook = button_poll;
     if (!setjmp(button_exit)) button_thread();
     button_sleep_hook = NULL;
+    assert(button_action_count == actions_before + 1);
+}
+
+struct timed_button_edge {
+    int64_t at;
+    bool pressed;
+};
+static const struct timed_button_edge *replay_edges;
+static size_t replay_count, replay_next;
+static int64_t replay_end;
+
+static void button_replay_sleep(unsigned ms) {
+    assert(ms == 50 || ms == 1000);
+    if (ms == 50) assert(button_status == pin_pressed);
+    int64_t end = now + ms;
+    while (replay_next < replay_count && replay_edges[replay_next].at <= end) {
+        const struct timed_button_edge *edge = &replay_edges[replay_next++];
+        assert(edge->at >= now);
+        now = edge->at;
+        button_edge(edge->pressed);
+    }
+    now = end;
+    if (ms == 50 && now >= replay_end) longjmp(button_exit, 1);
+}
+
+static void button_replay(const struct timed_button_edge *edges, size_t count,
+                         const char *actions) {
+    assert(!button_status && !pin_pressed);
+    now = 0;
+    button_action_count = 0;
+    button_actions[0] = '\0';
+    replay_edges = edges;
+    replay_count = count;
+    replay_next = 0;
+    replay_end = edges[count - 1].at + 2200;
+    button_sleep_hook = button_replay_sleep;
+    if (!setjmp(button_exit)) button_thread();
+    button_sleep_hook = NULL;
+    assert(replay_next == replay_count && !button_status && !pin_pressed);
+    assert(strcmp(button_actions, actions) == 0);
+}
+
+static void button_gestures_during_shutdown(void) {
+    const struct timed_button_edge triple[] = {
+        {10, true}, {70, false}, {1130, true}, {1190, false},
+        {1260, true}, {1320, false}, {1390, true}, {1450, false},
+    };
+    button_replay(triple, ARRAY_SIZE(triple), "SP");
+    assert(button_action_at > 2450 && button_action_at <= 2500);
+
+    struct timed_button_edge boundary[] = {
+        {10, true}, {70, false}, {1130, true}, {1190, false},
+        {2110, true}, {2190, false}, {2260, true}, {2320, false},
+    };
+    button_replay(boundary, ARRAY_SIZE(boundary), "SP");
+    boundary[5].at++;
+    button_replay(boundary, ARRAY_SIZE(boundary), "SSE");
+
+    const struct timed_button_edge hold[] = {
+        {10, true}, {70, false}, {1130, true}, {6130, false},
+        {6250, true}, {6300, false},
+    };
+    button_replay(hold, ARRAY_SIZE(hold), "SC");
+
+    struct timed_button_edge overflow[2 + 2 * (ARRAY_SIZE(button_releases) + 1) + 6] = {
+        {10, true}, {70, false},
+    };
+    size_t n = 2;
+    for (size_t i = 0; i <= ARRAY_SIZE(button_releases); i++) {
+        overflow[n++] = (struct timed_button_edge){1130 + 70 * i, true};
+        overflow[n++] = (struct timed_button_edge){1190 + 70 * i, false};
+    }
+    overflow[n++] = (struct timed_button_edge){2200, true};
+    overflow[n++] = (struct timed_button_edge){2260, false};
+    overflow[n++] = (struct timed_button_edge){3200, true};
+    overflow[n++] = (struct timed_button_edge){3260, false};
+    overflow[n++] = (struct timed_button_edge){4250, true};
+    overflow[n++] = (struct timed_button_edge){4310, false};
+    button_replay(overflow, n, "SS");
+    assert(button_action_at > 6310 && button_action_at <= 6360);
 }
 
 static void snapshot_and_button(void) {
@@ -354,6 +468,8 @@ int main(void) {
         fatal(true, 0x100u | POWER_RESETREAS_VBUS_Msk);
         fatal(false, 0x100u | POWER_RESETREAS_VBUS_Msk);
     }
+    button_gestures_during_shutdown();
+    pairing_starts = 0;
     button_gestures();
     puts("receiver recovery: runtime capability, timer reuse, snapshot/button, "
          "60s acknowledgment, pending requests, early/final fatal, button gestures passed");
