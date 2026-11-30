@@ -296,14 +296,19 @@ static void quiet_home(void) {
  run_until(70000); assert(!measured_n && !sweep.active); assert_cadence();
 }
 static void loss_scans(void) {
- for (unsigned outside=0;outside<3;outside++) {
-  uint8_t home=outside==2?99:(outside?90:2); ready_loss(home);
+ const uint8_t homes[]={2,90,99,1};
+ for (unsigned i=0;i<sizeof(homes);i++) {
+  uint8_t home=homes[i]; ready_loss(home);
   while (!migrations && k_uptime_get()<50000) {
    int64_t next=auto_step(); if(next>k_uptime_get()) tick=(uint64_t)next*1000;
   }
   assert(migrations==1 && migrated_to==0 && !owner && hw.FREQUENCY==home);
   assert(last_decision.reference.visits==AC_SCAN_ROUNDS+AC_CONFIRM_ROUNDS);
   assert(last_decision.candidate.coverage_us==last_decision.reference.coverage_us);
+  struct auto_channel_snapshot status;
+  auto_channel_get_snapshot(&status);
+  assert(status.home==home && status.decision.valid && status.decision.home==home);
+  assert(status.decision.target==0 && status.decision.reference.peak==50 && status.decision.candidate.peak==80);
   unsigned count[101]={0};
   for (unsigned i=0;i<measured_n;i++) {
    uint8_t ch=measured_ch[i]; assert(ch==home || (!(ch&1) && ch<=88)); count[ch]++;
@@ -411,7 +416,7 @@ static void radio_failures(void) {
 static void raw_measurement_failures(void) {
  for(unsigned phase=0;phase<2;phase++) {
   ready_loss(18); tick=(uint64_t)next_scan*1000;
-  raw_fail_channel=sweep.order[sweep.candidate];
+  raw_fail_channel=sweep_channel(sweep.order[sweep.candidate],mock_channel);
   raw_fail_ready=phase==0; raw_fail_sample=phase==1;
   unsigned old_restores=restores;
   (void)auto_step();
@@ -423,10 +428,10 @@ static void raw_measurement_failures(void) {
  ready_loss(18); tick=(uint64_t)next_scan*1000; raw_packet_end=true;
  (void)auto_step(); assert(sweep.active && raw_ends && !radio_fault);
  ready_loss(18); tick=(uint64_t)next_scan*1000; raw_zero=true;
- uint8_t ch=sweep.order[sweep.candidate];
+ uint8_t ch=sweep_channel(sweep.order[sweep.candidate],mock_channel);
  (void)auto_step(); assert(sweep.active && scores[ch]==0 && !radio_fault);
  ready_loss(18); tick=(uint64_t)next_scan*1000; raw_fail_sample=true;
- raw_fail_channel=sweep.order[sweep.candidate]; fail_restore=true;
+ raw_fail_channel=sweep_channel(sweep.order[sweep.candidate],mock_channel); fail_restore=true;
  (void)auto_step(); assert(owner && radio_fault && !migrations && !sweep.active);
 }
 static void loss_windows(void) {

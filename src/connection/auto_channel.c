@@ -33,7 +33,9 @@ static K_SEM_DEFINE(started, 0, 1);
 static int16_t scores[101];
 #define AC_SCAN_ROUNDS 12
 #define AC_CONFIRM_ROUNDS 24
-static struct auto_channel_energy_status energy[101];
+/* Slots 0..44 cover even channels 0..88; slot 45 is for out-of-list HOME. */
+#define AC_EXTRA_HOME_SLOT 45
+static struct auto_channel_energy_status energy[AC_EXTRA_HOME_SLOT + 1];
 static struct auto_channel_snapshot published;
 static struct auto_channel_decision_status last_decision;
 static uint32_t tx_attempts, tx_completed;
@@ -51,7 +53,7 @@ K_MSGQ_DEFINE(observations, sizeof(struct observation), 16, 4);
 static struct {
 	unsigned candidate, rounds, count;
 	int64_t deadline;
-	uint8_t order[46];
+	uint8_t order[AC_EXTRA_HOME_SLOT + 1];
 	uint64_t finalists;
 	bool active, confirming;
 } sweep;
@@ -244,10 +246,9 @@ static uint8_t effective_channel(void)
 
 static void reset_sweep(void)
 {
-	for (unsigned ch = 0; ch < 101; ch++) {
-		scores[ch] = -1;
-		energy[ch] = (struct auto_channel_energy_status){.peak = -1, .quiet_floor = -1};
-	}
+	memset(scores, -1, sizeof(scores));
+	for (unsigned slot = 0; slot <= AC_EXTRA_HOME_SLOT; slot++)
+		energy[slot] = (struct auto_channel_energy_status){.peak = -1, .quiet_floor = -1};
 	memset(&sweep, 0, sizeof(sweep));
 }
 
@@ -256,21 +257,21 @@ static unsigned required_visits(void)
 	return AC_SCAN_ROUNDS + (sweep.confirming ? AC_CONFIRM_ROUNDS : 0);
 }
 
-static bool survey_channel(uint8_t channel, uint8_t home)
+static uint8_t sweep_channel(unsigned slot, uint8_t home)
 {
-	return !sweep.confirming || channel == home ||
-		(channel <= 88 && !(channel & 1) && (sweep.finalists & (UINT64_C(1) << (channel / 2))));
+	return slot == AC_EXTRA_HOME_SLOT ? home : 2 * slot;
 }
 
-static void shuffle_sweep(uint8_t home)
+static void shuffle_sweep(unsigned home_slot)
 {
 	sweep.count = 0;
-	for (unsigned ch = 0; ch <= 88; ch += 2)
-		if (survey_channel(ch, home) && energy[ch].visits < required_visits())
-			sweep.order[sweep.count++] = ch;
-	if ((home > 88 || (home & 1)) &&
-	    energy[home].visits < required_visits())
-		sweep.order[sweep.count++] = home;
+	unsigned slot_count = AC_EXTRA_HOME_SLOT + (home_slot == AC_EXTRA_HOME_SLOT);
+	unsigned visits = required_visits();
+	for (unsigned slot = 0; slot < slot_count; slot++) {
+		if ((!sweep.confirming || slot == home_slot || (sweep.finalists & (UINT64_C(1) << slot))) &&
+		    energy[slot].visits < visits)
+			sweep.order[sweep.count++] = slot;
+	}
 	for (unsigned n = sweep.count; n > 1; n--) {
 		unsigned j = random_next() % n;
 		uint8_t value = sweep.order[n - 1];
@@ -279,7 +280,7 @@ static void shuffle_sweep(uint8_t home)
 	}
 }
 
-static bool begin_confirmation(uint8_t home, int64_t now)
+static bool begin_confirmation(uint8_t home, unsigned home_slot, int64_t now)
 {
 	/* First all 45 destinations have equal survey coverage. Only the three
 	 * strongest eligible finalists advance, together with the same HOME
@@ -299,7 +300,7 @@ static bool begin_confirmation(uint8_t home, int64_t now)
 	for (unsigned ch = 0; ch <= 88; ch += 2) if (ch != home) scores[ch] = -1;
 	for (unsigned i = 0; i < count; i++) scores[chosen[i]] = values[i];
 	sweep.confirming = true;
-	shuffle_sweep(home);
+	shuffle_sweep(home_slot);
 	return true;
 }
 
@@ -521,13 +522,14 @@ static int64_t auto_step(void)
 		esb_radio_operation_end();
 		goto schedule;
 	}
+	unsigned home_slot = home < 2 * AC_EXTRA_HOME_SLOT && !(home & 1) ? home / 2 : AC_EXTRA_HOME_SLOT;
 	if (start_sweep) {
 		sweep.active = true;
 		sweep.deadline = now + 60000;
 		diagnostic = AC_SCANNING;
 		loss.scan_baseline = loss.previous;
 		migration_mask = loss.previous.active_mask;
-		shuffle_sweep(home);
+		shuffle_sweep(home_slot);
 		/* Identity perturbs hardware-seeded contention jitter, never vetoes
 		 * a lossy receiver merely because its peer has a higher identity. */
 		next_scan = now + 40 + (random_next() ^ policy.identity[0]) % 21;
@@ -556,13 +558,14 @@ static int64_t auto_step(void)
 		if (!err) tx_completed++;
 	}
 	if (!err && scan_due && auto_channel_decision_valid(token) && effective_channel() == home) {
-		uint8_t channel = sweep.order[sweep.candidate];
-		energy[channel].attempts++;
+		unsigned slot = sweep.order[sweep.candidate];
+		uint8_t channel = sweep_channel(slot, home);
+		struct auto_channel_energy_status *stat = &energy[slot];
+		stat->attempts++;
 		struct rssi_scan_observation observation;
 		err = rssi_scan_measure_bounded(channel, &observation);
 		if (!err && NRF_RADIO->STATE != RADIO_STATE_STATE_Disabled) err = -EIO;
 		if (!err) {
-			struct auto_channel_energy_status *stat = &energy[channel];
 			if (stat->peak < 0 || observation.peak < stat->peak) stat->peak = observation.peak;
 			if (observation.quiet_floor > stat->quiet_floor) stat->quiet_floor = observation.quiet_floor;
 			stat->samples += observation.samples;
@@ -591,14 +594,14 @@ static int64_t auto_step(void)
 			sweep.rounds++;
 			bool complete = true;
 			bool attempts_exhausted = false;
-			for (unsigned ch = 0; ch <= 88; ch += 2) {
-				if (!survey_channel(ch, home)) continue;
-				complete &= energy[ch].visits == required_visits();
-				attempts_exhausted |= energy[ch].attempts >= 384 && energy[ch].visits < required_visits();
+			unsigned visits = required_visits();
+			/* Required slots not in this round were already complete. */
+			for (unsigned i = 0; i < sweep.count; i++) {
+				const struct auto_channel_energy_status *stat = &energy[sweep.order[i]];
+				complete &= stat->visits == visits;
+				attempts_exhausted |= stat->attempts >= 384 && stat->visits < visits;
 			}
-			complete &= energy[home].visits == required_visits();
-			attempts_exhausted |= energy[home].attempts >= 384 && energy[home].visits < required_visits();
-			if (complete && !expired && !sweep.confirming && begin_confirmation(home, k_uptime_get()))
+			if (complete && !expired && !sweep.confirming && begin_confirmation(home, home_slot, k_uptime_get()))
 				goto schedule;
 			if (complete || attempts_exhausted || expired) {
 				int target = complete && !expired && sweep.confirming ?
@@ -606,8 +609,8 @@ static int64_t auto_step(void)
 				last_decision = (struct auto_channel_decision_status){
 					.valid = true, .time_ms = k_uptime_get(), .generation = token,
 					.home = home, .target = target < 0 ? 255 : target,
-					.reference = energy[home],
-					.candidate = target < 0 ? (struct auto_channel_energy_status){.peak=-1,.quiet_floor=-1} : energy[target],
+					.reference = energy[home_slot],
+					.candidate = target < 0 ? (struct auto_channel_energy_status){.peak=-1,.quiet_floor=-1} : energy[target / 2],
 					.reason = expired ? "scan deadline; incomplete evidence" :
 						!complete ? "incomplete/paired-address ambiguity" :
 						target < 0 ? "no strict measured-energy improvement or peer exclusion" : "guarded energy trial; RF delivery unknown"
@@ -630,7 +633,7 @@ static int64_t auto_step(void)
 					}
 				}
 			} else {
-				shuffle_sweep(home);
+				shuffle_sweep(home_slot);
 			}
 		}
 	}
