@@ -705,7 +705,10 @@ static uint8_t rcv_cmd_remote_flag_hid(uint8_t seq, uint8_t opcode, uint8_t targ
 		return RCV_HID_ST_EINVAL;
 	}
 
-	esb_send_remote_command_arg_tx(target_id, pong_flag, 0, token);
+	if (!esb_send_remote_command_arg_tx(target_id, pong_flag, 0, token)) {
+		remote_hid_abort();
+		return RCV_HID_ST_ENOENT;
+	}
 	remote_hid_arm_expected(BIT(target_id), token);
 	return RCV_HID_ST_STARTED;
 }
@@ -736,7 +739,10 @@ static uint8_t rcv_cmd_remote_sens_set_hid(uint8_t seq, uint8_t opcode, uint8_t 
 		remote_hid_abort();
 		return RCV_HID_ST_EINVAL;
 	}
-	esb_send_remote_command_sens_tx(target_id, x, y, z, token);
+	if (!esb_send_remote_command_sens_tx(target_id, x, y, z, token)) {
+		remote_hid_abort();
+		return RCV_HID_ST_ENOENT;
+	}
 	remote_hid_arm_expected(BIT(target_id), token);
 	return RCV_HID_ST_STARTED;
 }
@@ -794,7 +800,10 @@ static uint8_t rcv_cmd_remote_test_on_hid(uint8_t seq, uint8_t opcode, uint8_t t
 		remote_hid_abort();
 		return RCV_HID_ST_EINVAL;
 	}
-	esb_send_remote_command_test_on_tx((uint8_t)target_id, tps, token);
+	if (!esb_send_remote_command_test_on_tx(target_id, tps, token)) {
+		remote_hid_abort();
+		return RCV_HID_ST_ENOENT;
+	}
 	remote_hid_arm_expected(BIT(target_id), token);
 	return RCV_HID_ST_STARTED;
 }
@@ -815,7 +824,10 @@ static uint8_t rcv_cmd_remote_test_off_hid(uint8_t seq, uint8_t opcode, uint8_t 
 		remote_hid_abort();
 		return RCV_HID_ST_EINVAL;
 	}
-	esb_send_remote_command_test_off_tx((uint8_t)target_id, token);
+	if (!esb_send_remote_command_test_off_tx(target_id, token)) {
+		remote_hid_abort();
+		return RCV_HID_ST_ENOENT;
+	}
 	remote_hid_arm_expected(BIT(target_id), token);
 	return RCV_HID_ST_STARTED;
 }
@@ -874,8 +886,7 @@ uint8_t rcv_cmd_remote_test_on(uint8_t target_id, uint16_t tps)
 	if (target_id >= MAX_TRACKERS) {
 		return RCV_HID_ST_EINVAL;
 	}
-	esb_send_remote_command_test_on((uint8_t)target_id, tps);
-	return RCV_HID_ST_OK;
+	return esb_send_remote_command_test_on(target_id, tps) ? RCV_HID_ST_OK : RCV_HID_ST_ENOENT;
 }
 
 uint8_t rcv_cmd_remote_test_off(uint8_t target_id)
@@ -887,8 +898,7 @@ uint8_t rcv_cmd_remote_test_off(uint8_t target_id)
 	if (target_id >= MAX_TRACKERS) {
 		return RCV_HID_ST_EINVAL;
 	}
-	esb_send_remote_command_test_off((uint8_t)target_id);
-	return RCV_HID_ST_OK;
+	return esb_send_remote_command_test_off(target_id) ? RCV_HID_ST_OK : RCV_HID_ST_ENOENT;
 }
 
 uint8_t rcv_cmd_remote_flag(uint8_t target_id, uint8_t pong_flag)
@@ -923,8 +933,7 @@ uint8_t rcv_cmd_remote_flag(uint8_t target_id, uint8_t pong_flag)
 	if (target_id >= MAX_TRACKERS) {
 		return RCV_HID_ST_EINVAL;
 	}
-	esb_send_remote_command(target_id, pong_flag);
-	return RCV_HID_ST_QUEUED;
+	return esb_send_remote_command_arg_tx(target_id, pong_flag, 0, 0) ? RCV_HID_ST_QUEUED : RCV_HID_ST_ENOENT;
 }
 
 uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, float x, float y, float z)
@@ -938,8 +947,7 @@ uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, float x, float y, float z)
 	if (target_id >= MAX_TRACKERS) {
 		return RCV_HID_ST_EINVAL;
 	}
-	esb_send_remote_command_sens(target_id, x, y, z);
-	return RCV_HID_ST_QUEUED;
+	return esb_send_remote_command_sens(target_id, x, y, z) ? RCV_HID_ST_QUEUED : RCV_HID_ST_ENOENT;
 }
 
 uint8_t rcv_cmd_remote_sens_auto(uint8_t target_id, uint8_t axis, uint16_t revolutions)

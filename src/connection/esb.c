@@ -5813,14 +5813,24 @@ void esb_finish_remote_command_locked(uint16_t token, bool cancel)
 	}
 }
 
-void esb_send_remote_command_sens_tx(uint8_t tracker_id, float x, float y, float z, uint16_t token)
+/* Pairing publishes the slot address and count under irq_lock. */
+static bool esb_remote_target_paired(uint8_t id)
+{
+	return id < MAX_TRACKERS && id < stored_trackers && stored_tracker_addr[id] != 0;
+}
+
+bool esb_send_remote_command_sens_tx(uint8_t tracker_id, float x, float y, float z, uint16_t token)
 {
 	if (tracker_id >= MAX_TRACKERS) {
-		return;
+		return false;
 	}
 	int16_t sensitivity[3] = {(int16_t)(x * 100.0f), (int16_t)(y * 100.0f),
 				 (int16_t)(z * 100.0f)};
 	unsigned int key = irq_lock();
+	if (!esb_remote_target_paired(tracker_id)) {
+		irq_unlock(key);
+		return false;
+	}
 	uint16_t owner = esb_remote_cmd_publish_token(
 		tracker_id, ESB_PONG_FLAG_SENS_SET,
 		tracker_slots[tracker_id].pending_sens_data[0] == sensitivity[0] &&
@@ -5833,11 +5843,12 @@ void esb_send_remote_command_sens_tx(uint8_t tracker_id, float x, float y, float
 	tracker_slots[tracker_id].tracker_remote_command = ESB_PONG_FLAG_SENS_SET;
 	irq_unlock(key);
 	LOG_INF("Queued SENS_SET for tracker %u: %.2f, %.2f, %.2f", tracker_id, (double)x, (double)y, (double)z);
+	return true;
 }
 
-void esb_send_remote_command_sens(uint8_t tracker_id, float x, float y, float z)
+bool esb_send_remote_command_sens(uint8_t tracker_id, float x, float y, float z)
 {
-	esb_send_remote_command_sens_tx(tracker_id, x, y, z, 0);
+	return esb_send_remote_command_sens_tx(tracker_id, x, y, z, 0);
 }
 
 bool esb_send_remote_command_sens_auto_tx(uint8_t tracker_id, uint8_t axis, uint16_t revolutions, uint16_t token)
@@ -5976,12 +5987,13 @@ static void esb_publish_test_flag_mask(uint8_t command_flag, uint32_t mask, uint
 
 uint32_t esb_send_remote_command_test_on_tx(uint8_t tracker_id, uint16_t tps, uint16_t token)
 {
-	if (tracker_id >= MAX_TRACKERS) {
-		return 0;
-	}
 	/* Same critical section as the all-broadcast final check: generation
 	 * bump, supersede, and TPS/flag publication cannot interleave. */
 	unsigned int key = irq_lock();
+	if (!esb_remote_target_paired(tracker_id)) {
+		irq_unlock(key);
+		return 0;
+	}
 	atomic_inc(&test_all_generation);
 	/* A targeted command replaces any sticky-all policy and cancels any
 	 * in-flight all-target broadcast during its scan. */
@@ -6006,10 +6018,11 @@ uint32_t esb_send_remote_command_test_on(uint8_t tracker_id, uint16_t tps)
 
 uint32_t esb_send_remote_command_test_off_tx(uint8_t tracker_id, uint16_t token)
 {
-	if (tracker_id >= MAX_TRACKERS) {
+	unsigned int key = irq_lock();
+	if (!esb_remote_target_paired(tracker_id)) {
+		irq_unlock(key);
 		return 0;
 	}
-	unsigned int key = irq_lock();
 	atomic_inc(&test_all_generation);
 	test_all_invalidate();
 	uint16_t owner = esb_remote_cmd_publish_token(tracker_id, ESB_PONG_FLAG_TEST_MODE_OFF, true, token);
@@ -6333,28 +6346,29 @@ void esb_publish_remote_command_locked(uint8_t tracker_id, uint8_t command_flag,
 	tracker_slots[tracker_id].tracker_remote_command = command_flag;
 }
 
-void esb_send_remote_command_arg_tx(uint8_t tracker_id, uint8_t command_flag, uint8_t arg, uint16_t token)
+bool esb_send_remote_command_arg_tx(uint8_t tracker_id, uint8_t command_flag, uint8_t arg, uint16_t token)
 {
 	if (command_flag == ESB_PONG_FLAG_SET_CHANNEL || command_flag == ESB_PONG_FLAG_CLEAR_CHANNEL ||
 	    command_flag == ESB_PONG_FLAG_WOM_CONTROL ||
 	    command_flag == ESB_PING_FLAG_WOM_RESULT ||
 	    command_flag == ESB_PING_FLAG_WOM_ERROR) {
-		return;
+		return false;
 	}
-	if (tracker_id < MAX_TRACKERS) {
-		unsigned int key = irq_lock();
-		uint16_t owner = esb_remote_cmd_publish_token(
-			tracker_id, command_flag,
-			command_flag != ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON ||
-			tracker_slots[tracker_id].pending_cmd_arg == arg, token);
-		esb_publish_remote_command_locked(tracker_id, command_flag, arg);
-		tracker_slots[tracker_id].remote_cmd_token = owner;
+	unsigned int key = irq_lock();
+	if (!esb_remote_target_paired(tracker_id)) {
 		irq_unlock(key);
-		LOG_INF("Remote command %s (0x%02X) queued for tracker %d", esb_pong_flag_name(command_flag),
-			command_flag, tracker_id);
-	} else {
-		LOG_ERR("Invalid tracker ID: %d", tracker_id);
+		return false;
 	}
+	uint16_t owner = esb_remote_cmd_publish_token(
+		tracker_id, command_flag,
+		command_flag != ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON ||
+		tracker_slots[tracker_id].pending_cmd_arg == arg, token);
+	esb_publish_remote_command_locked(tracker_id, command_flag, arg);
+	tracker_slots[tracker_id].remote_cmd_token = owner;
+	irq_unlock(key);
+	LOG_INF("Remote command %s (0x%02X) queued for tracker %d", esb_pong_flag_name(command_flag),
+		command_flag, tracker_id);
+	return true;
 }
 
 void esb_send_remote_command_arg(uint8_t tracker_id, uint8_t command_flag, uint8_t arg)

@@ -1008,6 +1008,32 @@ static void try_request_while_finishing(void) {
     ++finishing_rejections;
 }
 
+static void test_empty_unicast_preserves_sticky_policy(void) {
+    reset(2);
+    stored_tracker_addr[1] = 0;
+    tracker_slots[0].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    assert(esb_send_remote_command_test_on_all(250) == BIT(0));
+    unsigned generation = test_all_generation;
+    for (uint8_t id = 1; id <= 2; ++id) {
+        assert(rcv_cmd_remote_flag_hid(40, ESB_PONG_FLAG_MEOW, id,
+                                      ESB_PONG_FLAG_MEOW) == RCV_HID_ST_ENOENT);
+        assert(rcv_cmd_remote_sens_set_hid(41, ESB_PONG_FLAG_SENS_SET, id,
+                                          1, 2, 3) == RCV_HID_ST_ENOENT);
+        assert(rcv_cmd_remote_test_on_hid(42, ESB_PONG_FLAG_TEST_MODE_ON, id, 500) == RCV_HID_ST_ENOENT);
+        assert(rcv_cmd_remote_test_off_hid(43, ESB_PONG_FLAG_TEST_MODE_OFF, id) == RCV_HID_ST_ENOENT);
+        assert(!remote_hid_pending && hid_timer_due == -1 && hid_completions == 0);
+        assert(tracker_slots[id].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+        assert(!tracker_slots[id].remote_cmd_token);
+        assert(test_all_state_valid && test_all_enabled && test_all_requested_tps == 250);
+        assert(test_all_generation == generation);
+    }
+    assert(rcv_cmd_remote_flag_hid(44, ESB_PONG_FLAG_MEOW, 0,
+                                  ESB_PONG_FLAG_MEOW) == RCV_HID_ST_STARTED);
+    remote_confirm_cb = on_remote_confirm;
+    echo(0, ESB_PONG_FLAG_MEOW);
+    assert(!remote_hid_pending && hid_completions == 1 && hid_status == RCV_HID_ST_OK);
+}
+
 static void test_empty_scan_finish_isolation(void) {
     reset(1);
     tracker_slots[0].stats.last_packet_time = 0;
@@ -2035,6 +2061,7 @@ int main(void) {
     test_broadcast_publication_confirmations();
     test_sticky_early_confirmations();
     test_sticky_armed_confirmations();
+    test_empty_unicast_preserves_sticky_policy();
     test_empty_scan_finish_isolation();
     test_ota_relay_exit_gating();
     test_ota_raw_handoff();

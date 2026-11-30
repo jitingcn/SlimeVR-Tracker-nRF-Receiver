@@ -226,7 +226,7 @@ void esb_send_remote_command(uint8_t tracker_id, uint8_t command_flag);
 /* Clear only a pending OTA abort command; preserves unrelated commands. */
 void esb_clear_remote_ota_abort(uint8_t tracker_id);
 void esb_send_remote_command_arg(uint8_t tracker_id, uint8_t command_flag, uint8_t arg);
-void esb_send_remote_command_arg_tx(uint8_t tracker_id, uint8_t command_flag, uint8_t arg, uint16_t token);
+bool esb_send_remote_command_arg_tx(uint8_t tracker_id, uint8_t command_flag, uint8_t arg, uint16_t token);
 /* Publish a validated target/flag with IRQs already locked by the caller.
  * Stores only: no blocking or logging. Used to commit raw session flags with
  * the matching local session transition. */
@@ -246,8 +246,8 @@ uint32_t esb_send_remote_command_test_on_all(uint16_t tps);
 uint32_t esb_send_remote_command_test_on_all_tx(uint16_t tps, uint16_t token);
 uint32_t esb_send_remote_command_test_off_all(void);
 uint32_t esb_send_remote_command_test_off_all_tx(uint16_t token);
-void esb_send_remote_command_sens(uint8_t tracker_id, float x, float y, float z);
-void esb_send_remote_command_sens_tx(uint8_t tracker_id, float x, float y, float z, uint16_t token);
+bool esb_send_remote_command_sens(uint8_t tracker_id, float x, float y, float z);
+bool esb_send_remote_command_sens_tx(uint8_t tracker_id, float x, float y, float z, uint16_t token);
 bool esb_send_remote_command_sens_auto(uint8_t tracker_id, uint8_t axis, uint16_t revolutions);
 bool esb_send_remote_command_sens_auto_tx(uint8_t tracker_id, uint8_t axis, uint16_t revolutions, uint16_t token);
 /* Active-scan then queue. Returns bitmask of targeted tracker ids. Blocks ~1s. */

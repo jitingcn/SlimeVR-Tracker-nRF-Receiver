@@ -53,6 +53,7 @@ def publication_function(name):
 
 functions = [
     "esb_remote_cmd_publish_token",
+    "esb_remote_target_paired",
     "decision_accept", "esb_auto_loss_invalidate", "esb_rx_discontinuity", "packet_stats_refresh", "packet_stats_count", "check_packet_sequence",
     "test_all_capacity_tps", "test_all_requested_value", "test_all_wire_tps",
     "test_all_invalidate", "test_all_reconcile",

@@ -101,6 +101,8 @@ names = ['esb_auto_loss_invalidate',
          'tdma_shadow_observe', 'tdma_shadow_forget_tracker', 'tdma_shadow_merge_locked', 'tdma_shadow_update']
 if re.search(r'^static uint16_t esb_remote_cmd_publish_token\(', source, re.M):
     names.append('esb_remote_cmd_publish_token')
+if re.search(r'^static bool esb_remote_target_paired\(', source, re.M):
+    names.append('esb_remote_target_paired')
 for tx_name in ('esb_send_remote_command_sens_tx', 'esb_send_remote_command_sens_auto_tx',
                 'esb_send_remote_command_sens_auto_all_tx'):
     if re.search(rf'^(?:void|bool|uint32_t)\s+{tx_name}\(', source, re.M):
@@ -109,7 +111,7 @@ names += ['esb_send_remote_command_sens', 'esb_send_remote_command_sens_auto',
           'esb_send_remote_command_sens_auto_all']
 if re.search(r'^void esb_publish_remote_command_locked\(', source, re.M):
     names.append('esb_publish_remote_command_locked')
-if re.search(r'^void esb_send_remote_command_arg_tx\(', source, re.M):
+if re.search(r'^(?:void|bool) esb_send_remote_command_arg_tx\(', source, re.M):
     names.append('esb_send_remote_command_arg_tx')
 names.append('esb_send_remote_command_arg')
 if 'slots' in cases or 'pairing' in cases:
