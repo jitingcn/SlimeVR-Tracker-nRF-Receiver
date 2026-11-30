@@ -1145,8 +1145,7 @@ def do_receiver_update(client: OTAClient, firmware: FirmwareImage,
     # Wait for READY status
     status = client.wait_for_status(
         RECEIVER_OTA_ID,
-        {OTA_STATUS_READY, OTA_STATUS_RECEIVING,
-         OTA_STATUS_BOARD_MISMATCH, OTA_STATUS_SIZE_ERROR, OTA_STATUS_ERROR},
+        {OTA_STATUS_READY, OTA_STATUS_RECEIVING} | TERMINAL_STATUSES,
         timeout_s=10.0,
     )
 

@@ -197,6 +197,13 @@ class OTAHostTests(unittest.TestCase):
         self.assertGreaterEqual(self.clock.now, 26)
         self.assertLess(self.clock.now, 26.3)
 
+    def test_receiver_begin_flash_error_stops_without_timeout(self):
+        client = self.connect(lambda dev, _, tid: dev.status(tid, ota.OTA_STATUS_FLASH_ERROR))
+        self.assertFalse(ota.do_receiver_update(client, self.image, 'board'))
+        self.assertIn('Receiver rejected OTA (FLASH_ERROR)', self.output.getvalue())
+        self.assertEqual(client.dev.writes, [(ota.HID_OTA_BEGIN, ota.RECEIVER_OTA_ID)])
+        self.assertLess(self.clock.now, 1)
+
     def test_receiver_activation_reports_and_exit_status(self):
         cases = (
             ('complete before disconnect', (0x05, 0x06), True, None, 0, 'reported OTA complete'),
