@@ -318,7 +318,7 @@ uint8_t rcv_cmd_dfu(bool ota)
 
 static void fill_ack(uint8_t ack[RCV_HID_CMD_LEN], uint8_t seq, uint8_t opcode, uint8_t status);
 
-/* ---- HID remote completion (STARTED → OK/ENOENT after tracker confirm) ---- */
+/* HID remote completion: STARTED followed by a terminal result. */
 #define REMOTE_HID_CONFIRM_TIMEOUT_MS 5000
 
 enum remote_hid_state {
@@ -358,6 +358,7 @@ enum remote_hid_job {
 static enum remote_hid_job remote_hid_job;
 static uint8_t remote_hid_job_flag;
 static int16_t remote_hid_job_sens[3];
+static bool remote_hid_sens_overridden;
 static uint8_t remote_hid_job_axis;
 static uint16_t remote_hid_job_rev;
 static uint16_t remote_hid_job_tps;
@@ -399,6 +400,10 @@ static void remote_hid_finish(uint8_t status, uint16_t token)
 	/* Claim completion and withdraw the pending PONGs before RADIO can run. */
 	atomic_set(&remote_hid_pending, REMOTE_HID_FINISHING);
 	esb_finish_remote_command_locked(token, status != RCV_HID_ST_OK);
+	if (status == RCV_HID_ST_OK && remote_hid_sens_overridden) {
+		status = RCV_HID_ST_EBUSY;
+	}
+	remote_hid_sens_overridden = false;
 	irq_unlock(key);
 
 	/* Keep the transaction owned until its work and USB reply are retired. */
@@ -578,10 +583,17 @@ static void remote_hid_job_handler(struct k_work *work)
 	case REMOTE_HID_JOB_FLAG_ALL:
 		mask = esb_send_remote_command_all_tx(remote_hid_job_flag, token);
 		break;
-	case REMOTE_HID_JOB_SENS_SET_ALL:
+	case REMOTE_HID_JOB_SENS_SET_ALL: {
+		uint32_t overridden;
 		mask = esb_send_remote_command_sens_all_tx(remote_hid_job_sens[0], remote_hid_job_sens[1],
-							  remote_hid_job_sens[2], token);
+							  remote_hid_job_sens[2], token, &overridden);
+		remote_hid_sens_overridden = overridden != 0;
+		if (!mask && overridden) {
+			remote_hid_finish(RCV_HID_ST_EBUSY, token);
+			return;
+		}
 		break;
+	}
 	case REMOTE_HID_JOB_SENS_AUTO_ALL:
 		mask = esb_send_remote_command_sens_auto_all_tx(remote_hid_job_axis, remote_hid_job_rev, token);
 		break;
@@ -729,6 +741,10 @@ static uint8_t rcv_cmd_remote_sens_set_hid(uint8_t seq, uint8_t opcode, uint8_t 
 	uint16_t token = remote_hid_cmd_token;
 
 	if (target_id == RCV_HID_TARGET_ALL) {
+		if (!esb_remote_sens_scan_begin()) {
+			remote_hid_abort();
+			return RCV_HID_ST_EBUSY;
+		}
 		remote_hid_job = REMOTE_HID_JOB_SENS_SET_ALL;
 		remote_hid_job_sens[0] = x;
 		remote_hid_job_sens[1] = y;
@@ -936,11 +952,15 @@ uint8_t rcv_cmd_remote_flag(uint8_t target_id, uint8_t pong_flag)
 	return esb_send_remote_command_arg_tx(target_id, pong_flag, 0, 0) ? RCV_HID_ST_QUEUED : RCV_HID_ST_ENOENT;
 }
 
-uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, int16_t x, int16_t y, int16_t z)
+uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, int16_t x, int16_t y, int16_t z, uint32_t *overridden)
 {
+	*overridden = 0;
 	if (target_id == RCV_HID_TARGET_ALL) {
-		uint32_t mask = esb_send_remote_command_sens_all_tx(x, y, z, 0);
-		return mask ? RCV_HID_ST_QUEUED : RCV_HID_ST_ENOENT;
+		if (!esb_remote_sens_scan_begin()) {
+			return RCV_HID_ST_EBUSY;
+		}
+		uint32_t mask = esb_send_remote_command_sens_all_tx(x, y, z, 0, overridden);
+		return mask ? RCV_HID_ST_QUEUED : *overridden ? RCV_HID_ST_EBUSY : RCV_HID_ST_ENOENT;
 	}
 	if (target_id >= MAX_TRACKERS) {
 		return RCV_HID_ST_EINVAL;

@@ -93,9 +93,8 @@ bool parse_long_bounded(const char *str, long minimum, long maximum, long *value
 	return true;
 }
 
-bool parse_float_triplet(const char *str, float values[3])
+bool parse_double_triplet(const char *str, double values[3])
 {
-	float parsed[3];
 	if (str == NULL) {
 		return false;
 	}
@@ -104,18 +103,17 @@ bool parse_float_triplet(const char *str, float values[3])
 			return false;
 		}
 		char *end;
-		errno = 0;
-		parsed[i] = strtof(str, &end);
-		uint32_t bits;
-		memcpy(&bits, &parsed[i], sizeof(bits));
+		double parsed = strtod(str, &end);
+		uint64_t bits;
+		memcpy(&bits, &parsed, sizeof(bits));
 		/* Keep fast-math from folding away the exponent check. */
-		volatile uint32_t raw_bits = bits;
-		if (end == str || errno == ERANGE || (raw_bits & 0x7f800000U) == 0x7f800000U ||
+		volatile uint64_t raw_bits = bits;
+		if (end == str || ((raw_bits >> 52) & 0x7ffU) == 0x7ffU ||
 		    *end != (i < 2 ? ',' : '\0')) {
 			return false;
 		}
+		values[i] = parsed;
 		str = end + (i < 2);
 	}
-	memcpy(values, parsed, sizeof(parsed));
 	return true;
 }

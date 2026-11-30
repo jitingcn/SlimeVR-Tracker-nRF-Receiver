@@ -22,7 +22,7 @@ spec.loader.exec_module(extract)
 source = select_relay((ROOT / "src/connection/esb.c").read_text())
 header = (ROOT / "src/connection/esb.h").read_text()
 publication_stores = {
-    "esb_send_remote_command_sens_tx": {"pending_sens_data": 3, "remote_cmd_token": 1, "tracker_remote_command": 1},
+    "esb_publish_sens_set_locked": {"pending_sens_data": 3, "remote_cmd_token": 1, "tracker_remote_command": 1},
     "esb_send_remote_command_sens_auto_tx": {
         "pending_sens_auto_axis": 1, "pending_sens_auto_revolutions": 1,
         "remote_cmd_token": 1, "tracker_remote_command": 1,
@@ -68,10 +68,10 @@ functions = [
     "esb_get_receiver_channel",
     "remote_wom_receive", "esb_remote_wom_waiting",
     "esb_get_remote_wom_result", "esb_cancel_remote_wom_command", "esb_finish_remote_command_locked",
-    "esb_send_remote_command_sens_tx", "esb_send_remote_command_sens",
+    "esb_publish_sens_set_locked", "esb_send_remote_command_sens_tx", "esb_send_remote_command_sens",
     "esb_send_remote_command_sens_auto_tx", "esb_send_remote_command_sens_auto",
     "esb_send_remote_command_sens_auto_all_tx", "esb_send_remote_command_sens_auto_all",
-    "esb_scan_active_mask", "esb_send_remote_command_sens_all_tx",
+    "esb_scan_active_mask",
     "esb_publish_flag_mask", "esb_send_remote_command_all_tx",
     "esb_send_remote_command_all", "esb_publish_test_flag_mask",
     "esb_send_remote_command_test_on_tx", "esb_send_remote_command_test_on",
@@ -114,8 +114,9 @@ for line in header.splitlines():
     match = re.match(r"#define (ESB_(?:(?:PING|PONG|RAW|OTA|COMPOSITE|CHANNEL_CONFIRM|WOM_TIMEOUT)_\w+|WOM_ENTER|WOM_COMMAND_TIMEOUT_MS|METADATA_MASK_VALID|REMOTE_CMD_TOKEN_MAX))\s+", line)
     if match and not re.search(r"#define\s+" + match[1] + r"\b", prelude):
         defines.append(line)
-defines.extend(re.findall(r'^#define (?:PING_TIMEOUT_MS|PING_CLEAN_REACQUIRE_STREAK|ESB_REMOTE_CMD_RETAIN_BIT)\b[^\n]*',
-                          source, re.MULTILINE))
+defines.extend(re.findall(
+    r'^#define (?:PING_TIMEOUT_MS|PING_CLEAN_REACQUIRE_STREAK|ESB_REMOTE_CMD_RETAIN_BIT|'
+    r'TDMA_MEMBERSHIP_COHORT_MS)\b[^\n]*', source, re.MULTILINE))
 prelude = "\n".join(defines) + "\n" + prelude
 # The PONG queueing body uses relay state declared later by relay_section().
 prelude += "\nstatic int64_t relay_query_until;\n"
@@ -129,6 +130,13 @@ production += "\n" + publication_function("esb_start_collection")
 production += "\n" + publication_function("relay_test_capacity_tps")
 production += "\n" + publication_function("channel_change_begin")
 production += "\n" + relay_query_helpers(source)
+production += "\n" + "\n".join(extract.function(source, name) for name in
+                                ("esb_remote_sens_scan_begin", "esb_send_remote_command_sens_all_tx"))
+production += "\n" + "\n".join(re.findall(
+    r"^static (?:atomic_t|uint32_t|bool) (?:tdma_shadow_ever_\w+_mask|tdma_shadow_pending_join_mask|"
+    r"tdma_membership_deadline_ms|tdma_membership_deadline_armed)\b[^;]*;", source, re.M)
+).replace("ATOMIC_INIT(0)", "0")
+production += "\n" + extract.function(source, "tdma_shadow_observe")
 production += "\n" + staging_helpers(source)
 production += "\n".join(extract.function(source, name) for name in (
     "tdma_defer_wom_locked", "esb_send_remote_wom_command",

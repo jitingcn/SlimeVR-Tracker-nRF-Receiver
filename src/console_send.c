@@ -30,6 +30,24 @@
 
 #define SENS_AUTO_MAX_REVOLUTIONS 100
 
+static bool sens_quantize(double value, int16_t *encoded)
+{
+	double scaled = value * 100.0;
+	if (scaled < INT16_MIN - 0.5 || scaled >= INT16_MAX + 0.5) {
+		return false;
+	}
+	/* Match the HID tool's nearest rounding, with ties to even. */
+	int32_t whole = (int32_t)scaled;
+	double fraction = scaled - whole;
+	if (fraction > 0.5 || (fraction == 0.5 && whole % 2 != 0)) {
+		whole++;
+	} else if (fraction < -0.5 || (fraction == -0.5 && whole % 2 != 0)) {
+		whole--;
+	}
+	*encoded = (int16_t)whole;
+	return true;
+}
+
 static void console_send_flag(bool target_all, uint8_t tracker_id, uint8_t flag, const char *name)
 {
 	uint8_t tid = target_all ? RCV_HID_TARGET_ALL : tracker_id;
@@ -328,38 +346,36 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 				printk("Sens auto failed: status %u\n", st);
 			}
 		} else {
-			float values[3];
+			double values[3];
 
-			if (!arg4 && !arg5 && parse_float_triplet(arg3, values)) {
+			if (!arg4 && !arg5 && parse_double_triplet(arg3, values)) {
+				int16_t encoded[3];
 				for (size_t i = 0; i < 3; i++) {
-					if (values[i] < INT16_MIN / 100.0f || values[i] > INT16_MAX / 100.0f) {
-						printk("Sens set values must be between -327.68 and 327.67\n");
+					if (!sens_quantize(values[i], &encoded[i])) {
+						printk("Sens set values must round to between -327.68 and 327.67\n");
 						return;
 					}
 				}
 				uint8_t tid = target_all ? RCV_HID_TARGET_ALL : tracker_id;
-				uint8_t st = rcv_cmd_remote_sens_set(tid, (int16_t)(values[0] * 100.0f),
-								    (int16_t)(values[1] * 100.0f),
-								    (int16_t)(values[2] * 100.0f));
+				uint32_t overridden;
+				uint8_t st = rcv_cmd_remote_sens_set(tid, encoded[0], encoded[1], encoded[2], &overridden);
 				if (st == RCV_HID_ST_QUEUED) {
-					if (target_all) {
-						printk(
-							"Sens set (%.2f,%.2f,%.2f) request sent to all active trackers\n",
-							(double)values[0],
-							(double)values[1],
-							(double)values[2]
-						);
+					double x = encoded[0] / 100.0, y = encoded[1] / 100.0, z = encoded[2] / 100.0;
+					if (target_all && overridden) {
+						printk("Sens set (%.2f,%.2f,%.2f) queued; skipped trackers with newer requests (mask 0x%04X)\n",
+						       x, y, z, (unsigned)overridden);
+					} else if (target_all) {
+						printk("Sens set (%.2f,%.2f,%.2f) queued for all active trackers\n", x, y, z);
 					} else {
-						printk(
-							"Sens set (%.2f,%.2f,%.2f) request sent to tracker %d\n",
-							(double)values[0],
-							(double)values[1],
-							(double)values[2],
-							tracker_id
-						);
+						printk("Sens set (%.2f,%.2f,%.2f) queued for tracker %u\n", x, y, z, tracker_id);
 					}
+				} else if (overridden) {
+					printk("Sens set not queued: newer requests for active trackers (mask 0x%04X)\n",
+					       (unsigned)overridden);
 				} else if (target_all && st == RCV_HID_ST_ENOENT) {
 					printk("Sens set request not queued: no active trackers\n");
+				} else if (target_all && st == RCV_HID_ST_EBUSY) {
+					printk("Sens set not queued: another all-target scan is in progress\n");
 				} else {
 					printk("Sens set failed: status %u\n", st);
 				}

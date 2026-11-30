@@ -91,6 +91,7 @@ static bool data_collect_batch_is_target(uint8_t id) { return batch && (collecti
 static uint8_t stored_trackers, receiver_rf_channel, physical_channel, durable_channel;
 static uint64_t stored_tracker_addr[MAX_TRACKERS];
 /* SLOT DECLARATIONS */
+static bool sens_scan_pending;
 static void raw_arq_reset(void) {}
 static bool rx_running, fault_status, auto_enabled;
 static bool esb_pairing;
@@ -204,7 +205,6 @@ static uint16_t wom_next_token;
 static uint8_t echo_counter[MAX_TRACKERS];
 static esb_remote_confirm_cb_t remote_confirm_cb;
 enum tdma_shadow_evidence { TDMA_SHADOW_EVIDENCE_PING, TDMA_SHADOW_EVIDENCE_DATA };
-static void tdma_shadow_observe(uint8_t id, enum tdma_shadow_evidence evidence) {}
 static uint32_t k_ticks_to_us_floor32(uint32_t ticks) { return ticks; }
 /* SDK conversion and console policy leaves; channel cases keep detail off. */
 static uint64_t k_ticks_to_us_floor64(uint64_t ticks) { return ticks * 1000000 / 32768; }
@@ -268,6 +268,7 @@ static int remote_hid_job, remote_hid_pending, remote_hid_expected, remote_hid_c
 static uint8_t remote_hid_seq, remote_hid_opcode, remote_hid_flag;
 static uint8_t remote_hid_job_flag, remote_hid_job_axis;
 static int16_t remote_hid_job_sens[3];
+static bool remote_hid_sens_overridden;
 static uint16_t remote_hid_job_rev, remote_hid_job_tps;
 static uint16_t remote_hid_next_token, remote_hid_cmd_token;
 static uint16_t remote_wom_token, remote_wom_minutes;
@@ -326,6 +327,7 @@ static void reset(unsigned count) {
     test_all_confirmed_mask = test_all_generation = 0;
     test_all_requested_tps = test_all_effective_tps = 0;
     test_all_remote_cmd_token = 0;
+    sens_scan_pending = false;
     memset(test_all_ready_after_ms, 0, sizeof(test_all_ready_after_ms));
     tdma_active_mask = count ? ((1u << count) - 1u) : 0;
     tdma_dynamic_active_count = count;
@@ -337,6 +339,8 @@ static void reset(unsigned count) {
     relay_query_until = relay_query_protected_mask = 0;
     relay_query_recovering = relay_query_suspending = false;
     tdma_shadow_live_evidence_mask = tdma_shadow_desired_mask = 0;
+    tdma_shadow_ever_ping_mask = tdma_shadow_ever_data_mask = tdma_shadow_pending_join_mask = 0;
+    tdma_membership_deadline_armed = false;
     memset(stored_tracker_addr, 0, sizeof(stored_tracker_addr));
     for (unsigned i = 0; i < MAX_TRACKERS; ++i) {
         tracker_slots[i].tracker_remote_command = 0;
@@ -348,6 +352,7 @@ static void reset(unsigned count) {
         tracker_slots[i].metadata_pending_mask = 0;
         tracker_slots[i].ping_counter_initialized = false;
         tracker_slots[i].last_ping_time = 0;
+        tracker_slots[i].stats.last_packet_time = 0;
         tracker_slots[i].tdma_config_packed = 0;
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
         tracker_diags[i].g_last_ping_rx_time_diff_valid = false;
@@ -363,6 +368,7 @@ static void reset(unsigned count) {
     remote_hid_pending = REMOTE_HID_IDLE;
     remote_hid_expected = remote_hid_confirmed = 0;
     remote_hid_job = REMOTE_HID_JOB_NONE;
+    remote_hid_sens_overridden = false;
     hid_status = -1;
     hid_completions = 0;
     hid_timer_due = -1;
@@ -653,25 +659,45 @@ static void observe_retired_timeout_pong(void) {
 static void test_hid_sens_wire_values(void) {
     reset(1);
     remote_confirm_cb = on_remote_confirm;
-    const uint8_t cmd[] = {254, 1, ESB_PONG_FLAG_SENS_SET, 0, 0, 0x35, 0, 0, 0x80, 0xff, 0x7f};
+    const uint8_t cmd[] = {254, 1, ESB_PONG_FLAG_SENS_SET, 0, 0, 0x35, 0, 0xcb, 0xff, 0xff, 0x7f};
     assert(hid_sens_set(cmd, sizeof(cmd) - 4) == RCV_HID_ST_STARTED);
     struct esb_payload ack = test_pong(0);
     assert(ack.data[7] == ESB_PONG_FLAG_SENS_SET);
     assert(sys_get_be16(&ack.data[3]) == 0x0035);
-    assert(sys_get_be16(&ack.data[5]) == 0x8000);
+    assert(sys_get_be16(&ack.data[5]) == 0xffcb);
     assert(sys_get_be16(&ack.data[8]) == 0x7fff);
     echo_ack(0, &ack);
     assert(hid_status == RCV_HID_ST_OK && hid_completions == 1);
 }
 
+static void scan_ping(uint8_t id, uint8_t pipe, bool good_crc)
+{
+    struct esb_payload ping = {.length = ESB_PING_LEN, .pipe = pipe};
+    ping.data[0] = ESB_PING_TYPE;
+    ping.data[1] = id;
+    ping.data[2] = ++echo_counter[id];
+    ping.data[12] = crc8_ccitt(0x07, ping.data, 12) ^ !good_crc;
+    esb_receive_ping(&ping, (uint32_t)now);
+}
+
+static void sens_scan_radio(void)
+{
+    scan_ping(2, 3, true);   /* PING without a pose */
+    scan_ping(3, 4, false);  /* bad CRC */
+    scan_ping(4, 1, true);   /* wrong pipe */
+    scan_ping(5, 6, true);   /* unpaired slot */
+    sleep_hook = NULL;
+}
+
 static void test_sens_all_active_scan(void) {
-    reset(4);
+    reset(6);
     remote_confirm_cb = on_remote_confirm;
-    stored_tracker_addr[3] = 0;
+    stored_tracker_addr[5] = 0;
+    scan_ping(1, 2, true);
+    now += 20000;
     tracker_slots[0].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
-    tracker_slots[1].stats.last_packet_time = now - 1;
-    tracker_slots[2].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
-    tracker_slots[3].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    tracker_slots[1].stats.last_packet_time = 1;
+    sleep_hook = sens_scan_radio;
     int64_t scan_start = now;
     assert(rcv_cmd_remote_sens_set_hid(19, ESB_PONG_FLAG_SENS_SET, RCV_HID_TARGET_ALL,
                                       100, 200, 300) == RCV_HID_ST_STARTED);
@@ -680,8 +706,10 @@ static void test_sens_all_active_scan(void) {
     remote_hid_job_handler(NULL);
     assert(now == scan_start + REMOTE_COMMAND_ACTIVE_SCAN_MS);
     assert(remote_hid_expected == (BIT(0) | BIT(2)));
-    assert(tracker_slots[1].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
-    assert(tracker_slots[3].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+    assert(tracker_slots[2].stats.last_packet_time == 0);
+    for (uint8_t id = 1; id <= 5; ++id) {
+        if (id != 2) assert(tracker_slots[id].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+    }
     echo(0, ESB_PONG_FLAG_SENS_SET);
     assert(hid_completions == 0);
     echo(2, ESB_PONG_FLAG_SENS_SET);
@@ -693,11 +721,81 @@ static void test_sens_all_active_scan(void) {
     remote_hid_job_handler(NULL);
     assert(!remote_hid_pending && hid_status == RCV_HID_ST_ENOENT && hid_completions == 2);
     assert(hid_timer_due == -1);
-    assert(rcv_cmd_remote_sens_set(RCV_HID_TARGET_ALL, 100, 200, 300) == RCV_HID_ST_ENOENT);
+    uint32_t overridden;
+    assert(rcv_cmd_remote_sens_set(RCV_HID_TARGET_ALL, 100, 200, 300, &overridden) == RCV_HID_ST_ENOENT);
+    assert(overridden == 0);
     tracker_slots[2].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
-    assert(rcv_cmd_remote_sens_set(RCV_HID_TARGET_ALL, 100, 200, 300) == RCV_HID_ST_QUEUED);
+    assert(rcv_cmd_remote_sens_set(RCV_HID_TARGET_ALL, 100, 200, 300, &overridden) == RCV_HID_ST_QUEUED);
+    assert(overridden == 0);
     assert(tracker_slots[2].tracker_remote_command == ESB_PONG_FLAG_SENS_SET);
     assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+}
+
+static void console_single_during_hid_scan(void)
+{
+    uint32_t overridden;
+    assert(rcv_cmd_remote_sens_set(0, 400, 500, 600, &overridden) == RCV_HID_ST_QUEUED);
+    assert(overridden == 0);
+    struct esb_payload ack = test_pong(0);
+    assert(ack.data[7] == ESB_PONG_FLAG_SENS_SET && sys_get_be16(&ack.data[3]) == 400);
+    echo_ack(0, &ack);
+    assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+}
+
+static void hid_single_during_console_scan(void)
+{
+    assert(rcv_cmd_remote_sens_set_hid(22, ESB_PONG_FLAG_SENS_SET, 0, 400, 500, 600) == RCV_HID_ST_STARTED);
+}
+
+static void test_sens_all_supersession(void)
+{
+    reset(3);
+    remote_confirm_cb = on_remote_confirm;
+    for (uint8_t id = 0; id < 3; ++id)
+        tracker_slots[id].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    assert(rcv_cmd_remote_sens_set_hid(21, ESB_PONG_FLAG_SENS_SET, RCV_HID_TARGET_ALL,
+                                      100, 200, 300) == RCV_HID_ST_STARTED);
+    uint32_t overridden;
+    assert(rcv_cmd_remote_sens_set(1, 700, 800, 900, &overridden) == RCV_HID_ST_QUEUED);
+    assert(rcv_cmd_remote_sens_set(RCV_HID_TARGET_ALL, 1, 2, 3, &overridden) == RCV_HID_ST_EBUSY);
+    assert(overridden == 0);
+    sleep_hook = console_single_during_hid_scan;
+    remote_hid_job_handler(NULL);
+    assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+    assert(tracker_slots[1].pending_sens_data[0] == 700 && tracker_slots[1].remote_cmd_token == 0);
+    assert(remote_hid_expected == BIT(2));
+    echo(1, ESB_PONG_FLAG_SENS_SET);
+    assert(hid_completions == 0);
+    echo(2, ESB_PONG_FLAG_SENS_SET);
+    assert(hid_status == RCV_HID_ST_EBUSY && hid_completions == 1);
+
+    for (uint8_t count = 1; count <= 2; ++count) {
+        reset(count);
+        remote_confirm_cb = on_remote_confirm;
+        for (uint8_t id = 0; id < count; ++id)
+            tracker_slots[id].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+        sleep_hook = hid_single_during_console_scan;
+        assert(rcv_cmd_remote_sens_set(RCV_HID_TARGET_ALL, 100, 200, 300, &overridden) ==
+               (count == 1 ? RCV_HID_ST_EBUSY : RCV_HID_ST_QUEUED));
+        assert(overridden == BIT(0));
+        assert(tracker_slots[0].pending_sens_data[0] == 400);
+        assert(tracker_slots[0].remote_cmd_token == remote_hid_cmd_token);
+        if (count == 2) {
+            assert(tracker_slots[1].tracker_remote_command == ESB_PONG_FLAG_SENS_SET);
+            assert(tracker_slots[1].pending_sens_data[0] == 100 && tracker_slots[1].remote_cmd_token == 0);
+        }
+        echo(0, ESB_PONG_FLAG_SENS_SET);
+        assert(hid_status == RCV_HID_ST_OK && hid_completions == 1);
+    }
+
+    reset(1);
+    remote_confirm_cb = on_remote_confirm;
+    tracker_slots[0].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    assert(rcv_cmd_remote_sens_set_hid(23, ESB_PONG_FLAG_SENS_SET, RCV_HID_TARGET_ALL,
+                                      100, 200, 300) == RCV_HID_ST_STARTED);
+    sleep_hook = console_single_during_hid_scan;
+    remote_hid_job_handler(NULL);
+    assert(hid_status == RCV_HID_ST_EBUSY && hid_completions == 1 && hid_timer_due == -1);
 }
 
 static void test_console_broadcast_status(void) {
@@ -2128,6 +2226,7 @@ int main(void) {
     test_broadcast_publication_confirmations();
     test_hid_sens_wire_values();
     test_sens_all_active_scan();
+    test_sens_all_supersession();
     test_console_broadcast_status();
     test_sticky_early_confirmations();
     test_sticky_armed_confirmations();

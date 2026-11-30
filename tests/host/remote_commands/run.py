@@ -69,6 +69,22 @@ class CalibrationSend(unittest.TestCase):
                         sender.build_send(target, tokens)
 
 
+class SensSend(unittest.TestCase):
+    def test_nearest_hundredths(self):
+        for text, values in (
+            ("0.53,-0.53,-0.004", (53, -53, 0)),
+            ("0.53,-0.53,-1e-1000", (53, -53, 0)),
+            ("-327.685,327.674,-0.135", (-32768, 32767, -14)),
+            ("0.125,0.135,-0.125", (12, 14, -12)),
+        ):
+            with self.subTest(text=text):
+                wire = b"\x07" + b"".join(v.to_bytes(2, "little", signed=True) for v in values)
+                self.assertEqual(sender.build_send("7", ["sens", text]), (0x0c, wire))
+        for text in ("-327.686,0,0", "0,327.675,0"):
+            with self.assertRaises(ValueError):
+                sender.build_send("7", ["sens", text])
+
+
 class WomSend(unittest.TestCase):
     def test_enter(self):
         for target, tid in (("0", 0), ("7", 7), ("all", 255)):

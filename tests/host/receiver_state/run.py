@@ -39,7 +39,7 @@ live = select_relay((ROOT / 'src/connection/esb.c').read_text())
 slot_fields = '''tdma_config_packed tdma_prev_recv tdma_prev_gaps tdma_prev_restarts
 last_packet_sequence sequence_initialized last_ping_counter ping_counter_initialized
 last_ping_time last_pong_queued_counter pipe_mismatch_count crc_error_count
-last_raw_seq last_raw_valid tracker_remote_command pending_cmd_arg tracker_test_on_tps
+last_raw_seq last_raw_valid tracker_remote_command pending_cmd_arg sens_scan_overridden tracker_test_on_tps
 pending_sens_data pending_sens_auto_axis pending_sens_auto_revolutions
 metadata_active_mask metadata_active_chunk metadata_active_token
 metadata_pending_mask metadata_pending_chunk metadata_pending_token
@@ -103,6 +103,8 @@ if re.search(r'^static uint16_t esb_remote_cmd_publish_token\(', source, re.M):
     names.append('esb_remote_cmd_publish_token')
 if re.search(r'^static bool esb_remote_target_paired\(', source, re.M):
     names.append('esb_remote_target_paired')
+if re.search(r'^static void esb_publish_sens_set_locked\(', source, re.M):
+    names.append('esb_publish_sens_set_locked')
 for tx_name in ('esb_send_remote_command_sens_tx', 'esb_send_remote_command_sens_auto_tx',
                 'esb_send_remote_command_sens_auto_all_tx'):
     if re.search(rf'^(?:void|bool|uint32_t)\s+{tx_name}\(', source, re.M):
@@ -130,7 +132,7 @@ if 'pairing' in cases:
 functions = []
 for name in names:
     body = function(name)
-    if name.startswith('esb_send_remote_command_') or name == 'esb_publish_remote_command_locked':
+    if name.startswith('esb_send_remote_command_') or name in ('esb_publish_remote_command_locked', 'esb_publish_sens_set_locked'):
         body = re.sub(
             r'(^[ \t]*tracker_slots\[[^\]\n]+\]\.(?:pending_sens_data(?:\[[^\]]+\])?|pending_sens_auto_axis|pending_sens_auto_revolutions|pending_cmd_arg|remote_cmd_token|tracker_remote_command)\s*=[^\n;]*;)',
             r'\1 preempt();', body, flags=re.M)

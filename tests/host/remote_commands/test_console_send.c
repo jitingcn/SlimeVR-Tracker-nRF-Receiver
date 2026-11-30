@@ -14,6 +14,7 @@ static uint8_t last_target, last_flag, last_axis;
 static uint16_t last_value;
 static int16_t last_sens[3];
 static uint8_t forced_status;
+static uint32_t forced_overridden;
 static char console_reply[256];
 
 int printk(const char *fmt, ...)
@@ -43,13 +44,14 @@ uint8_t rcv_cmd_tracker_channel_clear_all(void)
 {
     return forced_status ? forced_status : RCV_HID_ST_STARTED;
 }
-uint8_t rcv_cmd_remote_sens_set(uint8_t target, int16_t x, int16_t y, int16_t z)
+uint8_t rcv_cmd_remote_sens_set(uint8_t target, int16_t x, int16_t y, int16_t z, uint32_t *overridden)
 {
     requests++;
     last_target = target;
     last_sens[0] = x;
     last_sens[1] = y;
     last_sens[2] = z;
+    *overridden = forced_overridden;
     return forced_status ? forced_status : RCV_HID_ST_QUEUED;
 }
 uint8_t rcv_cmd_remote_sens_auto(uint8_t target, uint8_t axis, uint16_t rev)
@@ -235,6 +237,18 @@ static void test_manual_sens_set(void)
     char limits[] = "send 7 sens -327.68,327.67,0";
     run_send_line(limits);
     assert(requests == 3 && last_sens[0] == INT16_MIN && last_sens[1] == INT16_MAX && last_sens[2] == 0);
+    char rounded[] = "send 7 sens 0.53,-0.53,-1e-1000";
+    run_send_line(rounded);
+    assert(requests == 4 && last_sens[0] == 53 && last_sens[1] == -53 && last_sens[2] == 0);
+    assert(strstr(console_reply, "(0.53,-0.53,0.00) queued for tracker 7"));
+    char edges[] = "send all sens -327.685,327.674,-0.135";
+    run_send_line(edges);
+    assert(requests == 5 && last_sens[0] == INT16_MIN && last_sens[1] == INT16_MAX && last_sens[2] == -14);
+    assert(strstr(console_reply, "(-327.68,327.67,-0.14) queued for all active trackers"));
+    char ties[] = "send 7 sens 0.125,0.135,-0.125";
+    run_send_line(ties);
+    assert(requests == 6 && last_sens[0] == 12 && last_sens[1] == 14 && last_sens[2] == -12);
+    assert(strstr(console_reply, "(0.12,0.14,-0.12)"));
 
     char invalid[][40] = {
         "send 7 sens 1,2",          "send 7 sens ,1,2,3",
@@ -242,15 +256,15 @@ static void test_manual_sens_set(void)
         "send 7 sens 1,2,3,",      "send 7 sens 1,2,3,4",
         "send 7 sens 1,2,3x",      "send 7 sens 1,2,+",
         "send 7 sens nan,2,3",     "send 7 sens 1,inf,3",
-        "send 7 sens 1,2,-inf",    "send 7 sens 1e100,2,3",
-        "send 7 sens 1,1e-100,3",  "send 7 sens 1, 2,3",
+        "send 7 sens 1,2,-inf",    "send 7 sens 1e308,2,3",
+        "send 7 sens 1, 2,3",
         "send 7 sens 1,2,3 extra", "send all sens 1,2,3 extra more",
-        "send 7 sens -327.681,0,0", "send 7 sens 0,327.671,0",
+        "send 7 sens -327.686,0,0", "send 7 sens 0,327.675,0",
         "send all sens 0,0,400",
     };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
         run_send_line(invalid[i]);
-        assert(requests == 3);
+        assert(requests == 6);
     }
 }
 
@@ -272,6 +286,18 @@ static void test_send_failure_output(void)
     assert(strstr(console_reply, "Sens auto request not queued: no active trackers"));
     console_handle_send("all", "sens", "1,2,3", NULL, NULL);
     assert(strstr(console_reply, "Sens set request not queued: no active trackers"));
+    forced_overridden = 0x0010;
+    forced_status = RCV_HID_ST_EBUSY;
+    console_handle_send("all", "sens", "1,2,3", NULL, NULL);
+    assert(strstr(console_reply, "not queued: newer requests") && strstr(console_reply, "0x0010"));
+    forced_status = RCV_HID_ST_QUEUED;
+    console_handle_send("all", "sens", "1,2,3", NULL, NULL);
+    assert(strstr(console_reply, "(1.00,2.00,3.00) queued; skipped trackers") &&
+           !strstr(console_reply, "all active trackers"));
+    forced_overridden = 0;
+    forced_status = RCV_HID_ST_EBUSY;
+    console_handle_send("all", "sens", "1,2,3", NULL, NULL);
+    assert(strstr(console_reply, "another all-target scan is in progress"));
     forced_status = 0;
 }
 

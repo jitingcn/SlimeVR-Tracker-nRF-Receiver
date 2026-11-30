@@ -249,8 +249,11 @@ uint32_t esb_send_remote_command_test_off_all_tx(uint16_t token);
 /* SENS_SET arguments are signed hundredths, as transmitted. */
 bool esb_send_remote_command_sens(uint8_t tracker_id, int16_t x, int16_t y, int16_t z);
 bool esb_send_remote_command_sens_tx(uint8_t tracker_id, int16_t x, int16_t y, int16_t z, uint16_t token);
-/* Active-scan then queue. Returns bitmask of targeted tracker ids. Blocks ~1s. */
-uint32_t esb_send_remote_command_sens_all_tx(int16_t x, int16_t y, int16_t z, uint16_t token);
+/* Reserve before deferring the scan, so newer targeted SENS_SETs keep their slots. */
+bool esb_remote_sens_scan_begin(void);
+/* After a successful reservation: scan for ~1s, queue, and return the queued and overridden masks. */
+uint32_t esb_send_remote_command_sens_all_tx(int16_t x, int16_t y, int16_t z, uint16_t token,
+					   uint32_t *overridden);
 bool esb_send_remote_command_sens_auto(uint8_t tracker_id, uint8_t axis, uint16_t revolutions);
 bool esb_send_remote_command_sens_auto_tx(uint8_t tracker_id, uint8_t axis, uint16_t revolutions, uint16_t token);
 /* Active-scan then queue. Returns bitmask of targeted tracker ids. Blocks ~1s. */

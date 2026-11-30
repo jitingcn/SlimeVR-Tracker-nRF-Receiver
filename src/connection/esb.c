@@ -193,6 +193,7 @@ struct tracker_slot {
 	/* Shared ACK tuples are published under irq_lock with their command flag. */
 	uint8_t tracker_remote_command;
 	uint8_t pending_cmd_arg;
+	bool sens_scan_overridden;
 	uint16_t tracker_test_on_tps;
 	int16_t pending_sens_data[3];
 	uint8_t pending_sens_auto_axis;
@@ -224,6 +225,7 @@ struct tracker_slot {
 };
 
 static struct tracker_slot tracker_slots[MAX_TRACKERS];
+static bool sens_scan_pending;
 
 /* Caller holds irq_lock. Identical commands share the HID subscriber and
  * survive its timeout if either publisher is receiver-owned. A different
@@ -5819,13 +5821,9 @@ static bool esb_remote_target_paired(uint8_t id)
 	return id < MAX_TRACKERS && id < stored_trackers && stored_tracker_addr[id] != 0;
 }
 
-bool esb_send_remote_command_sens_tx(uint8_t tracker_id, int16_t x, int16_t y, int16_t z, uint16_t token)
+/* Caller holds irq_lock and has checked the pairing. */
+static void esb_publish_sens_set_locked(uint8_t tracker_id, int16_t x, int16_t y, int16_t z, uint16_t token)
 {
-	unsigned int key = irq_lock();
-	if (!esb_remote_target_paired(tracker_id)) {
-		irq_unlock(key);
-		return false;
-	}
 	uint16_t owner = esb_remote_cmd_publish_token(
 		tracker_id, ESB_PONG_FLAG_SENS_SET,
 		tracker_slots[tracker_id].pending_sens_data[0] == x &&
@@ -5836,6 +5834,18 @@ bool esb_send_remote_command_sens_tx(uint8_t tracker_id, int16_t x, int16_t y, i
 	tracker_slots[tracker_id].pending_sens_data[2] = z;
 	tracker_slots[tracker_id].remote_cmd_token = owner;
 	tracker_slots[tracker_id].tracker_remote_command = ESB_PONG_FLAG_SENS_SET;
+}
+
+bool esb_send_remote_command_sens_tx(uint8_t tracker_id, int16_t x, int16_t y, int16_t z, uint16_t token)
+{
+	unsigned int key = irq_lock();
+	if (!esb_remote_target_paired(tracker_id)) {
+		irq_unlock(key);
+		return false;
+	}
+	/* Keep the ordering even if the targeted command is ACKed during the scan. */
+	tracker_slots[tracker_id].sens_scan_overridden = true;
+	esb_publish_sens_set_locked(tracker_id, x, y, z, token);
 	irq_unlock(key);
 	LOG_INF("Queued SENS_SET for tracker %u: %d, %d, %d (hundredths)", tracker_id, x, y, z);
 	return true;
@@ -5943,17 +5953,54 @@ static uint32_t esb_scan_active_mask(int64_t scan_start_time)
 	return mask;
 }
 
-uint32_t esb_send_remote_command_sens_all_tx(int16_t x, int16_t y, int16_t z, uint16_t token)
+bool esb_remote_sens_scan_begin(void)
 {
-	int64_t scan_start_time = k_uptime_get();
+	unsigned int key = irq_lock();
+	if (sens_scan_pending) {
+		irq_unlock(key);
+		return false;
+	}
+	for (uint8_t id = 0; id < MAX_TRACKERS; id++) {
+		tracker_slots[id].sens_scan_overridden = false;
+	}
+	sens_scan_pending = true;
+	irq_unlock(key);
+	return true;
+}
+
+uint32_t esb_send_remote_command_sens_all_tx(int16_t x, int16_t y, int16_t z, uint16_t token,
+					   uint32_t *overridden)
+{
+	uint64_t scan_start_time = k_uptime_get();
 	k_msleep(REMOTE_COMMAND_ACTIVE_SCAN_MS);
 
-	uint32_t mask = esb_scan_active_mask(scan_start_time);
-	for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
-		if ((mask & BIT(i)) && !esb_send_remote_command_sens_tx(i, x, y, z, token)) {
-			mask &= ~BIT(i);
+	unsigned int key = irq_lock();
+	uint32_t now_ms = k_uptime_get_32();
+	uint32_t scan_age_ms = now_ms - (uint32_t)scan_start_time;
+	/* Membership evidence includes CRC-valid, correct-pipe PINGs. */
+	uint32_t evidence = (uint32_t)atomic_get(&tdma_shadow_live_evidence_mask);
+	uint32_t mask = 0;
+	*overridden = 0;
+	for (uint8_t id = 0; id < stored_trackers && id < MAX_TRACKERS; id++) {
+		uint32_t bit = BIT(id);
+		if (stored_tracker_addr[id] == 0) {
+			continue;
 		}
+		uint64_t pose = tracker_slots[id].stats.last_packet_time;
+		bool seen = (evidence & bit) &&
+			now_ms - (uint32_t)atomic_get(&tdma_shadow_last_seen_ms[id]) <= scan_age_ms;
+		if (!seen && (!pose || pose < scan_start_time)) {
+			continue;
+		}
+		if (tracker_slots[id].sens_scan_overridden) {
+			*overridden |= bit;
+			continue;
+		}
+		esb_publish_sens_set_locked(id, x, y, z, token);
+		mask |= bit;
 	}
+	sens_scan_pending = false;
+	irq_unlock(key);
 	return mask;
 }
 
