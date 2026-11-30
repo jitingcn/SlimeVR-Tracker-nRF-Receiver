@@ -18,9 +18,9 @@ void auto_channel_migration_complete(uint32_t generation, uint8_t old_home,
 
 #define AUTO_CHANNEL_STATUS_PEERS 16
 struct auto_channel_peer_status {
+	int64_t last_seen_ms;
 	uint8_t identity[6], home, observations;
 	uint16_t sequence;
-	int64_t last_seen_ms;
 	bool fresh;
 };
 struct auto_channel_energy_status {
@@ -29,10 +29,10 @@ struct auto_channel_energy_status {
 	uint16_t visits, attempts;
 };
 struct auto_channel_decision_status {
-	bool valid;
 	int64_t time_ms;
 	uint32_t generation;
 	uint8_t home, target;
+	bool valid;
 	struct auto_channel_energy_status reference, candidate;
 	uint64_t excluded; /* Bit n represents even channel 2*n, through 88. */
 	const char *reason; /* Immutable static string, never mutable policy storage. */
