@@ -161,16 +161,18 @@ static void check_membership(void) {
 }
 '''
 cdc = (args.source_root / 'src/data_collect.c').read_text()
-cdc_fixture = collection_common + r'''
+cdc_fixture = collection_common + re.search(r'^#define DATA_COLLECT_BUF_SIZE \d+$', cdc, re.M)[0] + r'''
 static volatile uint32_t dc_buf_head, dc_buf_tail;
-''' + function(cdc, 'dc_discard_buffer') + function(cdc, 'data_collect_forget_tracker') + collection_checks + r'''
+static uint32_t dc_discarded_bytes_total;
+''' + '\n'.join(function(cdc, name) for name in (
+    'buf_used', 'dc_discard_buffer_locked', 'data_collect_forget_tracker')) + collection_checks + r'''
 int main(void) {
     dc_buf_head=201; dc_buf_tail=19;
     check_membership();
-    assert(dc_buf_head==201 && dc_buf_tail==201);
+    assert(dc_buf_head==201 && dc_buf_tail==201 && dc_discarded_bytes_total==182);
     dc_buf_head=4; dc_buf_tail=16000;
     data_collect_forget_tracker(0);
-    assert(dc_buf_tail==4);
+    assert(dc_buf_tail==4 && dc_discarded_bytes_total==182+DATA_COLLECT_BUF_SIZE+4-16000);
     puts("CDC slot forget behavior passed");
 }
 '''

@@ -33,6 +33,12 @@
  * Opening the console does not reinitialize either backend. */
 int data_collect_init(void);
 
+#ifndef CONFIG_DATA_COLLECT_HID
+struct device;
+void data_collect_cdc_usb_reset(void);
+void data_collect_cdc_line_state_changed(const struct device *dev);
+#endif
+
 /* Write an accepted raw data packet from the ESB EVENT ISR.
  * data: raw ESB payload, len: payload length, rssi: received signal strength */
 void data_collect_write(const uint8_t *data, uint8_t len, uint8_t rssi);

@@ -322,6 +322,9 @@ static unsigned space=65536;
 static uint8_t output_bytes[131072];
 static size_t output_len;
 static bool zero_once;
+static bool receiver_usb_is_configured(void) { return true; }
+static void k_sched_lock(void) {}
+static void k_sched_unlock(void) {}
 static void (*disable_hook)(void);
 static int uart_line_ctrl_get(const struct device *d, int cmd, uint32_t *v) { *v=dtr; return 0; }
 static int uart_irq_callback_user_data_set(const struct device *d, void (*cb)(const struct device *,void*), void *ctx) { uart_callback=cb; return 0; }
@@ -364,6 +367,9 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1],"cdc-idle")) {
         advance(1000); assert(dc_tx_kick_work.runs==0 && output_len==0);
     } else if (!strcmp(argv[1],"cdc-full-zero")) {
+        dc_buf_head=DATA_COLLECT_BUF_SIZE-1;
+        publish(); assert(!dc_frames_queued && dc_frames_dropped==1 && !dc_tx_kick_work.queued);
+        dc_buf_head=dc_buf_tail;
         publish(); space=0; advance(4); irq(); assert(output_len==0 && buf_used()==sizeof(payload)+9);
         space=5; zero_once=true; drain(1); assert(output_len==0); drain(1); assert(output_len==5);
         space=65536; drain(3); assert(buf_used()==0 && output_len==sizeof(payload)+9); verify_frame(0);
@@ -373,11 +379,20 @@ int main(int argc, char **argv) {
         assert(output_len==2*(sizeof(payload)+9)); assert(buf_used()==0); verify_frame(0); verify_frame(sizeof(payload)+9);
     } else if (!strcmp(argv[1],"cdc-close-reopen")) {
         publish(); space=0; advance(1); dtr=false; advance(2); assert(buf_used()==0 && output_len==0);
+        assert(dc_frames_queued==1 && dc_frames_dropped==0 && dc_discarded_bytes_total==sizeof(payload)+9);
         dtr=true; publish(); uart_ready=false; space=65536; drain(3); assert(output_len==0);
         uart_ready=true; drain(3); assert(buf_used()==0 && output_len==sizeof(payload)+9); verify_frame(0);
+        publish(); space=5; drain(1); assert(buf_used()==sizeof(payload)+4);
+        dtr=false; space=65536; irq();
+        assert(!buf_used() && output_len==sizeof(payload)+14 && !tx_enabled);
+        assert(dc_frames_queued==3 && dc_frames_dropped==0 && dc_discarded_bytes_total==2*sizeof(payload)+13);
     } else if (!strcmp(argv[1],"cdc-stop-start")) {
+        dc_discarded_bytes_total=5;
         data_collect_start(3); publish(); space=0; advance(1); data_collect_stop();
-        data_collect_batch_start(BIT(3),400); publish(); data_collect_batch_stop();
+        assert(dc_frames_queued==1);
+        data_collect_batch_start(BIT(3),400);
+        assert(dc_frames_queued==0 && dc_discarded_bytes_total==5);
+        publish(); data_collect_batch_stop();
         space=65536; drain(3); assert(output_len==2*(sizeof(payload)+9) && buf_used()==0); verify_frame(0); verify_frame(sizeof(payload)+9);
         unsigned before=off_commands;
         data_collect_start(3); advance(61000); assert(!data_collect_is_active() && off_commands==before+1);

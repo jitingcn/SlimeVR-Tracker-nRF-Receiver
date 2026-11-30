@@ -121,6 +121,11 @@ static void receiver_usb_set_configured(bool configured)
 		atomic_inc(&usb_config_epoch);
 	}
 	atomic_set(&usb_configured, configured ? 1 : 0);
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+	if (!configured) {
+		data_collect_cdc_usb_reset();
+	}
+#endif
 
 	if (receiver_usb_state_callback != NULL) {
 		receiver_usb_state_callback(configured);
@@ -286,6 +291,11 @@ static void status_cb(struct usbd_context *const ctx, const struct usbd_msg *con
 			LOG_ERR("Failed to disable USB device: %d", disable_ret);
 		}
 		break;
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+	case USBD_MSG_CDC_ACM_CONTROL_LINE_STATE:
+		data_collect_cdc_line_state_changed(msg->dev);
+		break;
+#endif
 	default:
 		LOG_DBG("USBD message %s unhandled", usbd_msg_type_string(msg->type));
 		break;

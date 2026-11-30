@@ -55,10 +55,13 @@ static inline void dc_note_rx(void)
 
 struct dc_stopped {
 	uint32_t mask;
-	uint32_t sent;
 	uint32_t dropped;
 #ifdef CONFIG_DATA_COLLECT_HID
+	uint32_t sent;
 	uint32_t received;
+#else
+	uint32_t queued;
+	uint32_t discarded_bytes_total;
 #endif
 	uint8_t tracker_id;
 	bool batch;
@@ -72,10 +75,13 @@ static struct dc_stopped dc_stop_locked(bool batch)
 
 	struct dc_stopped stopped = {
 		.mask = batch ? dc_batch_mask : BIT(dc_target_tracker_id),
-		.sent = dc_frames_sent,
 		.dropped = dc_frames_dropped,
 #ifdef CONFIG_DATA_COLLECT_HID
+		.sent = dc_frames_sent,
 		.received = dc_frames_received,
+#else
+		.queued = dc_frames_queued,
+		.discarded_bytes_total = dc_discarded_bytes_total,
 #endif
 		.tracker_id = dc_target_tracker_id,
 		.batch = batch,
@@ -108,8 +114,8 @@ static void dc_log_stop(struct dc_stopped stopped)
 	LOG_INF("%sdata collection STOPPED (received: %u, sent: %u, dropped: %u)",
 		stopped.batch ? "Batch " : "", stopped.received, stopped.sent, stopped.dropped);
 #else
-	LOG_INF("%sdata collection STOPPED (sent: %u, dropped: %u)",
-		stopped.batch ? "Batch " : "", stopped.sent, stopped.dropped);
+	LOG_INF("%sdata collection STOPPED (queued: %u frames, dropped before queue: %u frames, discarded from queue since boot: %u bytes)",
+		stopped.batch ? "Batch " : "", stopped.queued, stopped.dropped, stopped.discarded_bytes_total);
 #endif
 }
 

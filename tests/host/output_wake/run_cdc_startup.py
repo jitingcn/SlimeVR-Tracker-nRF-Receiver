@@ -24,6 +24,7 @@ timeout_cases = ('timeout-rx', 'timeout-batch-rx', 'timeout-same-single', 'timeo
 parser.add_argument('--source-root', type=Path, default=HERE.parents[2])
 parser.add_argument('--case', choices=(
     'raw-only', 'single-console', 'batch-console', 'raw-reopen', 'early-vbus',
+    'raw-reconfigure',
     'device-not-ready', 'callback-failure', 'disabled', 'dedicated-hid',
     'console-commands',
 ) + timeout_cases)
@@ -121,13 +122,15 @@ production += '''\nstatic void receive_raw(uint8_t tracker, uint16_t sequence)
 production += '\n#ifndef TEST_RAW_HID\n'
 production += '\n'.join(function(usb, name) for name in (
     'receiver_usb_set_configured', 'usbd_add_string_descriptors', 'usbd_setup',
+    'receiver_usb_is_configured',
     'usb_vbus_present', 'usb_enable_device', 'usb_close_serial', 'status_cb',
     'usb_init_thread'))
 production += '\n#endif\n'
 
 cases = {
     'cdc': ('raw-only', 'single-console', 'batch-console', 'raw-reopen',
-            'early-vbus', 'device-not-ready', 'callback-failure', 'console-commands') + timeout_cases,
+            'raw-reconfigure', 'early-vbus', 'device-not-ready', 'callback-failure',
+            'console-commands') + timeout_cases,
     'disabled': ('disabled',),
     'hid': ('dedicated-hid',),
     'raw-hid': timeout_cases,

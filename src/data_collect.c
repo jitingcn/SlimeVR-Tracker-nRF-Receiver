@@ -24,6 +24,7 @@
 #include "data_collect.h"
 #include "connection/esb.h"
 #include "globals.h"
+#include "usb.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/irq.h>
@@ -38,6 +39,7 @@ LOG_MODULE_REGISTER(data_collect, LOG_LEVEL_INF);
 /* Dedicated CDC ACM UART device for data collection (separate from console) */
 static const struct device *cdc_dev;
 static bool cdc_ready;
+static volatile bool cdc_wait_for_line_state;
 
 /* Ring buffer for CDC output to decouple ISR-context writes from USB.
  * 16 KB holds ~284 frames (57 bytes each) ≈ 716 ms at 400 Hz. */
@@ -46,9 +48,10 @@ static uint8_t dc_buf[DATA_COLLECT_BUF_SIZE];
 static volatile uint32_t dc_buf_head;
 static volatile uint32_t dc_buf_tail;
 
-/* Statistics */
-static uint32_t dc_frames_sent;
+static uint32_t dc_frames_queued;
 static uint32_t dc_frames_dropped;
+/* CDC can drain across session boundaries and hand off partial frames. */
+static uint32_t dc_discarded_bytes_total;
 
 #include "data_collect_session.h"
 
@@ -60,7 +63,7 @@ static void dc_reset_output_locked(void)
 static void dc_reset_stats_locked(int64_t now)
 {
 	ARG_UNUSED(now);
-	dc_frames_sent = 0;
+	dc_frames_queued = 0;
 	dc_frames_dropped = 0;
 }
 
@@ -82,7 +85,7 @@ static void buf_put(uint8_t byte)
 	dc_buf_head = (dc_buf_head + 1) % DATA_COLLECT_BUF_SIZE;
 }
 
-static bool cdc_host_is_open(void)
+static bool cdc_dtr_is_set(void)
 {
 	uint32_t dtr = 0;
 
@@ -91,9 +94,49 @@ static bool cdc_host_is_open(void)
 	       dtr != 0;
 }
 
-static void dc_discard_buffer(void)
+static bool cdc_host_is_open(void)
 {
+	return receiver_usb_is_configured() && !cdc_wait_for_line_state && cdc_dtr_is_set();
+}
+
+static void dc_discard_buffer_locked(void)
+{
+	dc_discarded_bytes_total += buf_used();
 	dc_buf_tail = dc_buf_head;
+}
+
+static bool dc_check_host_or_discard(void)
+{
+	unsigned int key = irq_lock();
+	bool open = cdc_host_is_open();
+	if (!open) {
+		dc_discard_buffer_locked();
+	}
+	irq_unlock(key);
+	return open;
+}
+
+void data_collect_cdc_usb_reset(void)
+{
+	unsigned int key = irq_lock();
+	/* Zephyr can retain DTR after disabling the CDC class. */
+	cdc_wait_for_line_state = cdc_dtr_is_set();
+	dc_discard_buffer_locked();
+	irq_unlock(key);
+}
+
+void data_collect_cdc_line_state_changed(const struct device *dev)
+{
+	if (!cdc_ready || dev != cdc_dev) {
+		return;
+	}
+
+	unsigned int key = irq_lock();
+	cdc_wait_for_line_state = false;
+	if (!cdc_host_is_open()) {
+		dc_discard_buffer_locked();
+	}
+	irq_unlock(key);
 }
 
 static uint32_t dc_contiguous_len(void)
@@ -140,26 +183,20 @@ static void dc_uart_irq_callback(const struct device *dev, void *user_data)
 			continue;
 		}
 
-		if (!cdc_host_is_open()) {
-			dc_discard_buffer();
-			dc_tx_pause(dev);
-			continue;
+		/* This callback runs in the CDC workqueue, not in an ISR. */
+		k_sched_lock();
+		int accepted = 0;
+		if (dc_check_host_or_discard()) {
+			uint32_t len = dc_contiguous_len();
+			if (len != 0) {
+				accepted = uart_fifo_fill(dev, &dc_buf[dc_buf_tail], len);
+				if (accepted > 0) {
+					dc_buf_tail = (dc_buf_tail + (uint32_t)accepted) % DATA_COLLECT_BUF_SIZE;
+				}
+			}
 		}
-
-		uint32_t len = dc_contiguous_len();
-		if (len == 0) {
-			dc_tx_pause(dev);
-			continue;
-		}
-
-		int sent = uart_fifo_fill(dev, &dc_buf[dc_buf_tail], len);
-		if (sent <= 0) {
-			dc_tx_pause(dev);
-			continue;
-		}
-
-		dc_buf_tail = (dc_buf_tail + (uint32_t)sent) % DATA_COLLECT_BUF_SIZE;
-		if (dc_buf_tail == dc_buf_head) {
+		k_sched_unlock();
+		if (accepted <= 0 || dc_buf_tail == dc_buf_head) {
 			dc_tx_pause(dev);
 		}
 	}
@@ -173,8 +210,7 @@ static void dc_tx_kick_work_handler(struct k_work *work)
 		return;
 	}
 
-	if (!cdc_host_is_open()) {
-		dc_discard_buffer();
+	if (!dc_check_host_or_discard()) {
 		return;
 	}
 
@@ -236,7 +272,7 @@ void data_collect_forget_tracker(uint8_t tracker_id)
 	}
 	dc_batch_mask &= ~BIT(tracker_id);
 	/* CDC frames share one byte ring; discard queued old-slot frames. */
-	dc_discard_buffer();
+	dc_discard_buffer_locked();
 	irq_unlock(key);
 }
 
@@ -250,7 +286,7 @@ void data_collect_write(const uint8_t *data, uint8_t len, uint8_t rssi)
 	 * Total overhead: 2 sync + 1 len + 1 rssi + 4 ticks + 1 crc = 9 bytes */
 	uint32_t frame_size = 2 + 1 + len + 1 + 4 + 1;
 
-	if (buf_free() < frame_size) {
+	if (!cdc_host_is_open() || buf_free() < frame_size) {
 		dc_frames_dropped++;
 		return;
 	}
@@ -288,7 +324,7 @@ void data_collect_write(const uint8_t *data, uint8_t len, uint8_t rssi)
 	/* CRC */
 	buf_put(crc);
 
-	dc_frames_sent++;
+	dc_frames_queued++;
 
 	k_work_schedule(&dc_tx_kick_work, K_NO_WAIT);
 }
