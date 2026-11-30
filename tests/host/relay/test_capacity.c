@@ -50,7 +50,6 @@ int main(void)
     struct rc_grant_plan plan;
     relay_coord_plan_watch(&rc, &c);
     relay_coord_plan_grants(&rc, &c, &plan, 5000);
-    assert(plan.valid == 0x7);
     plan.maintenance = plan.reporter = 15;
     c.flags |= RELAY_CONTROL_MAINTENANCE;
     c.grants[0].owner = 0;

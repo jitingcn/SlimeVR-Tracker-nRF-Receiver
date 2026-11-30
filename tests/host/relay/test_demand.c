@@ -331,7 +331,6 @@ static void simulate(unsigned members, unsigned mode, unsigned trace, unsigned f
 		rc.learn_members = mask;
 		struct rc_grant_plan plan;
 		relay_coord_plan_grants(&rc, &c, &plan, f * 8);
-		if (!f) assert((plan.valid & 1U) && plan.watch[0].members == mask);
 		uint16_t debt = 0;
 		for (unsigned age = 0; age < ages; age++) {
 			relay_control_missing(&c, age) = mask & ~(f >= age ? received[(f - age) % 5] : mask);

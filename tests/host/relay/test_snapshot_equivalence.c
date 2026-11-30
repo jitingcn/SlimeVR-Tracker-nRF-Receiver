@@ -1,4 +1,4 @@
-/* Compare compact inputs with the full coordinator implementation at b4dac52. */
+/* Compare current learning and grant planning against the receiver planner at 2133815. */
 #include "relay_coord.h"
 #include <assert.h>
 #include <stdio.h>
@@ -62,5 +62,5 @@ int main(void)
 		assert(!memcmp(&c, &d, sizeof(c)));
 		assert(!memcmp(&a, &b, sizeof(a)));
 	}
-	puts("4000 full/compact learning, watch and grant comparisons passed, static ages 0-2 and demand ages 0-4");
+	puts("4000 baseline/current learning, watch and grant comparisons passed, static ages 0-2 and demand ages 0-4");
 }

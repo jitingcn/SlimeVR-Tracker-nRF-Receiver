@@ -51,6 +51,7 @@ prefix = r'''
 #define CONFIG_RELAY_RUNTIME_LAYOUT 1
 #define __ramfunc
 #define ARG_UNUSED(x) ((void)(x))
+#define BIT(n) (1U << (n))
 #define MAX(a,b) ((a) > (b) ? (a) : (b))
 #define __DMB() ((void)0)
 #define IRQ_PROBE_BEGIN(name)
@@ -61,6 +62,31 @@ prefix = r'''
 #define K_TIMEOUT_ABS_TICKS(ticks) (ticks)
 #include "relay_coord.h"
 #include "relay_demand.h"
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+#include "frame_ledger.h"
+
+static uint32_t relay_r_frames[6];
+static uint32_t relay_direct_expected[RELAY_MAX_TRACKERS], relay_direct_missing[RELAY_MAX_TRACKERS];
+static uint32_t relay_pool_reserved[RELAY_REPAIR_MAX][4];
+static bool ledger_oldest_seen;
+static uint32_t ledger_oldest_frame;
+static int16_t ledger_oldest_survey;
+static uint8_t ledger_oldest_helpers;
+
+int ledger_child_enabled(unsigned child) { return child == 0; }
+void ledger_note(uint32_t session, uint32_t frame, uint8_t child, uint8_t event,
+                 int16_t detail, uint8_t peer, uint8_t age)
+{
+    (void)session;
+    if (event == LEDGER_SURVEY_HISTORY && age == RELAY_CACHE_MAX_FRAMES - 1 && !ledger_oldest_seen) {
+        assert(child == 0);
+        ledger_oldest_seen = true;
+        ledger_oldest_frame = frame;
+        ledger_oldest_survey = detail;
+        ledger_oldest_helpers = peer;
+    }
+}
+#endif
 
 struct esb_payload { uint8_t length, pipe; bool noack; uint8_t data[72]; };
 static struct relay_geometry geometry;
@@ -556,8 +582,22 @@ static void revocation_cadence(unsigned freeze, uint64_t expected[6])
     clock_ticks = start;
     stop_after_controls = 3;
     revoke_at_freeze = freeze;
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+    /* Committing this control overwrites the oldest watch before the ledger reads it. */
+    const uint32_t oldest = frame - (RELAY_CACHE_MAX_FRAMES - 1);
+    relay_coord.watch[oldest % RELAY_CACHE_MAX_FRAMES] = (struct rc_watch){
+        .frame = oldest, .session = relay_session, .epoch = relay_epoch,
+        .members = 3, .survey = 1, .helpers = {0x11},
+    };
+    ledger_oldest_seen = false;
+#endif
 
     if (!setjmp(stop_thread)) relay_control_thread();
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+    assert(ledger_oldest_seen && ledger_oldest_frame == oldest);
+    assert(ledger_oldest_survey == 1 && ledger_oldest_helpers == 0x11);
+    assert(relay_coord.watch[oldest % RELAY_CACHE_MAX_FRAMES].frame != oldest);
+#endif
     assert(relay_control_sent == 3 && !relay_control_failed);
     assert(relay_control_repeat_sent == 3 && !relay_control_repeat_failed);
     assert(!relay_control_diag.stale_cancel && relay_layout_generation == 9);
@@ -610,11 +650,12 @@ with tempfile.TemporaryDirectory(prefix='receiver-control-schedule-') as directo
     generated = temporary / 'test.c'
     executable = temporary / 'test'
     generated.write_text(prefix + '\n' + production + '\n' + cases)
-    subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
-        '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unknown-attributes',
-        '-g', '-O1', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-        '-fno-pie', '-no-pie', '-DCONFIG_RELAY_RUNTIME_LAYOUT=1',
-        '-I' + str(ROOT / 'src/connection'),
-        str(generated), str(ROOT / 'src/connection/relay_coord.c'), '-o', str(executable),
-    ], check=True, timeout=60)
-    subprocess.run([str(executable)], check=True, timeout=30)
+    for flags in ([], ['-DCONFIG_RELAY_FRAME_LEDGER=1']):
+        subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
+            '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unknown-attributes',
+            '-g', '-O1', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+            '-fno-pie', '-no-pie', '-DCONFIG_RELAY_RUNTIME_LAYOUT=1', *flags,
+            '-I' + str(ROOT / 'src/connection'), '-I' + str(ROOT / 'src'),
+            str(generated), str(ROOT / 'src/connection/relay_coord.c'), '-o', str(executable),
+        ], check=True, timeout=60)
+        subprocess.run([str(executable)], check=True, timeout=30)

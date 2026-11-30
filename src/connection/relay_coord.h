@@ -53,7 +53,6 @@
 /* Helpers must themselves meet the unchanged qualification threshold. */
 #define RC_HEAD_MIN_PERMILLE 950U
 _Static_assert(RC_HEAD_MIN_PERMILLE == 950U, "relay qualification threshold");
-#define RC_OTA_DIRECT_FRESH_MS 1500U
 
 enum relay_mode { RELAY_MODE_AUTO, RELAY_MODE_FORCE, RELAY_MODE_OFF };
 enum rc_path { RC_DIRECT, RC_RELAYED };
@@ -130,7 +129,6 @@ struct rc_choice {
 
 /* Immutable policy snapshot for the bounded freeze step. */
 struct rc_grant_plan {
-	struct rc_watch watch[RELAY_CACHE_FRAMES];
 	uint32_t children[RELAY_CACHE_FRAMES][RC_MAX];
 	uint32_t candidates[3];
 	uint8_t helper[3][32];
@@ -139,7 +137,7 @@ struct rc_grant_plan {
 	uint16_t next_listeners[RC_MAX];
 	uint8_t rescue_helper, rescue_second, rescue_age;
 	int8_t maintenance, reporter;
-	uint8_t survey_next, valid;
+	uint8_t survey_next;
 	uint8_t receipt_index[RELAY_CACHE_MAX_FRAMES];
 	bool urgent;
 	uint16_t emergency_child, emergency_coverage;
@@ -151,17 +149,13 @@ struct rc_grant_plan {
 	uint32_t demand_candidates[5];
 	uint32_t demand_children[5][RC_MAX];
 	uint8_t demand_helper[5][32];
-	struct rc_watch watch_extra[2];
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+	struct {
+		uint16_t survey;
+		uint8_t helpers[RC_MAX];
+	} ledger_watch[RELAY_CACHE_MAX_FRAMES];
+#endif
 };
-
-static inline struct rc_watch *relay_plan_watch(struct rc_grant_plan *p, unsigned age)
-{
-	return age < 3 ? &p->watch[age] : &p->watch_extra[age - 3];
-}
-static inline const struct rc_watch *relay_plan_watch_const(const struct rc_grant_plan *p, unsigned age)
-{
-	return age < 3 ? &p->watch[age] : &p->watch_extra[age - 3];
-}
 
 struct relay_coord {
 	bool auto_engaged, auto_applied;
@@ -264,8 +258,6 @@ void relay_coord_tick(struct relay_coord *rc, uint16_t members, uint32_t now);
 void relay_coord_trailer(const struct relay_coord *rc, uint8_t id, uint8_t epoch,
 	uint16_t member_mask, struct relay_pong_trailer *out);
 
-/* OTA must use fresh direct-link evidence. */
-bool relay_coord_direct_ready(const struct relay_coord *rc, uint8_t id, uint32_t now_ms);
 bool relay_coord_is_capable(const struct relay_coord *rc, uint8_t id);
 void relay_coord_set_enabled(struct relay_coord *rc, bool enabled);
 bool relay_coord_ready(const struct relay_coord *rc, uint16_t members);

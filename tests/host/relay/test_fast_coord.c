@@ -13,7 +13,7 @@ static void spare_repair_retry(void)
 		rc.maintenance_ms[i] = rc.report_ms[i] = 1000;
 	}
 	rc.report_ms[0] = 0;
-	rc.watch[0] = (struct rc_watch){.frame = 12, .primary_valid = 1U << 9};
+	rc.watch[0] = (struct rc_watch){.frame = 12, .members = c.members, .primary_valid = 1U << 9};
 	rc.watch[0].helpers[9] = 7;
 	relay_coord_build_grants(&rc, &c, 1000);
 	assert(c.grants[0].owner == 7 && c.grants[0].children == (1U << 9));
@@ -95,6 +95,10 @@ int main(void)
 	/* Repairs hold R0-R1 until a member waits RC_MAINTENANCE_URGENT_MS,
 	 * then it takes them and repairs move to R2-R3. */
 	rc.maintenance_ms[2] = 0;
+	m.members = c.members;
+	for (unsigned id = 3; id < RC_MAX; id++) {
+		rc.maintenance_ms[id] = RC_MAINTENANCE_URGENT_MS - 1;
+	}
 	m.frame = c.frame; m.missing[0] = 1;
 	relay_coord_build_grants(&rc, &m, RC_MAINTENANCE_URGENT_MS - 1);
 	assert(!(m.flags & RELAY_CONTROL_MAINTENANCE) && (m.grants[0].children & 1));

@@ -4,7 +4,9 @@ import subprocess,tempfile,re,os,shlex,hashlib
 here=Path(__file__).resolve().parent;root=here.parents[2]
 source=(here/'cedeea0_coord.inc').read_bytes()
 with tempfile.TemporaryDirectory() as d:
- p=Path(d);(p/'old.c').write_bytes(source)
+ p=Path(d)
+ # Use the current plan layout; the old diagnostic copies do not affect grants.
+ (p/'old.c').write_bytes(source.replace(b'\t\t\tp->watch[age] = *w;\n\t\t\tp->valid |= 1U << age;\n', b''))
  names=sorted(set(re.findall(rb'\brelay_coord_\w+\b',source)))
  (p/'rename.h').write_text('\n'.join('#define '+n.decode()+' cedeea0_'+n.decode() for n in names)+'\n')
  cc=shlex.split(os.environ.get('CC','cc'));flags=['-std=c11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-I'+str(root/'src/connection')]

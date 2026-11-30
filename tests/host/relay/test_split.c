@@ -106,14 +106,9 @@ int main(void)
    c.missing[age] = d.missing[age] = random_word() & c.members;
    unsigned i = (c.frame - age) % RELAY_CACHE_FRAMES;
    a.receipt[i].received = b.receipt[i].received = random_word();
+   c.missing[age] &= ~a.receipt[i].received;
   }
 #ifdef COMPARE_CEDEEA0
-  for (unsigned age = 0; age < RELAY_CACHE_FRAMES; age++) {
-	  const struct rc_receipt *r = &a.receipt[old_plan.receipt_index[age]];
-	  if ((old_plan.valid & (1U << age)) && r->frame == old_plan.watch[age].frame) {
-		  c.missing[age] &= ~r->received;
-	  }
-  }
   uint8_t old_wire[RELAY_CONTROL_LEN];
   relay_control_encode(old_wire, &c);
   cedeea0_relay_coord_finish_frozen(&c, &old_plan, old_wire);

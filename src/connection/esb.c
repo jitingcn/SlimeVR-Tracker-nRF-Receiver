@@ -6997,18 +6997,6 @@ bool esb_relay_block_mask(uint16_t mask, uint8_t seconds)
 	return true;
 }
 
-bool esb_relay_blocks_ota(uint8_t id)
-{
-	/* Invalid IDs have no relay state. */
-	if ((unsigned)id >= RC_MAX) {
-		return false;
-	}
-	unsigned int key = irq_lock();
-	bool relayed = esb_relay_profile_active_locked();
-	irq_unlock(key);
-	return relayed;
-}
-
 void esb_relay_print_pool(void)
 {
 #ifdef CONFIG_RELAY_FRAME_LEDGER
@@ -8076,8 +8064,8 @@ static void relay_control_thread(void)
 					captured,
 					child,
 					LEDGER_SURVEY_HISTORY,
-					relay_plan_watch_const(&plan, age)->survey,
-					relay_plan_watch_const(&plan, age)->helpers[child],
+					plan.ledger_watch[age].survey,
+					plan.ledger_watch[age].helpers[child],
 					age
 				);
 			}

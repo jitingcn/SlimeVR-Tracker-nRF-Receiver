@@ -395,16 +395,6 @@ void relay_coord_trailer(const struct relay_coord *rc, uint8_t id, uint8_t epoch
 	*out = (struct relay_pong_trailer){.epoch = epoch, .member_mask = member_mask};
 }
 
-bool relay_coord_direct_ready(const struct relay_coord *rc, uint8_t id, uint32_t now_ms)
-{
-	/* Use the coordinator's own weak verdict (RC_WEAK_WINDOWS lossy windows
-	 * with enough expected frames), not one window's share: at idle rates a
-	 * 500 ms window holds a handful of frames and one loss refuses OTA. */
-	return id < RC_MAX && rc->t[id].direct_seen
-		&& !rc_after(now_ms, rc->t[id].last_direct_ms, RC_OTA_DIRECT_FRESH_MS)
-		&& rc->t[id].weak_windows < RC_WEAK_WINDOWS;
-}
-
 bool relay_coord_is_capable(const struct relay_coord *rc, uint8_t id)
 {
 	return id < RC_MAX && rc->t[id].capable;
@@ -1128,7 +1118,10 @@ void relay_plan_snapshot_grants(struct rc_plan_snapshot *rc, struct relay_contro
 		const struct rc_watch *w = &rc->watch[frame % (rc->cache_frames ? rc->cache_frames : 3U)];
 		p->receipt_index[age] = frame % (rc->cache_frames ? rc->cache_frames : 3U);
 		if (rc_watch_matches(w, c, frame)) {
-			*relay_plan_watch(p, age) = *w;
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+			p->ledger_watch[age].survey = w->survey;
+			memcpy(p->ledger_watch[age].helpers, w->helpers, sizeof(w->helpers));
+#endif
 			if (c->on_demand) {
 				for (unsigned ch = 0; ch < RC_MAX; ch++) {
 					uint16_t holders = w->listeners[ch] | rc_watch_helpers(w, ch);
@@ -1146,7 +1139,6 @@ void relay_plan_snapshot_grants(struct rc_plan_snapshot *rc, struct relay_contro
 				}
 			}
 
-			p->valid |= 1U << age;
 			for (unsigned copy = 0; copy < 2; copy++) {
 				uint16_t children = (copy ? w->backup_valid : w->primary_valid);
 				while (children) {

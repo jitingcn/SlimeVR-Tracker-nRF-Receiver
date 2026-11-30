@@ -76,14 +76,14 @@ static void test_unsent_and_superseding(void)
 	prepare(&c, c.frame);
 	assert(owners(&c) == MASK(FIRST_HELPER));
 	assert(rc.survey_next == 0);
-	assert(plan.watch[0].carried && !plan.watch[0].rescue_tried[CHILD]);
+	const struct rc_watch *held = &rc.watch[c.frame % rc.cache_frames];
+	assert(held->carried && !held->rescue_tried[CHILD]);
 	relay_coord_commit_grants(&rc, &c, &plan);
 	assert(rc.watch[c.frame % rc.cache_frames].rescue_tried[CHILD] == MASK(FIRST_HELPER));
 
 	c = control(c.frame + 1, NEXT_HELPER);
 	prepare(&c, c.frame);
 	assert(owners(&c) & MASK(NEXT_HELPER));
-	assert(!plan.watch[0].carried && plan.watch[0].helpers[CHILD] == NEXT_HELPER);
 }
 
 static void test_skipped_and_expired(void)
@@ -92,11 +92,9 @@ static void test_skipped_and_expired(void)
 	struct relay_control c = control(LAST_SENT + 3, NEXT_HELPER);
 	prepare(&c, c.frame);
 	assert(owners(&c) == MASK(FIRST_HELPER));
-	assert(plan.watch[0].carried && plan.watch[1].carried);
 	c = control(c.frame + 1, NEXT_HELPER);
 	prepare(&c, c.frame);
 	assert(!owners(&c));
-	assert(!(plan.valid & 1U));
 
 	/* The last in-horizon capture remains repairable for its full cache age. */
 	reset(FIRST_HELPER);
@@ -118,7 +116,6 @@ static void test_context_change(void)
 		if (fault == 2) c.members ^= MASK(0);
 		prepare(&c, c.frame);
 		assert(!owners(&c));
-		assert(!(plan.valid & 1U));
 	}
 }
 
@@ -141,8 +138,9 @@ static void test_committed_survey(void)
 		c = control(LAST_SENT + 3, NEXT_HELPER);
 		assert(relay_can_overhear(c.members, FIRST_HELPER, CHILD));
 		prepare(&c, c.frame);
-		assert(plan.watch[0].carried && !plan.watch[0].survey);
-		assert(plan.watch[0].listeners[CHILD] == (sent ? c.members : 0U));
+		const struct rc_watch *held = &rc.watch[c.frame % rc.cache_frames];
+		assert(held->carried && !held->survey);
+		assert(held->listeners[CHILD] == (sent ? c.members : 0U));
 		assert(owners(&c) == (sent ? MASK(FIRST_HELPER) : 0U));
 		if (sent) {
 			assert(plan.rescue_child == MASK(CHILD) && plan.rescue_age == 0);

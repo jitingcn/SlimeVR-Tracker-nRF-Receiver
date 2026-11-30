@@ -884,7 +884,6 @@ static void relay_entry_fences(void)
   force_layout();assert(!relay_profile && !(tdma_staged.valid && tdma_staged.p.profile));
   relay_control_ready=true;radio_operation_busy=0;self_ota=false;
   force_layout();assert(tdma_staged.valid && tdma_staged.p.profile);
-  assert(esb_relay_blocks_ota(0));
   tdma_staged.valid=false;relay_coord.auto_engaged=false;
  }
 }
@@ -2241,7 +2240,7 @@ static void ota_auto_disables_and_restores_relay(void)
 	relay_coord.t[0].weak_windows = RC_WEAK_WINDOWS;
 	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
 	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
-	assert(relay_profile == 1 && esb_relay_blocks_ota(0));
+	assert(relay_profile == 1 && !tdma_staged.valid);
 
 	uint32_t wakes_before = wake_signals;
 	/* Query suspension keeps relay_coord enabled and preserves query lease protection. */
@@ -2258,13 +2257,9 @@ static void ota_auto_disables_and_restores_relay(void)
 	assert(relay_coord.t[0].weak_windows == 0);
 	assert(relay_ota_hold_until == (int64_t)(now_ms + ESB_RELAY_OTA_BEGIN_HOLD_MS));
 	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
-	assert(tdma_staged.valid && !tdma_staged.p.profile && esb_relay_blocks_ota(0));
+	assert(relay_profile == 1 && tdma_staged.valid && !tdma_staged.p.profile);
 	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
 	assert(!relay_profile && !tdma_staged.valid);
-	/* In native profile 0, stale direct_seen/weak_windows no longer block OTA. */
-	relay_coord.t[0].direct_seen = false;
-	relay_coord.t[0].weak_windows = RC_WEAK_WINDOWS;
-	assert(!esb_relay_blocks_ota(0));
 
 	/* Active OTA keeps relay off past the initial hold; ending arms cooldown. */
 	tracker_ota = true;
