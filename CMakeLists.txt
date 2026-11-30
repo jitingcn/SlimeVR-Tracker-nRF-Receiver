@@ -105,7 +105,7 @@ if(CONFIG_RECEIVER_OTA_RAM_ENGINE)
   # implicit libc pattern replacements so every instruction and literal
   # stays self-contained inside .ota_ram_engine.
   set_source_files_properties(src/receiver_ota_ram.c PROPERTIES
-    COMPILE_OPTIONS "-fno-lto;-Os;-fno-jump-tables;-fno-tree-loop-distribute-patterns;-fno-builtin"
+    COMPILE_OPTIONS "-fno-lto;-Os;-fno-jump-tables;$<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>;-fno-builtin"
   )
   zephyr_linker_sources(ROM_SECTIONS src/ota_ram_engine.ld)
 else()
@@ -115,7 +115,7 @@ if(CONFIG_RECEIVER_OTA_RAM_ENGINE OR CONFIG_BOOTLOADER_MCUBOOT)
   list(FILTER app_sources EXCLUDE REGEX ".*receiver_ota_copy\\.c$")
 else()
   set_source_files_properties(src/receiver_ota_copy.c PROPERTIES
-    COMPILE_OPTIONS "-fno-lto;-Os;-fno-jump-tables;-fno-tree-loop-distribute-patterns;-fno-builtin;-fno-stack-protector"
+    COMPILE_OPTIONS "-fno-lto;-Os;-fno-jump-tables;$<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>;-fno-builtin;-fno-stack-protector"
   )
 endif()
 # NORDIC SDK APP START
