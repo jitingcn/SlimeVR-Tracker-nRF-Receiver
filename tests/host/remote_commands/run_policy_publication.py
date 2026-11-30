@@ -115,6 +115,8 @@ static void host_log(const char *format, ...) {
 '''
 state = r'''
 static struct tracker_slot tracker_slots[MAX_TRACKERS];
+static const uint8_t stored_trackers = 1;
+static const uint64_t stored_tracker_addr[MAX_TRACKERS] = {1};
 static atomic_t test_all_state_valid, test_all_enabled, test_all_broadcasting;
 static atomic_t test_all_confirmed_mask, test_all_generation;
 static atomic_t test_all_ready_after_ms[MAX_TRACKERS];
@@ -125,6 +127,7 @@ static uint32_t tdma_active_mask;
 helpers = "\n".join(extract.function(source, name) for name in (
     "relay_test_capacity_tps",
     "esb_remote_cmd_publish_token", "test_all_capacity_tps", "test_all_requested_value", "test_all_wire_tps",
+    "esb_remote_target_paired",
     "test_all_invalidate", "esb_send_remote_command_test_on_tx",
     "esb_send_remote_command_test_on",
 ))
