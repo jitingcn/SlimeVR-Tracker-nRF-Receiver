@@ -18,7 +18,7 @@ CASES = [
     'crc_settings_later', 'crc_settings_ok', 'crc_settings_mismatch', 'verify_enqueue_error',
     'activate_enqueue_error', 'admission_complete', 'admission_error',
     'activation_eligibility', 'slot_boundary', 'slot_reuse_crc',
-    'raw_stop_admission', 'acl_admission',
+    'raw_stop_admission', 'acl_admission', 'wdt_reload',
     'slot_tail_short', 'slot_tail_padded', 'slot_exact_page', 'slot_blocked',
     'slot_queue_failure', 'slot_erase_failure', 'slot_write_failure',
     'slot_abort_partial', 'slot_join_timeout', 'slot_immediate',
@@ -31,6 +31,8 @@ parser.add_argument('--case', action='append', choices=CASES)
 args = parser.parse_args()
 source = (args.source_root / 'src/receiver_ota_copy.h').read_text()
 source += (args.source_root / 'src/receiver_ota.c').read_text()
+copy_source = (args.source_root / 'src/receiver_ota_copy.c').read_text()
+source += copy_source[:copy_source.index('static __ramfunc void wait_ready(void)')]
 # Replace the unrelated board-info leaf; the fixture supplies the hardware copier.
 source = re.sub(r'^#include[^\n]*\n', '', source, flags=re.M)
 start = source.index('static void rcv_ota_send_fw_info(void)\n{')

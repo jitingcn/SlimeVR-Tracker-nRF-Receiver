@@ -24,6 +24,10 @@
 #define ACL_ACL_PERM_READ_Msk (1u<<2)
 static struct { struct { uint32_t ADDR, SIZE, PERM; } ACL[8]; } acl;
 #define NRF_ACL (&acl)
+#define WDT_RUNSTATUS_RUNSTATUS_Msk 1u
+#define WDT_RR_RR_Reload 0x6e524635u
+static volatile struct { uint32_t RUNSTATUS, RREN, RR[8]; } watchdog;
+#define NRF_WDT (&watchdog)
 #define CONFIG_SOC_NRF52840 1
 #if TEST_MCUBOOT
 #define CONFIG_BOOTLOADER_MCUBOOT 1
@@ -492,6 +496,16 @@ int main(int argc,char **argv) {
     else if(!strcmp(argv[1],"activation_eligibility")) activation_eligibility();
     else if(!strcmp(argv[1],"raw_stop_admission")) raw_stop_admission();
     else if(!strcmp(argv[1],"acl_admission")) acl_admission();
+    else if(!strcmp(argv[1],"wdt_reload")) {
+        watchdog.RREN=(1u<<1)|(1u<<7);
+        feed_watchdog();
+        for(size_t i=0;i<ARRAY_SIZE(watchdog.RR);i++) assert(watchdog.RR[i]==0);
+        watchdog.RUNSTATUS=WDT_RUNSTATUS_RUNSTATUS_Msk;
+        feed_watchdog();
+        for(size_t i=0;i<ARRAY_SIZE(watchdog.RR);i++) {
+            assert(watchdog.RR[i]==(i==1 || i==7 ? WDT_RR_RR_Reload : 0));
+        }
+    }
     else if(!strcmp(argv[1],"data_payload")) data_payload_cases();
     else if(!strcmp(argv[1],"abort")) { command(HID_OTA_ABORT); assert(joins==0); begin(256); command(HID_OTA_ABORT); assert(joins==1 && rcv_ota.state==RCV_OTA_IDLE); begin(512); command(HID_OTA_ABORT); assert(joins==2 && creates==2); }
     else abort();
