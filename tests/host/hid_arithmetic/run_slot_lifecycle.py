@@ -48,6 +48,8 @@ ota_decls = ota[ota.index('struct ota_tx_entry {'):ota.index('static void fw_inf
 ota_fixture = common + r'''
 #define OTA_MAX_PARALLEL 4
 #define OTA_BEGIN_PACKET_SIZE 64
+#define OTA_DATA_HEADER_SIZE 4
+#define OTA_DATA_MAX_PAYLOAD 60
 #define OTA_TX_RING_SIZE 128
 struct k_spinlock { unsigned int unused; };
 typedef unsigned int k_spinlock_key_t;
@@ -92,10 +94,9 @@ int main(void) {
     ota_relay.tracker[5].participating=true;
     ota_relay.tracker[2].status=3;
     ota_relay.tracker[2].pending_cmd_type=0xF2;
-    ota_relay.tracker[2].pending_cmd_len=64;
+    ota_relay.tracker[2].pending_cmd_begin_crc=0xCC;
     ota_relay.tracker[2].pending_cmd_send_count=10;
     ota_relay.tracker[2].next_seq=17;
-    memset(ota_relay.tracker[2].pending_cmd_data, 0xCC, 64);
     fw_info_pending.pending=true;
     fw_info_pending.tracker_id=2;
     fw_info_sending_id=2;

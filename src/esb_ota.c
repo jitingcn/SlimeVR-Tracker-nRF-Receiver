@@ -69,8 +69,8 @@ LOG_MODULE_REGISTER(esb_ota_relay, LOG_LEVEL_INF);
  * No per-tracker read cursor (ring_tail) is needed.
  */
 struct ota_tx_entry {
-	uint8_t data[64];
-	uint8_t length;
+	uint8_t data[OTA_DATA_HEADER_SIZE - 2 + OTA_DATA_MAX_PAYLOAD]; /* Sequence + firmware bytes */
+	uint8_t length;                     /* Wire length; 0 = empty */
 };
 
 /* Per-tracker OTA state */
@@ -79,8 +79,7 @@ struct ota_per_tracker {
 	uint8_t status;                      /* Last status from this tracker */
 	uint16_t next_seq;                   /* Last confirmed next_seq from STATUS */
 	uint8_t pending_cmd_type;            /* 0 = none */
-	uint8_t pending_cmd_data[64];
-	uint8_t pending_cmd_len;
+	uint8_t pending_cmd_begin_crc;
 	uint16_t pending_cmd_send_count;    /* First send and retry diagnostics */
 	uint32_t pending_cmd_set_ticks;      /* k_uptime_ticks() when cmd was queued */
 	uint32_t begin_tx_ticks;              /* First BEGIN ACK, valid while BEGIN has send_count > 0 */
@@ -490,14 +489,11 @@ static void begin_expire_work_handler(struct k_work *work)
 	}
 }
 
-static void set_pending_command_locked(struct ota_per_tracker *t, const uint8_t *packet,
-				       uint8_t length, uint32_t now)
+static void set_pending_command_locked(struct ota_per_tracker *t, uint8_t type, uint32_t now)
 {
-	memcpy(t->pending_cmd_data, packet, length);
-	t->pending_cmd_len = length;
 	t->pending_cmd_set_ticks = now;
 	t->pending_cmd_send_count = 0;
-	t->pending_cmd_type = packet[0];
+	t->pending_cmd_type = type;
 }
 
 static void begin_target(const uint8_t *data, size_t len)
@@ -508,7 +504,7 @@ static void begin_target(const uint8_t *data, size_t len)
 		return;
 	}
 
-	uint8_t pkt[OTA_BEGIN_PACKET_SIZE] = {ESB_OTA_BEGIN_TYPE, tracker_id};
+	uint8_t pkt[OTA_BEGIN_PACKET_SIZE - 1] = {ESB_OTA_BEGIN_TYPE, tracker_id};
 	memcpy(&pkt[2], &data[2], 11);
 	size_t board_len = MIN(len - 13, OTA_BOARD_TARGET_MAX - 1);
 	const uint8_t *board_end = memchr(&data[13], 0, board_len);
@@ -517,7 +513,7 @@ static void begin_target(const uint8_t *data, size_t len)
 		pkt[61] = data[61];
 		pkt[62] = data[62];
 	}
-	pkt[63] = crc8_ccitt(0, pkt, 63);
+	uint8_t begin_crc = crc8_ccitt(0, pkt, sizeof(pkt));
 
 	bool acquired_radio = false;
 	uint8_t status = OTA_STATUS_IDLE;
@@ -555,7 +551,7 @@ static void begin_target(const uint8_t *data, size_t len)
 #if defined(CONFIG_RELAY)
 			esb_relay_ota_wait_control_tx();
 #endif
-			int err = esb_radio_operation_begin();
+			int err = esb_radio_tracker_ota_begin();
 			if (err) {
 				if (err == -EBUSY) {
 					detail = OTA_BEGIN_DETAIL_BUSY;
@@ -660,25 +656,14 @@ void esb_ota_relay_process_hid(const uint8_t *data, size_t len)
 			break;
 		}
 
-		/* Build ESB OTA data packet into seq-indexed ring buffer.
-		 * ring[seq & MASK] stores the DATA packet for that seq.
-		 * tracker_id in data[1] is overwritten per-tracker in fill_ack. */
+		/* Keep the wire sequence and payload; the ACK supplies type and target ID. */
 		uint16_t seq = sys_get_be16(&data[2]);
 		uint32_t idx = seq & OTA_TX_RING_MASK;
 		struct ota_tx_entry *entry = &ota_relay.ring[idx];
 
-		entry->data[0] = ESB_OTA_DATA_TYPE;
-		entry->data[1] = 0; /* Will be overwritten per-tracker in fill_ack */
-		/* Sequence number: data[2-3] */
-		entry->data[2] = data[2];
-		entry->data[3] = data[3];
-		/* Firmware data: data[4..] → entry->data[4..] */
-		size_t payload_len = (len >= OTA_DATA_HEADER_SIZE) ? (len - OTA_DATA_HEADER_SIZE) : 0;
-		if (payload_len > OTA_DATA_MAX_PAYLOAD) {
-			payload_len = OTA_DATA_MAX_PAYLOAD;
-		}
-		memcpy(&entry->data[4], &data[4], payload_len);
-		entry->length = OTA_DATA_HEADER_SIZE + payload_len;
+		size_t packet_len = MIN(len, OTA_DATA_HEADER_SIZE + OTA_DATA_MAX_PAYLOAD);
+		memcpy(entry->data, &data[2], packet_len - 2);
+		entry->length = packet_len;
 
 		/* Advance ring_head to track the highest seq written + 1 */
 		if ((uint32_t)(seq + 1) > ota_relay.ring_head) {
@@ -693,10 +678,6 @@ void esb_ota_relay_process_hid(const uint8_t *data, size_t len)
 	case HID_OTA_ACTIVATE: {
 		bool verify = type == HID_OTA_VERIFY;
 		uint8_t tracker_id = data[1];
-		uint8_t pkt[4] = {
-			verify ? ESB_OTA_VERIFY_TYPE : ESB_OTA_ACTIVATE_TYPE,
-			tracker_id, 0, 0
-		};
 		unsigned int irq_key = irq_lock();
 		uint32_t now = k_uptime_ticks();
 		k_spinlock_key_t key = k_spin_lock(&ota_relay_lock);
@@ -704,7 +685,7 @@ void esb_ota_relay_process_hid(const uint8_t *data, size_t len)
 		struct ota_per_tracker *t = tracker_id < MAX_TRACKERS ? &ota_relay.tracker[tracker_id] : NULL;
 		bool target = t && t->participating && t->pending_cmd_type != ESB_OTA_BEGIN_TYPE;
 		if (active && target) {
-			set_pending_command_locked(t, pkt, sizeof(pkt), now);
+			set_pending_command_locked(t, verify ? ESB_OTA_VERIFY_TYPE : ESB_OTA_ACTIVATE_TYPE, now);
 		}
 		k_spin_unlock(&ota_relay_lock, key);
 		irq_unlock(irq_key);
@@ -778,17 +759,11 @@ void esb_ota_relay_fill_ack(uint8_t tracker_id, uint32_t pipe_id,
 		goto out;
 	}
 
-	/* Priority 1: pending command (BEGIN, VERIFY, ACTIVATE)
-	 * Commands are retried in every ACK until the tracker confirms
-	 * receipt (status change) or the command's timeout expires.
-	 *
-	 * Exception: VERIFY/ACTIVATE must NOT block DATA delivery.
-		 * Older RAM engines only process DATA packets (type 0x20) while
-		 * receiving. If VERIFY replaces required DATA, the tracker stalls.
-	 * Defer VERIFY/ACTIVATE when the ring has data for this tracker. */
-	if (t->pending_cmd_type != 0) {
+	/* Retry commands until a tracker STATUS confirms them or they time out. */
+	uint8_t command = t->pending_cmd_type;
+	if (command != 0) {
 		uint32_t elapsed = now - t->pending_cmd_set_ticks;
-		if (t->pending_cmd_type == ESB_OTA_BEGIN_TYPE) {
+		if (command == ESB_OTA_BEGIN_TYPE) {
 			if (elapsed >= k_ms_to_ticks_floor32(OTA_BEGIN_TIMEOUT_MS)) {
 				goto out; /* Expiry work removes the unconfirmed target. */
 			}
@@ -803,73 +778,44 @@ void esb_ota_relay_fill_ack(uint8_t tracker_id, uint32_t pipe_id,
 			t->pending_cmd_type = 0;
 			goto out;
 		}
-
-		/* For VERIFY/ACTIVATE: check if ring has DATA the tracker needs.
-		 * If so, skip the command and fall through to send DATA instead. */
-		bool defer_cmd = false;
-		if (t->pending_cmd_type != ESB_OTA_BEGIN_TYPE &&
-		    rx_data != NULL && rx_len >= 5 &&
-		    rx_data[0] == ESB_OTA_STATUS_TYPE) {
-			uint16_t ns = sys_get_be16(&rx_data[3]);
-			if ((uint32_t)ns < ota_relay.ring_head) {
-				uint32_t idx = ns & OTA_TX_RING_MASK;
-				if (sys_get_be16(&ota_relay.ring[idx].data[2]) == ns) {
-					defer_cmd = true;
-				}
-			}
-		}
-
-		if (!defer_cmd) {
-			ack_payload->pipe = pipe_id;
-			ack_payload->length = t->pending_cmd_len;
-			ack_payload->noack = false;
-			memcpy(ack_payload->data, t->pending_cmd_data, t->pending_cmd_len);
-			t->pending_cmd_send_count++;
-			/* Don't clear pending_cmd_type — keep retrying until
-			 * tracker confirms via OTA_STATUS or timeout expires. */
-			*has_ack = true;
-			goto out;
-		}
-		/* defer_cmd == true: fall through to DATA section */
 	}
 
-	/* Priority 2: data indexed by tracker's next_seq from STATUS.
-	 *
-	 * The tracker reports which seq it needs in every STATUS packet.
-	 * We look up that seq in the ring buffer and send it.
-	 * If the previous ACK was lost, the tracker re-sends the same
-	 * next_seq, and we automatically retransmit the same packet.
-	 *
-	 * Only send data when rx_data is a valid OTA STATUS packet;
-	 * for normal PONG path (rx_data is NULL or non-OTA), skip. */
-	if (rx_data == NULL || rx_len < 5 ||
-	    rx_data[0] != ESB_OTA_STATUS_TYPE) {
+	/* Older RAM engines need DATA before VERIFY/ACTIVATE. */
+	const struct ota_tx_entry *entry = NULL;
+	if (command != ESB_OTA_BEGIN_TYPE && rx_data && rx_len >= 5 &&
+	    rx_data[0] == ESB_OTA_STATUS_TYPE) {
+		uint16_t seq = sys_get_be16(&rx_data[3]);
+		const struct ota_tx_entry *slot = &ota_relay.ring[seq & OTA_TX_RING_MASK];
+		if (seq < ota_relay.ring_head && slot->length && sys_get_be16(slot->data) == seq) {
+			entry = slot;
+		}
+		if (!command || entry) {
+			t->next_seq = seq;
+		}
+	}
+
+	if (entry) {
+		ack_payload->length = entry->length;
+		ack_payload->data[0] = ESB_OTA_DATA_TYPE;
+		memcpy(&ack_payload->data[2], entry->data, entry->length - 2);
+	} else if (command) {
+		ack_payload->data[0] = command;
+		if (command == ESB_OTA_BEGIN_TYPE) {
+			ack_payload->length = OTA_BEGIN_PACKET_SIZE;
+			memcpy(&ack_payload->data[2], ota_relay.begin_body, sizeof(ota_relay.begin_body));
+			ack_payload->data[OTA_BEGIN_PACKET_SIZE - 1] = t->pending_cmd_begin_crc;
+		} else {
+			ack_payload->length = 4;
+			ack_payload->data[2] = 0;
+			ack_payload->data[3] = 0;
+		}
+		t->pending_cmd_send_count++;
+	} else {
 		goto out;
 	}
-
-	uint16_t next_seq = sys_get_be16(&rx_data[3]);
-	t->next_seq = next_seq;
-
-	/* Check if this seq is available in the ring buffer */
-	if ((uint32_t)next_seq >= ota_relay.ring_head) {
-		goto out; /* PC hasn't sent this seq yet */
-	}
-
-	uint32_t idx = next_seq & OTA_TX_RING_MASK;
-	struct ota_tx_entry *entry = &ota_relay.ring[idx];
-
-	/* Validate the entry hasn't been overwritten by ring wraparound */
-	uint16_t entry_seq = sys_get_be16(&entry->data[2]);
-	if (entry_seq != next_seq) {
-		goto out; /* Stale entry — PC needs to re-send */
-	}
-
-	ack_payload->pipe = pipe_id;
-	ack_payload->length = entry->length;
-	ack_payload->noack = false;
-	memcpy(ack_payload->data, entry->data, entry->length);
-	/* Patch tracker_id for this specific tracker */
 	ack_payload->data[1] = tracker_id;
+	ack_payload->pipe = pipe_id;
+	ack_payload->noack = false;
 	*has_ack = true;
 
 out:
