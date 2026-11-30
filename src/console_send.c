@@ -65,23 +65,22 @@ static void console_send_flag(bool target_all, uint8_t tracker_id, uint8_t flag,
 	}
 }
 
+void console_print_send_help(void)
+{
+	printk("  send <id|all> <command>\n"
+	       "    shutdown, reboot, clear, dfu [ota], ping, meow, scan, fusion\n"
+	       "    calibrate [acc], mag <on|off|clear|cal|auto on|auto off>\n"
+	       "    sens <x,y,z|reset|auto <x|y|z> [revolutions]>\n"
+	       "    reset <zro|acc|bat|mag|tcal|fusion>, tdma <on|off>, test <on [tps]|off>\n"
+	       "    tcal <on|off|auto on|auto off|boot on|boot off|clear|heat start>\n"
+	       "    wom enter, wom timeout [minutes]\n"
+	       "  send all channel <0-100>, send all clearchannel\n");
+}
+
 void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *arg5)
 {
 	if (!arg || !arg2) {
-		printk("Usage: send <id|all> <command>\n");
-		printk("Examples:\n");
-		printk("  send 0 shutdown      - Shutdown tracker 0\n");
-		printk("  send all shutdown    - Shutdown all active trackers\n");
-		printk("  send 1 calibrate     - Zero-bias calibration on tracker 1\n");
-		printk("  send 1 calibrate acc - Accelerometer calibration (18 orientations)\n");
-		printk("  send all meow        - Make all active trackers meow\n");
-		printk("  send 2 reboot        - Reboot tracker 2\n");
-		printk("  send 3 clear         - Clear pairing on tracker 3\n");
-		printk("  send all dfu         - Enter DFU mode on all active trackers\n");
-		printk(
-			"Available commands: shutdown, calibrate [acc], meow, scan, mag, reboot, clear, dfu, sens, "
-			"reset, ping, tcal, tdma, test, wom enter, wom timeout [minutes]\n"
-		);
+		console_print_send_help();
 		return;
 	}
 
@@ -581,10 +580,6 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 		console_send_flag(target_all, tracker_id, cmd_flag, cmd_name);
 	} else {
 		printk("Unknown command: %s\n", arg2);
-		printk(
-			"Available commands: shutdown, calibrate [acc], meow, scan, mag, reboot, clear, dfu [ota], "
-			"fusion, sens, "
-			"reset, ping, tcal, tdma, test\n"
-		);
+		console_print_send_help();
 	}
 }

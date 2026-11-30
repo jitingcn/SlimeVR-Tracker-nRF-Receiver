@@ -23,6 +23,7 @@
 #ifndef SLIMENRF_CONSOLE_SEND_H
 #define SLIMENRF_CONSOLE_SEND_H
 
+void console_print_send_help(void);
 void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *arg5);
 
 #endif

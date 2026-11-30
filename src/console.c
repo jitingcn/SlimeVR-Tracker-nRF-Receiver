@@ -292,14 +292,9 @@ static void print_help(void)
 		"\n"
 	);
 
+	printk("Remote Commands:\n");
+	console_print_send_help();
 	printk(
-		"Remote Commands:\n"
-		"  send <id|all> <command>    Send remote command to tracker(s)\n"
-		"    Commands: shutdown, calibrate [acc], meow, scan,\n"
-		"              mag <on|off|clear|cal|auto on|auto off>, reboot, clear, dfu [ota],\n"
-		"              channel <0-100>, clearchannel,\n"
-		"              sens <x,y,z|reset|auto <x|y|z> [rev]>,\n"
-		"              reset <zro|acc|bat|mag|tcal|fusion>, ping\n"
 		"    calibrate: zero-bias; calibrate acc: accelerometer (18 orientations)\n"
 		"    6-side: historical alias for calibrate acc\n"
 	);
