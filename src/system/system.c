@@ -33,6 +33,7 @@ LOG_MODULE_REGISTER(system, LOG_LEVEL_INF);
 #if DT_NODE_HAS_PROP(DT_ALIAS(sw0), gpios)
 #define BUTTON_EXISTS true
 static const struct gpio_dt_spec button0 = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
+/* Written by the GPIO IRQ; the button thread takes both under irq_lock(). */
 static int64_t press_time = 0;
 static int64_t last_press_duration = 0;
 bool button_held_from_init;
@@ -295,55 +296,16 @@ static void button_thread(void)
 
 	while (1)
 	{
-		// Handle button press start - immediate response
-		if (press_time && !press_start_time)
+		int64_t current_time = k_uptime_get();
+		unsigned int key = irq_lock();
+		int64_t pressed_at = press_time;
+		int64_t press_duration = last_press_duration;
+		last_press_duration = 0;
+		irq_unlock(key);
+
+		// A debounced release counts even if the thread missed the press.
+		if (press_duration)
 		{
-			press_start_time = press_time;
-#if DFU_EXISTS
-			long_press_10s_handled = false;
-#endif
-			set_status(SYS_STATUS_BUTTON_PRESSED, true);
-			// Immediate LED response
-			set_led(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_HIGHEST);
-			last_blink_time = k_uptime_get();
-			led_state = true;
-			LOG_INF("Button press started");
-		}
-
-		// Handle button press duration - blink every second to confirm time
-		if (press_time && button_read())
-		{
-			int64_t current_time = k_uptime_get();
-			int64_t hold_duration = current_time - press_start_time;
-
-			// Blink every second to confirm timing
-			if (current_time - last_blink_time >= 1000)
-			{
-				led_state = !led_state;
-				if (led_state)
-					set_led(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_HIGHEST);
-				else
-					set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
-				last_blink_time = current_time;
-				LOG_INF("Button held for %lld seconds", hold_duration / 1000);
-			}
-
-#if DFU_EXISTS
-			if (hold_duration >= 10000 && !long_press_10s_handled)
-			{
-				long_press_10s_handled = true;
-				LOG_INF("DFU mode requested (10s)");
-				sys_enter_dfu(false);
-			}
-#endif
-		}
-
-		// Handle button release
-		if (last_press_duration > 50 && press_start_time) // debounce
-		{
-			int64_t press_duration = last_press_duration;
-			last_press_duration = 0;
-
 			// Check for long press (execute 5s function only on release)
 			if (press_duration >= 5000 && press_duration < 10000)
 			{
@@ -370,12 +332,49 @@ static void button_thread(void)
 				num_presses = 0;
 				last_press = 0;
 			}
+		}
 
-			press_start_time = 0;
+		if (pressed_at != press_start_time)
+		{
+			press_start_time = pressed_at;
+			set_status(SYS_STATUS_BUTTON_PRESSED, pressed_at != 0);
+			set_led(pressed_at ? SYS_LED_PATTERN_ON : SYS_LED_PATTERN_OFF,
+				SYS_LED_PRIORITY_HIGHEST);
+			if (pressed_at)
+			{
+#if DFU_EXISTS
+				long_press_10s_handled = false;
+#endif
+				last_blink_time = current_time;
+				led_state = true;
+				LOG_INF("Button press started");
+			}
+		}
 
-			// Clear button pressed status and LED
-			set_status(SYS_STATUS_BUTTON_PRESSED, false);
-			set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
+		if (pressed_at && button_read())
+		{
+			int64_t hold_duration = current_time - press_start_time;
+
+			// Blink every second to confirm timing
+			if (current_time - last_blink_time >= 1000)
+			{
+				led_state = !led_state;
+				if (led_state)
+					set_led(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_HIGHEST);
+				else
+					set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
+				last_blink_time = current_time;
+				LOG_INF("Button held for %lld seconds", hold_duration / 1000);
+			}
+
+#if DFU_EXISTS
+			if (hold_duration >= 10000 && !long_press_10s_handled)
+			{
+				long_press_10s_handled = true;
+				LOG_INF("DFU mode requested (10s)");
+				sys_enter_dfu(false);
+			}
+#endif
 		}
 
 		// Handle multiple press patterns (only for short presses)

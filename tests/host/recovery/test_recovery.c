@@ -40,9 +40,12 @@ static struct { volatile uint32_t RESETREAS; } reset_regs;
 #define POWER_RESETREAS_VBUS_Msk (1u << 20)
 #define RESET_RESETREAS_VBUS_Msk POWER_RESETREAS_VBUS_Msk
 static unsigned locks, barriers, panics, logs, reboots, confirms;
+static void (*button_sleep_hook)(void);
+static unsigned button_snapshots;
 static uint32_t inject_marker;
 static unsigned int irq_lock(void) {
     assert(locks == 0);
+    if (button_sleep_hook) button_snapshots++;
     if (inject_marker) { power_regs.GPREGRET = inject_marker; inject_marker = 0; }
     return locks++;
 }
@@ -55,7 +58,9 @@ static void barrier(void) {
 #define __DMB() ((void)0)
 #define LOG_PANIC() (++panics)
 #define LOG_ERR(...) (++logs)
-#define LOG_INF(...) (++logs)
+static void log_inf(const char *fmt, ...) { (void)fmt; ++logs; }
+#define LOG_INF(...) log_inf(__VA_ARGS__)
+#define LOG_WRN(...) (++logs)
 struct arch_esf { struct { uint32_t pc, lr; } basic; };
 #define THREAD_SENTINEL 0x12345678u
 static bool pre_kernel;
@@ -85,7 +90,11 @@ static void k_sleep(int64_t ms) {
     sleeps++;
     now += ms;
 }
-static void k_msleep(unsigned ms) { now += ms; }
+static void k_msleep(unsigned ms) {
+    assert(!locks);
+    now += ms;
+    if (button_sleep_hook) button_sleep_hook();
+}
 static bool boot_is_img_confirmed(void) { assert(now >= 60000); return confirmed; }
 static int boot_write_img_confirmed(void) { confirms++; return confirm_error; }
 enum {
@@ -93,13 +102,29 @@ enum {
     SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_BOOT, SYS_LED_PATTERN_LONG,
     SYS_LED_PRIORITY_HIGHEST, SYS_LED_PATTERN_ONESHOT_COMPLETE,
     SYS_LED_PATTERN_ONESHOT_POWERON, SYS_LED_PATTERN_OFF,
+    SYS_LED_PATTERN_ONESHOT_POWEROFF, SYS_LED_PATTERN_ONESHOT_PROGRESS,
+    SYS_STATUS_BUTTON_PRESSED,
 };
+static int last_led_pattern;
+static bool button_status, pin_pressed;
+static unsigned pairing_starts, dfu_requests;
 static void set_led(int pattern, int priority) {
-    (void)pattern; (void)priority; led_calls++;
+    assert(!locks);
+    (void)priority; led_calls++;
+    last_led_pattern = pattern;
 }
-static bool button_read(void) { return false; }
-static int esb_clear(void) { return 0; }
+static void set_status(int status, bool enabled) {
+    assert(!locks && status == SYS_STATUS_BUTTON_PRESSED);
+    button_status = enabled;
+}
+static bool button_read(void) { return pin_pressed; }
+static int esb_clear(void) { assert(!"unexpected pairing clear"); return 0; }
+static void esb_request_all_shutdown(void) { assert(!"unexpected shutdown"); }
+static void esb_finish_pair(void) { assert(!"unexpected pairing exit"); }
+static void esb_start_pairing(void) { assert(!locks); pairing_starts++; }
+static void sys_enter_dfu(bool ota) { assert(!locks && !ota); dfu_requests++; }
 
+struct device;
 struct gpio_callback { int unused; };
 static struct gpio_callback button_cb_data;
 static const struct { void *port; unsigned pin; } button0 = {NULL, 3};
@@ -114,6 +139,75 @@ static unsigned pin_reads;
 #define gpio_add_callback(port, cb) ((void)(port), (void)(cb))
 #define gpio_pin_get_dt(pin) ((void)(pin), ++pin_reads, 1)
 #include "production.inc"
+
+static void button_edge(bool pressed) {
+    assert(!locks);
+    pin_pressed = pressed;
+    button_pressed(NULL, &button_cb_data, BIT(button0.pin));
+}
+
+static jmp_buf button_exit;
+static void button_poll(void) {
+    static unsigned step;
+    assert(button_snapshots == step + 1);
+    switch (step++) {
+    case 0:
+        assert(!button_status);
+        button_edge(true);
+        break;
+    case 1:
+        assert(button_status && last_led_pattern == SYS_LED_PATTERN_ON);
+        now++;
+        button_edge(false);
+        now++;
+        button_edge(true);
+        break;
+    case 2:
+        assert(button_status && last_led_pattern == SYS_LED_PATTERN_ON);
+        now++;
+        button_edge(false);
+        break;
+    case 3:
+        assert(!button_status && last_led_pattern == SYS_LED_PATTERN_OFF);
+        now += 1000;
+        break;
+    case 4:
+        assert(pairing_starts == 1);
+        button_edge(true);
+        break;
+    case 5:
+        assert(button_status);
+        now += 9950;
+        button_edge(false);
+        now++;
+        button_edge(true);
+        break;
+    case 6:
+        assert(button_status && dfu_requests == 0);
+        now += 9950;
+        break;
+    case 7:
+#if DFU_EXISTS
+        assert(dfu_requests == 1);
+#else
+        assert(dfu_requests == 0);
+#endif
+        longjmp(button_exit, 1);
+    default:
+        assert(!"unexpected button poll");
+    }
+}
+
+static void button_gestures(void) {
+    /* The first complete press arrives before the worker observes either edge. */
+    now = 10;
+    button_edge(true);
+    now += 51;
+    button_edge(false);
+    button_sleep_hook = button_poll;
+    if (!setjmp(button_exit)) button_thread();
+    button_sleep_hook = NULL;
+}
 
 static void snapshot_and_button(void) {
     for (unsigned marker = 0; marker < 256; marker++) {
@@ -260,7 +354,8 @@ int main(void) {
         fatal(true, 0x100u | POWER_RESETREAS_VBUS_Msk);
         fatal(false, 0x100u | POWER_RESETREAS_VBUS_Msk);
     }
+    button_gestures();
     puts("receiver recovery: runtime capability, timer reuse, snapshot/button, "
-         "60s acknowledgment, pending requests, early/final fatal passed");
+         "60s acknowledgment, pending requests, early/final fatal, button gestures passed");
     return 0;
 }
