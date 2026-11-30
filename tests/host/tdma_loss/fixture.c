@@ -28,6 +28,8 @@ static void log_message(const char *format, ...) { (void)format; }
 typedef int32_t atomic_t;
 typedef int32_t atomic_val_t;
 struct fixture_sem { unsigned count; };
+static struct fixture_sem relay_control_wake;
+static bool esb_initialized = true;
 
 
 static int64_t now = 1000;

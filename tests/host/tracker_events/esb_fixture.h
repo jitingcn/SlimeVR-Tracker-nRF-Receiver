@@ -16,11 +16,20 @@ static void host_esb_log(const char *format, ...) { (void)format; }
 #define LOG_DBG(...) host_esb_log(__VA_ARGS__)
 #define LOG_WRN(...) host_esb_log(__VA_ARGS__)
 #define LOG_INF(...) host_esb_log(__VA_ARGS__)
+#include "system/led.h"
+void set_led(enum sys_led_pattern pattern, int priority)
+{
+    assert(pattern == SYS_LED_PATTERN_OFF && priority == SYS_LED_PRIORITY_CONNECTION);
+}
 #define ATOMIC_INIT(x) (x)
 #define K_SEM_DEFINE(name, initial, maximum) struct fixture_sem name = {initial}
 typedef int atomic_t;
 typedef int atomic_val_t;
 struct fixture_sem { unsigned count; };
+#if defined(CONFIG_RELAY)
+static struct fixture_sem relay_control_wake;
+static bool esb_initialized = true;
+#endif
 static int atomic_get(int *v) { return *v; }
 static void atomic_and(int *v, int mask) { *v &= mask; }
 static void atomic_or(int *v, int mask) { *v |= mask; }

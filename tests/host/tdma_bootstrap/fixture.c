@@ -47,13 +47,13 @@ static void k_spin_unlock(struct k_spinlock *lock, k_spinlock_key_t key)
 }
 #endif
 struct fixture_sem { unsigned count; };
-static struct fixture_sem tdma_membership_wake;
+static struct fixture_sem tdma_membership_wake, relay_control_wake;
 static unsigned wake_signals;
 static void k_sem_give(struct fixture_sem *sem)
 {
     assert(!irq_depth);
     sem->count = 1;
-    ++wake_signals;
+    if (sem == &tdma_membership_wake) ++wake_signals;
 }
 static int tracker_store_lock;
 static void (*mutex_hook)(void);
@@ -210,6 +210,8 @@ static void reset_fixture(uint8_t count, uint64_t time)
     relay_query_recovery_started_ms = 0; relay_query_recovering = relay_query_suspending = false;
     relay_ota_protecting = false;
     tdma_membership_wake.count = wake_signals = 0;
+    relay_control_wake.count = 0;
+    esb_initialized = true;
     sync_hook = NULL; mutex_hook = NULL;
     loss_invalidations = membership_notifications = effective_updates = 0;
     last_notified_mask = 0; last_effective_slots = 0;
@@ -888,7 +890,7 @@ static void relay_entry_fences(void)
  }
 }
 
-static void automatic_profile_publication(void)
+static void automatic_profile_publication(bool initialized)
 {
 	two_member_layout(2, true);
 	now_ms = 6000;
@@ -904,9 +906,14 @@ static void automatic_profile_publication(void)
 	now_ms += TDMA_RECONFIG_MIN_MS;
 	service();
 	assert(tdma_staged.valid && tdma_staged.p.profile == 1 && !relay_profile);
+	assert(!relay_control_wake.count);
+	esb_initialized = initialized;
 	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
 	service();
 	assert(relay_profile == 1 && !tdma_staged.valid);
+	assert(relay_control_wake.count == (unsigned)initialized);
+	relay_control_wake.count = 0;
+	esb_initialized = true;
 	/* Admit a relay join while engaged. Its staged publication retains cap 3. */
 	stored_trackers = 3;
 	relay_coord_note_caps(&relay_coord, 2, RELAY_INFO_CAPS);
@@ -917,6 +924,7 @@ static void automatic_profile_publication(void)
 	assert(tdma_cap_level == 3 && tdma_staged.p.cap_level == 3);
 	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; service();
 	assert(tdma_published_cap_level == 3);
+	assert(!relay_control_wake.count);
 	relay_coord.auto_engaged = false; /* recovery decision, permission stays on */
 	now_ms += TDMA_RECONFIG_MIN_MS;
 	service();
@@ -925,6 +933,7 @@ static void automatic_profile_publication(void)
 	service();
 	assert(!relay_profile && !tdma_staged.valid && relay_coord.enabled);
 	assert(tdma_cap_level == 3 && tdma_published_cap_level == 3);
+	assert(!relay_control_wake.count);
 	puts("PASS auto profile: permission stays direct, entry and recovery use staged activation");
 }
 
@@ -2391,9 +2400,35 @@ static void ota_membership_cases(void)
 	ota_membership_release();
 }
 
+static void immediate_relay_activation(void)
+{
+    reset_fixture(2, 0);
+    relay_profile = 0;
+    assert(tracker_store_restore() == 0);
+    relay_coord_init(&relay_coord);
+    relay_coord_set_enabled(&relay_coord, true);
+    relay_coord.auto_engaged = true;
+    relay_coord_note_caps(&relay_coord, 0, RELAY_INFO_CAPS);
+    relay_coord_note_caps(&relay_coord, 1, RELAY_INFO_CAPS);
+    assert(ping(0, true) && ping(1, true));
+    service();
+    assert(!relay_control_wake.count);
+    now_ms = 101;
+    service();
+    assert(tdma_active_mask == 3 && relay_profile && !tdma_staged.valid);
+    assert(relay_control_wake.count == 1);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2) {
+        if (!strcmp(argv[1], "relay-control-wake")) {
+            immediate_relay_activation();
+            automatic_profile_publication(false);
+            automatic_profile_publication(true);
+            permission_off_keeps_control_through_exit();
+            return 0;
+        }
         if (!strcmp(argv[1], "relay-exit-order")) {
             legacy_join_during_relay_exit_lead();
             relay_exit_wake_orders();
@@ -2427,7 +2462,9 @@ int main(int argc, char **argv)
     expired_capability_and_readmission();
     native_work_excludes_private_layout();
 	relay_entry_fences();
-	automatic_profile_publication();
+	immediate_relay_activation();
+	automatic_profile_publication(false);
+	automatic_profile_publication(true);
 	automatic_reentry_continues_frames();
 	permission_off_keeps_control_through_exit();
 	relay_off_and_pairing_keep_b();

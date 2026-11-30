@@ -27,7 +27,8 @@ from relay_support import relay_declarations
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--source', type=Path, default=ROOT / 'src/connection/esb.c')
-parser.add_argument('--case', choices=['owner-store-lock-delay', 'relay-exit-order', 'relay-exit-pairing', 'ota-membership'])
+parser.add_argument('--case', choices=['owner-store-lock-delay', 'relay-exit-order', 'relay-exit-pairing',
+                                      'ota-membership', 'relay-control-wake'])
 args = parser.parse_args()
 source = select_relay(args.source.read_text())
 header = (ROOT / 'src/connection/esb.h').read_text()
@@ -86,7 +87,7 @@ declarations.append(declaration('relay_member_diag'))
 declarations.append(relay_declarations(source, member_diagnostics=False))
 declarations.append('static bool relay_auto_ladder_paused(void);')
 declarations.append('static bool esb_initialized = true;')
-functions = [function(name) for name in (
+names = [
     'tdma_loss_reset_windows', 'tdma_pack_config', 'esb_relay_ota_held_locked', 'relay_layout_stageable', 'relay_roster_eligible',
     'relay_query_can_resume',
     'relay_query_update_locked', 'relay_query_capture_locked', 'relay_query_begin', 'tdma_shadow_observe',
@@ -99,7 +100,10 @@ functions = [function(name) for name in (
     'relay_auto_ladder_paused', 'esb_relay_set_mode', 'esb_relay_ota_query', 'esb_relay_ota_suspend', 'esb_relay_ota_end',
     'relay_control_eligible', 'decision_accept',
     'packet_stats_refresh', 'packet_stats_count', 'check_packet_sequence',
-)]
+]
+if 'tracker_add_pair_locked(' in function('esb_add_pair'):
+    names.insert(names.index('esb_add_pair'), 'tracker_add_pair_locked')
+functions = [function(name) for name in names]
 if 'tdma_revoke_pairings(' in function('esb_pop_pair'):
     functions.insert(0, function('tdma_revoke_pairings'))
 functions.append('static uint32_t sys_get_be32(const uint8_t *p) {\n'

@@ -109,8 +109,11 @@ static uint32_t relay_control_entry_late, relay_control_entry_max;
 static int relay_control_err;
 static int radio_operation_busy;
 static bool relay_control_ready;
-static int relay_freeze_done;
+struct k_sem { unsigned count, limit; };
+#define K_SEM_DEFINE(name, initial, maximum) struct k_sem name = {initial, maximum}
 '''
+prefix += '\n'.join(re.findall(
+    r'^(?:static )?K_SEM_DEFINE\((?:relay_control_wake|relay_freeze_done),[^\n]*', source, re.M)) + '\n'
 prefix += '\n' + structure('relay_control_diagnostics')
 prefix += '\nstatic struct relay_control_diagnostics relay_control_diag;\n'
 prefix += structure('relay_control_work') + '\n'
@@ -130,6 +133,7 @@ static uint64_t clock_ticks;
 static unsigned exact_calls, aborts, fail_on_exact, advance_after_launch, freeze_lag, arm_work;
 static int injected_error;
 static unsigned irq_depth, sleeps, prepare_count;
+static unsigned activation_waits;
 static uint32_t prepared_frames[16];
 static bool inject_late_prepare, check_future_preparation;
 static bool fail_prepare, fail_freeze;
@@ -162,6 +166,7 @@ static void k_msleep(uint32_t ms)
 static void k_usleep(uint32_t us)
 {
     assert(!irq_depth);
+    assert(esb_initialized && relay_profile);
     if (relay_control_sent >= stop_after_controls) longjmp(stop_thread, 1);
     if (change_after_failure && prepare_count == 1) {
         assert(!compares[0].armed && !compares[1].armed);
@@ -249,10 +254,28 @@ static int esb_prx_tx_wait(uint32_t timeout)
     fail_wait = 0;
     return err;
 }
-static void k_sem_give(int *sem) { assert(sem == &relay_freeze_done); ++*sem; }
-static void k_sem_take(int *sem, int timeout)
+static void k_sem_give(struct k_sem *sem)
 {
-    assert(sem == &relay_freeze_done && timeout == K_FOREVER && !irq_depth);
+    assert(sem == &relay_control_wake || sem == &relay_freeze_done);
+    if (sem->count < sem->limit) ++sem->count;
+}
+static void k_sem_take(struct k_sem *sem, int timeout)
+{
+    assert(timeout == K_FOREVER && !irq_depth);
+    if (sem == &relay_control_wake) {
+        assert((!esb_initialized || !relay_profile) && !sleeps && !prepare_count);
+        assert(++activation_waits <= 2);
+        if (!sem->count) {
+            /* Publish between the inactive check and the blocking take. */
+            esb_initialized = true;
+            relay_profile = RELAY_PROFILE_120HZ;
+            k_sem_give(sem);
+        }
+        assert(sem->count);
+        --sem->count;
+        return;
+    }
+    assert(sem == &relay_freeze_done && !sem->count);
     assert(compares[1].armed && compares[1].callback && compares[1].context);
     struct compare_slot callback = compares[1];
     compares[1] = (struct compare_slot){0};
@@ -264,8 +287,8 @@ static void k_sem_take(int *sem, int timeout)
     rtc.COUNTER = (uint32_t)clock_ticks & 0x00ffffffU;
     fail_freeze = false;
     callback.callback(1, callback.tick, callback.context);
-    assert(*sem == 1);
-    --*sem;
+    assert(sem->count == 1);
+    --sem->count;
 }
 '''
 
@@ -292,9 +315,9 @@ static void reset_device(void)
     relay_control_repeat_err = relay_control_err = 0;
     relay_control_late = relay_control_plan_max = relay_control_grant_max = 0;
     relay_control_entry_late = relay_control_entry_max = 0;
-    relay_freeze_done = radio_operation_busy = 0;
+    relay_control_wake.count = relay_freeze_done.count = radio_operation_busy = 0;
     esb_radio_fault = false;
-    irq_depth = sleeps = prepare_count = 0;
+    irq_depth = sleeps = prepare_count = activation_waits = 0;
     inject_late_prepare = check_future_preparation = false;
     fail_prepare = fail_freeze = false;
     fail_begin = fail_arm = fail_wait = 0;
@@ -470,6 +493,30 @@ static void thread_case(enum thread_fault fault)
     }
 }
 
+static void inactive_wait(bool initialized)
+{
+    reset_device();
+    const uint32_t frame = 14, start = 10000;
+    setup_geometry(frame, start, 1, 1);
+    relay_coord_init(&relay_coord);
+    relay_coord.cache_frames = 5;
+    tdma_active_mask = 1;
+    esb_initialized = initialized;
+    relay_profile = initialized ? 0 : RELAY_PROFILE_120HZ;
+    relay_epoch = 7;
+    relay_session = 123;
+    relay_layout_generation = 9;
+    clock_ticks = start;
+    if (initialized) {
+        /* Two unconsumed activations leave one stale wake. */
+        k_sem_give(&relay_control_wake);
+        k_sem_give(&relay_control_wake);
+    }
+    if (!setjmp(stop_thread)) relay_control_thread();
+    assert(activation_waits == (initialized ? 2 : 1) && !relay_control_wake.count);
+    assert(prepared_frames[0] == frame && relay_control_sent == 1 && !relay_control_failed);
+}
+
 static void guarded_arm(unsigned mode, unsigned lag, unsigned work_ticks)
 {
     reset_device();
@@ -629,6 +676,8 @@ int main(void)
         selection(UINT32_MAX, UINT32_MAX - 100U, direct, repairs);
     }
     compare_scheduling();
+    inactive_wait(false);
+    inactive_wait(true);
     for (unsigned mode = 0; mode <= 2; ++mode)
         for (unsigned lag = 0; lag <= 2; ++lag)
             for (unsigned work = 0; work <= 2; ++work) guarded_arm(mode, lag, work);
@@ -641,7 +690,7 @@ int main(void)
     revocation_cadence(3, baseline); /* Primary freeze. */
     revocation_cadence(4, baseline); /* Repeat freeze. */
     for (enum thread_fault fault = LATE; fault <= GENERATION; ++fault) thread_case(fault);
-    puts("Control target, live repair phase, late setup, compare cleanup, pairing revocation and future retry passed");
+    puts("Control activation, target, live repair phase, late setup, compare cleanup, pairing revocation and future retry passed");
 }
 '''
 

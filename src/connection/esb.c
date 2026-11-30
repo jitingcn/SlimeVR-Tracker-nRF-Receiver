@@ -282,6 +282,7 @@ static void tdma_loss_reset_windows(void)
 	tdma_loss_pool_ticks = 0;
 }
 
+static bool esb_initialized;
 static atomic_t radio_operation_busy;
 static atomic_t channel_change_pending;
 static int64_t channel_change_timeout;
@@ -790,6 +791,8 @@ static uint8_t tdma_slot_ticks_for(uint8_t active_count)
 }
 
 #if defined(CONFIG_RELAY)
+static K_SEM_DEFINE(relay_control_wake, 0, 1);
+
 /* One layout publication: computed by tdma_recalculate(), applied at once
  * or, for an all-relay-capable fleet, staged until activation_ticks (receiver
  * ticks, the PONG timestamp clock) so every tracker switches together. See
@@ -1245,8 +1248,9 @@ static bool tdma_staging_supported_locked(uint32_t old_mask, uint32_t new_mask)
 }
 
 /* Caller holds irq_lock. */
-static void tdma_apply_locked(const struct tdma_publication *p, int64_t now)
+static bool tdma_apply_locked(const struct tdma_publication *p, int64_t now)
 {
+	bool activate_control = esb_initialized && !relay_profile && p->profile;
 	uint8_t slot = 0;
 	for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
 		uint8_t assigned = 0xFF;
@@ -1320,11 +1324,15 @@ static void tdma_apply_locked(const struct tdma_publication *p, int64_t now)
 	ARG_UNUSED(now);
 #endif
 	esb_auto_loss_invalidate();
+	return activate_control;
 }
 
-/* After irq_unlock: test-all bookkeeping and the log line. */
-static void tdma_apply_finish(const struct tdma_publication *p, int64_t now, bool staged)
+/* After irq_unlock: wake control and finish test-all bookkeeping. */
+static void tdma_apply_finish(const struct tdma_publication *p, int64_t now, bool staged, bool activate_control)
 {
+	if (activate_control) {
+		k_sem_give(&relay_control_wake);
+	}
 	if (!p->active_count) {
 		return;
 	}
@@ -1373,9 +1381,9 @@ static void tdma_recalculate(bool forced)
 			tdma_staged.valid = false;
 			tdma_staged.revoked_mask &= ~tdma_staged.readmit_mask;
 			tdma_staged.readmit_mask = 0;
-			tdma_apply_locked(&due, now);
+			bool activate_control = tdma_apply_locked(&due, now);
 			irq_unlock(key);
-			tdma_apply_finish(&due, now, true);
+			tdma_apply_finish(&due, now, true, activate_control);
 			/* Samples queued during the announcement belong to the old
 			 * layout: a new generation drops them before HEALTH mixes them. */
 			if (due.active_count) {
@@ -1586,9 +1594,9 @@ static void tdma_recalculate(bool forced)
 		}
 #if defined(CONFIG_RELAY)
 		tdma_staged.activation_ticks = (uint32_t)k_uptime_ticks();
-		tdma_apply_locked(&pub, now);
+		bool activate_control = tdma_apply_locked(&pub, now);
 		irq_unlock(key);
-		tdma_apply_finish(&pub, now, false);
+		tdma_apply_finish(&pub, now, false, activate_control);
 #else
 		test_all_note_layout(old_mask, new_mask, now);
 		test_all_update_effective(active_count, now, true);
@@ -5109,8 +5117,6 @@ static const uint8_t discovery_addr_prefix[8] = {0xFE, 0xFF, 0x29, 0x27, 0x09, 0
 
 static uint8_t base_addr_0[4], base_addr_1[4], addr_prefix[8] = {0};
 
-static bool esb_initialized = false;
-
 int esb_radio_quiesce(void)
 {
 	/* stop_rx rejects PTX. disable uses SDK suspend for either mode, removes
@@ -5197,7 +5203,17 @@ static int esb_initialize_internal(bool tx, bool quiet)
 		return err;
 	}
 
+#if defined(CONFIG_RELAY)
+	unsigned key = irq_lock();
+#endif
 	esb_initialized = true;
+#if defined(CONFIG_RELAY)
+	if (relay_profile) {
+		/* Don't reschedule here; the caller still has to start RX. */
+		k_sem_give(&relay_control_wake);
+	}
+	irq_unlock(key);
+#endif
 	return 0;
 }
 
@@ -7903,7 +7919,13 @@ static void relay_control_thread(void)
 	for (;;) {
 		unsigned key = irq_lock();
 		IRQ_PROBE_BEGIN(plan);
-		bool active = relay_control_eligible();
+		if (!relay_control_eligible()) {
+			IRQ_PROBE_END(plan);
+			irq_unlock(key);
+			/* Retain an activation that arrives before we block. */
+			k_sem_take(&relay_control_wake, K_FOREVER);
+			continue;
+		}
 		uint32_t origin = relay_origin;
 		uint32_t generation = relay_layout_generation;
 		if (sent_generation != generation || sent_session != relay_session) {
@@ -7912,7 +7934,7 @@ static void relay_control_thread(void)
 		uint32_t now = (uint32_t)k_uptime_ticks();
 		uint32_t frame = relay_timeline_active.frame, start;
 		unsigned advances = 0;
-		while (active && relay_timeline_start(&relay_timeline_active, frame + 1U, &start) && (int32_t)(now - start) >= 0
+		while (relay_timeline_start(&relay_timeline_active, frame + 1U, &start) && (int32_t)(now - start) >= 0
 			   && advances++ < 8U) {
 			frame++;
 			relay_frame_announce(frame, start);
@@ -7920,7 +7942,7 @@ static void relay_control_thread(void)
 		relay_frame_anchor = frame;
 		relay_start_anchor = relay_frame_start(origin, frame);
 		uint32_t preamble;
-		if (!active || !relay_control_target(now, sent, sent_valid, &frame, &preamble)) {
+		if (!relay_control_target(now, sent, sent_valid, &frame, &preamble)) {
 			IRQ_PROBE_END(plan);
 			irq_unlock(key);
 			k_usleep(200);

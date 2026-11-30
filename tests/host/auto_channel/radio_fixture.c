@@ -61,6 +61,8 @@ static struct { unsigned STATE; } radio;
 #define NRF_RADIO (&radio)
 static atomic_t home_beacon_tx_result, radio_operation_busy;
 static bool esb_initialized, esb_radio_fault;
+static unsigned relay_control_wake;
+static void k_sem_give(unsigned *sem) { *sem = 1; }
 static uint8_t receiver_rf_channel, base_addr_0[4], base_addr_1[4], addr_prefix[8];
 static struct esb_payload rx_payload;
 static unsigned info_logs, error_logs, warning_logs;
@@ -323,6 +325,7 @@ static void reset(void)
     home_beacon_tx_result = radio_operation_busy = 0;
     radio_startup_state = ESB_RADIO_READY;
     esb_initialized = esb_radio_fault = radio_fault = false;
+    relay_profile = relay_control_wake = 0;
     info_logs = error_logs = warning_logs = status_errors = 0;
     init_calls = disable_calls = write_calls = start_calls = rx_start_calls = 0;
     sequence_clock = restored_at = released_at = 0;
@@ -459,25 +462,33 @@ static void test_init_logging(void)
 {
     reset();
     assert(esb_initialize(false) == 0);
+    assert(!relay_control_wake);
     assert(info_logs == 2 && error_logs == 0);
     assert(esb_radio_quiesce() == 0);
+    relay_profile = RELAY_PROFILE_120HZ;
     unsigned before = info_logs;
     assert(esb_initialize_quiet(false) == 0);
+    assert(relay_control_wake == 1);
+    relay_control_wake = 0;
     assert(info_logs == before);
     assert(esb_initialize_quiet(false) == -EALREADY && warning_logs == 1);
+    assert(!relay_control_wake);
     assert(esb_radio_quiesce() == 0);
     receiver_rf_channel = 84; /* Startup from a different saved home remains visible. */
     assert(esb_initialize(false) == 0 && physical_channel == 84);
+    assert(relay_control_wake == 1);
     assert(info_logs == before + 2);
     for (unsigned quiet = 0; quiet < 2; quiet++) {
         for (unsigned failure = 0; failure < 3; failure++) {
             reset();
+            relay_profile = RELAY_PROFILE_120HZ;
             if (failure == 0) fail_init = -EINVAL;
             if (failure == 1) fail_channel = -EINVAL;
             if (failure == 2) fail_address = -EINVAL;
             assert(esb_initialize_internal(false, quiet) == -EINVAL);
             assert(error_logs == 1 && status_errors == 1 && disable_calls == 1);
             assert(!esb_initialized && !sdk_active);
+            assert(!relay_control_wake);
             if (quiet) assert(info_logs == 0);
             else assert(info_logs > 0);
         }
