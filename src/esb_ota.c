@@ -120,7 +120,7 @@ static struct {
 /* ── FW_INFO deferred send (ISR → thread context) ───────────────── */
 
 static struct {
-	uint8_t data[66];
+	uint8_t data[OTA_FW_INFO_PACKET_SIZE];
 	uint8_t len;
 	uint8_t tracker_id;
 	bool pending;
@@ -152,27 +152,36 @@ static void fw_info_send_work_handler(struct k_work *work)
 	irq_unlock(key);
 
 	LOG_INF("OTA: Sending FW_INFO chunks for tracker %u", tracker_id);
+	ota_send_fw_info(data, len);
+}
 
-	for (int chunk = 0; chunk < 6; chunk++) {
-		uint8_t hid_report[16] = {0};
-		hid_report[0] = HID_OTA_FW_INFO;
-		hid_report[1] = tracker_id;
-		hid_report[2] = chunk;
+void ota_send_fw_info(const uint8_t *data, size_t len)
+{
+	uint8_t id = data[1];
+	bool tracker = id < MAX_TRACKERS;
+
+	/* Hosts expect a sixth report even though the fifth ends the payload. */
+	for (uint8_t chunk = 0; chunk < 6; chunk++) {
+		uint8_t report[16] = {HID_OTA_FW_INFO, id, chunk};
 		size_t offset = 2 + chunk * 13;
 		if (offset < len) {
-			memcpy(&hid_report[3], &data[offset], MIN(len - offset, 13));
+			memcpy(&report[3], &data[offset], MIN(len - offset, 13));
 		}
-		key = irq_lock();
-		if (fw_info_sending_id != tracker_id) {
+		unsigned int key = 0;
+		if (tracker) {
+			key = irq_lock();
+			if (fw_info_sending_id != id) {
+				irq_unlock(key);
+				return;
+			}
+			if (chunk == 5) {
+				fw_info_sending_id = MAX_TRACKERS;
+			}
+		}
+		hid_write_packet_n(report, 0);
+		if (tracker) {
 			irq_unlock(key);
-			return;
 		}
-		if (chunk == 5) {
-			fw_info_sending_id = MAX_TRACKERS;
-		}
-		hid_write_packet_n(hid_report, 0);
-		irq_unlock(key);
-		/* Small delay between chunks to let HID FIFO drain */
 		k_msleep(2);
 	}
 }

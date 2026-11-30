@@ -1360,6 +1360,12 @@ int main(int argc, char **argv)
     test_cancellation();
     test_forwarding_and_external_calls();
     test_fw_info_mailbox();
+    reset_world();
+    uint8_t receiver_info[66] = {0x22, 0xfe};
+    for (unsigned i = 2; i < sizeof(receiver_info); i++) receiver_info[i] = 80 + i;
+    ota_send_fw_info(receiver_info, sizeof(receiver_info));
+    assert(report_count == 6 && sleeps == 6);
+    expect_fw_info(0, 0xfe, 80, 6);
     assert(!irq_mask && !spin_depth && !pending_irq && !radio_owned);
     puts("OTA relay production replay passed");
 #endif

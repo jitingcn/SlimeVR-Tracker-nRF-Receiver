@@ -152,6 +152,7 @@ enum rcv_ota_state {
 	RCV_OTA_READY,
 	RCV_OTA_RECEIVING,
 	RCV_OTA_VERIFYING,
+	RCV_OTA_VERIFIED,
 	RCV_OTA_ACTIVATE_PENDING,
 	RCV_OTA_ACTIVATING,
 	RCV_OTA_COMPLETE,
@@ -342,21 +343,7 @@ static void rcv_ota_send_fw_info(void)
 
 	info[65] = crc8_ccitt(0, info, 65);
 
-	/* Send as 6 chunked HID sub-reports (same as tracker FW_INFO relay) */
-	for (int chunk = 0; chunk < 6; chunk++) {
-		uint8_t hid_report[16] = {0};
-		hid_report[0] = HID_OTA_FW_INFO;
-		hid_report[1] = RECEIVER_OTA_ID;
-		hid_report[2] = chunk;
-		size_t offset = 2 + chunk * 13;
-		size_t copy_len = (offset < sizeof(info)) ?
-			MIN(13, sizeof(info) - offset) : 0;
-		if (copy_len > 0) {
-			memcpy(&hid_report[3], &info[offset], copy_len);
-		}
-		hid_write_packet_n(hid_report, 0);
-		k_msleep(2);
-	}
+	ota_send_fw_info(info, sizeof(info));
 }
 
 /* ── STATUS ──────────────────────────────────────────────────────── */
@@ -368,8 +355,8 @@ static void rcv_ota_send_status(void)
 	case RCV_OTA_IDLE:       status_code = OTA_STATUS_IDLE; break;
 	case RCV_OTA_READY:      status_code = OTA_STATUS_READY; break;
 	case RCV_OTA_RECEIVING:  status_code = OTA_STATUS_RECEIVING; break;
-	case RCV_OTA_VERIFYING:  status_code = rcv_ota.error_code ?
-		rcv_ota.error_code : OTA_STATUS_RECEIVING; break;
+	case RCV_OTA_VERIFYING:  status_code = OTA_STATUS_RECEIVING; break;
+	case RCV_OTA_VERIFIED:   status_code = OTA_STATUS_VERIFY_OK; break;
 	case RCV_OTA_ACTIVATE_PENDING: status_code = OTA_STATUS_RECEIVING; break;
 	case RCV_OTA_ACTIVATING: status_code = OTA_STATUS_ACTIVATING; break;
 	case RCV_OTA_COMPLETE:   status_code = OTA_STATUS_COMPLETE; break;
@@ -832,8 +819,7 @@ static void rcv_ota_handle_verify(void)
 
 static void rcv_ota_handle_activate(void)
 {
-	if (rcv_ota.state != RCV_OTA_VERIFYING ||
-	    rcv_ota.error_code != OTA_STATUS_VERIFY_OK) {
+	if (rcv_ota.state != RCV_OTA_VERIFIED) {
 		LOG_ERR("RCV OTA: cannot activate without verify OK");
 		rcv_ota_send_status();
 		return;
@@ -1043,7 +1029,7 @@ static void rcv_ota_do_verify(void)
 #endif
 
 	LOG_INF("RCV OTA: CRC32 verified OK");
-	rcv_ota.error_code = OTA_STATUS_VERIFY_OK;
+	rcv_ota.state = RCV_OTA_VERIFIED;
 	rcv_ota_send_status();
 }
 

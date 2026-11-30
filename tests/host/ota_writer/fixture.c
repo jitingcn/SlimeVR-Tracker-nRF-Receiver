@@ -361,14 +361,14 @@ static void verify_timeout(void) {
     join_failures=2; command(HID_OTA_ABORT);
     assert(last_status[2]==OTA_STATUS_TIMEOUT && !memcmp(&saved,&rcv_ota,sizeof(saved)));
     begin(512); assert(!memcmp(&saved,&rcv_ota,sizeof(saved)));
-    release_and_wait(); assert(reads==1 && rcv_ota.error_code==OTA_STATUS_VERIFY_OK);
+    release_and_wait(); assert(reads==1 && rcv_ota.state==RCV_OTA_VERIFIED && rcv_ota.error_code==0);
     /* The finishing verifier must not replace the outstanding stop error. */
     assert(last_status[2]==OTA_STATUS_TIMEOUT);
     begin(512); assert(rcv_ota.state==RCV_OTA_READY && rcv_ota.image_size==512); command(HID_OTA_ABORT);
 }
 static void activation(bool error) {
-    begin(256); rcv_ota.state=RCV_OTA_VERIFYING;
-    rcv_ota.error_code=OTA_STATUS_VERIFY_OK; upgrade_error=error?-EIO:0;
+    begin(256); rcv_ota.state=RCV_OTA_VERIFIED;
+    upgrade_error=error?-EIO:0;
     command(HID_OTA_ACTIVATE);
     pthread_mutex_lock(&gate_lock); while(!thread_exited) pthread_cond_wait(&gate_cond,&gate_lock); pthread_mutex_unlock(&gate_lock);
     assert(rcv_ota.state==(error?RCV_OTA_ERROR:RCV_OTA_COMPLETE)); assert(reboots==!error);
@@ -383,7 +383,7 @@ static void wait_for_exit(void) {
 }
 static void pause_verified_status(void) {
     if(!pthread_equal(pthread_self(),rcv_ota_writer_thread.id) ||
-       rcv_ota.state!=RCV_OTA_VERIFYING || rcv_ota.error_code!=OTA_STATUS_VERIFY_OK) return;
+       rcv_ota.state!=RCV_OTA_VERIFIED) return;
     pthread_mutex_lock(&gate_lock);
     verify_status_waiting=true; pthread_cond_broadcast(&gate_cond);
     while(!release_verify_status) pthread_cond_wait(&gate_cond,&gate_lock);
@@ -442,7 +442,7 @@ static void admission_race(bool error) {
 }
 static void command_failure(bool activate) {
     begin(256); rcv_ota.bytes_written=256;
-    if(activate) { rcv_ota.state=RCV_OTA_VERIFYING; rcv_ota.error_code=OTA_STATUS_VERIFY_OK; }
+    if(activate) rcv_ota.state=RCV_OTA_VERIFIED;
     fail_command=activate?WRITER_CMD_ACTIVATE:WRITER_CMD_VERIFY;
     command(activate?HID_OTA_ACTIVATE:HID_OTA_VERIFY);
     assert(rcv_ota.state==RCV_OTA_ERROR && rcv_ota.error_code==OTA_STATUS_ERROR);
@@ -452,12 +452,14 @@ static void command_failure(bool activate) {
     fail_command=-1; command(HID_OTA_ABORT);
 }
 static void activation_eligibility(void) {
-    begin(256); rcv_ota.error_code=OTA_STATUS_VERIFY_OK;
+    begin(256);
     command(HID_OTA_ACTIVATE);
     assert(rcv_ota.state==RCV_OTA_READY && command_puts[WRITER_CMD_ACTIVATE]==0);
-    rcv_ota.state=RCV_OTA_VERIFYING; rcv_ota.error_code=0;
+    assert(last_status[2]==OTA_STATUS_READY);
+    rcv_ota.state=RCV_OTA_VERIFYING;
     command(HID_OTA_ACTIVATE);
     assert(rcv_ota.state==RCV_OTA_VERIFYING && command_puts[WRITER_CMD_ACTIVATE]==0);
+    assert(last_status[2]==OTA_STATUS_RECEIVING);
     command(HID_OTA_ABORT);
 }
 static void raw_stop_admission(void) {

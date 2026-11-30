@@ -23,6 +23,7 @@
 #ifndef SLIMENRF_ESB_OTA_RECEIVER_H
 #define SLIMENRF_ESB_OTA_RECEIVER_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "connection/esb.h"
@@ -82,6 +83,9 @@
 
 /* Maximum number of trackers updated in parallel */
 #define OTA_MAX_PARALLEL        4
+
+/* Fragment a FW_INFO packet in thread context. Tracker IDs require a live relay snapshot. */
+void ota_send_fw_info(const uint8_t *data, size_t len);
 
 /**
  * Check if an OTA session is active for any tracker.
