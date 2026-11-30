@@ -69,7 +69,6 @@ static inline uint32_t k_uptime_get_32(void) { return host_now; }
 struct esb_payload { uint8_t length; uint8_t pipe; int8_t rssi; uint8_t noack; uint8_t pid; uint8_t data[72]; };
 #include "tracker_event_protocol.h"
 #include "relay_protocol.h"
-#include "../frame_ledger.h"
 #include "relay_coord.h"
 static uint32_t tdma_active_mask;
 static uint8_t relay_profile;

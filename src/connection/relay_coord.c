@@ -1,6 +1,3 @@
-#ifdef CONFIG_RELAY_RESCUE_DIAGNOSTICS
-#include "frame_ledger.h"
-#endif
 /* Receiver-side relay coordinator. Pure policy; see relay_coord.h. */
 #include "relay_coord.h"
 #include "relay_demand.h"
@@ -978,57 +975,6 @@ static void rc_plan_emergency(const struct rc_plan_snapshot *rc, const struct re
 	p->emergency_coverage |= p->emergency_child;
 }
 
-/* Diagnostic only, before freeze. Flags: listener, primary, backup,
- * topology, uplink, silent, tried, eligible, selected, other choice. Rank
- * includes ineligible peers so the historical ordering can be reconstructed. */
-#ifdef CONFIG_RELAY_RESCUE_DIAGNOSTICS
-static void
-rc_rescue_diagnose(const struct rc_plan_snapshot *rc, const struct relay_control *c, const struct rc_grant_plan *p)
-{
-	const uint8_t load[RC_MAX] = {0};
-	for (unsigned age = 0; age < relay_control_cache_frames(c); age++) {
-		uint32_t frame = c->frame - age;
-		const struct rc_watch *w = &rc->watch[frame % (rc->cache_frames ? rc->cache_frames : 3U)];
-		const struct rc_receipt *r = &rc->receipt[frame % (rc->cache_frames ? rc->cache_frames : 3U)];
-		if (w->frame != frame || w->session != c->session || w->epoch != c->epoch || w->members != c->members) {
-			continue;
-		}
-		uint16_t missing = c->expected & ~(r->frame == frame ? r->received : 0);
-		for (unsigned child = 0; child < RC_MAX; child++) {
-			if (!(missing & RC_BIT(child)) || !ledger_child_enabled(child)) {
-				continue;
-			}
-			uint16_t listeners = w->listeners[child] | rc_watch_helpers(w, child);
-			uint16_t tried = w->rescue_tried[child];
-			for (unsigned h = 0; h < RC_MAX; h++) {
-				bool listener = listeners & RC_BIT(h);
-				bool primary = (w->primary_valid & RC_BIT(child)) && (w->helpers[child] & 15U) == h;
-				bool backup = (w->backup_valid & RC_BIT(child)) && (w->helpers[child] >> 4) == h;
-				bool topology
-					= relay_can_overhear(w->members, h, child) && relay_can_overhear(rc->learn.learn_members, h, child);
-				bool uplink = rc->learn.t[h].direct_permille >= RC_HEAD_MIN_PERMILLE;
-				bool silent = rc->learn.peer[h][child].expected >= 30U && rc->learn.peer[h][child].heard == 0;
-				bool eligible = listener && !primary && !backup && topology && uplink && !silent;
-				bool choice = p->rescue_child == RC_BIT(child) && p->rescue_age == age;
-				unsigned flags = listener | (primary << 1) | (backup << 2) | (topology << 3) | (uplink << 4)
-							   | (silent << 5) | (!!(tried & RC_BIT(h)) << 6) | (eligible << 7)
-							   | (choice && (p->rescue_helper == h || p->rescue_second == h) ? 256U : 0U)
-							   | (p->rescue_child && !choice ? 512U : 0U);
-				unsigned rank = 0;
-				for (unsigned j = 0; j < RC_MAX; j++) {
-					if (j != h && rc_rescue_better(rc, rc_narrow_pool(c), tried, child, j, h, load)) {
-						rank++;
-					}
-				}
-				ledger_note(c->session, frame, child, LEDGER_CANDIDATE_FLAGS, flags, h, age);
-				ledger_note(c->session, frame, child, LEDGER_CANDIDATE_UPLINK, rc->learn.t[h].direct_permille, h, age);
-				ledger_note(c->session, frame, child, LEDGER_CANDIDATE_RANK, rank, h, age);
-			}
-		}
-	}
-}
-#endif
-
 static void rc_finish_demand(struct relay_control *c, const struct rc_grant_plan *p, uint8_t *wire);
 /* Selection scans run before the mask freeze. Ties retain rotation order. */
 void relay_plan_snapshot_grants(struct rc_plan_snapshot *rc, struct relay_control *c,
@@ -1084,9 +1030,6 @@ void relay_plan_snapshot_grants(struct rc_plan_snapshot *rc, struct relay_contro
 	if (rc_narrow_pool(c)) {
 		rc_plan_emergency(rc, c, p);
 	}
-#ifdef CONFIG_RELAY_RESCUE_DIAGNOSTICS
-	rc_rescue_diagnose(rc, c, p);
-#endif
 	if (c->repair_count < 2U) {
 		p->maintenance = -1;
 	}

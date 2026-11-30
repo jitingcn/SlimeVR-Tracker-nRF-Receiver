@@ -1,6 +1,3 @@
-#if defined(CONFIG_RELAY)
-#include "frame_ledger.h"
-#endif
 /*
 	SlimeVR Code is placed under the MIT license
 	Copyright (c) 2025 SlimeVR Contributors
@@ -3019,13 +3016,6 @@ static void raw_arq_reset(void)
  * ------------------------------------------------------------------------- */
 /* Test hook: deterministic loss of a tracker's direct uplink (pose frames
  * and PINGs), as if obstructed, while peers still hear it. */
-#ifdef CONFIG_RELAY_FRAME_LEDGER
-/* Background reservation/validated-packet counters, never in freeze encoding. */
-static uint32_t relay_r_frames[6];
-static uint32_t relay_direct_expected[16], relay_direct_missing[16];
-static uint32_t relay_pool_reserved[RELAY_REPAIR_MAX][4]; /* repair/report/maintenance/idle */
-static uint32_t relay_pool_received[RELAY_REPAIR_MAX];
-#endif
 static uint8_t relay_block_id = 0xFF;
 static uint8_t relay_block_percent;
 static uint16_t relay_block_mask;
@@ -3173,9 +3163,6 @@ static int relay_sequence_check(uint8_t id, uint8_t seq, bool relayed, uint8_t r
 		}
 		packet_stats_count(&tracker_slots[id].stats);
 		relay_host_stats_publish(id, skipped);
-#ifdef CONFIG_RELAY_FRAME_LEDGER
-		ledger_note(relay_session, frame, id, LEDGER_ACCEPT, -(int16_t)rssi, 255, 0);
-#endif
 		relay_rx_stats.direct_accepted++;
 		return RC_SEQ_NORMAL;
 	}
@@ -3361,16 +3348,6 @@ static void esb_ack_handler_cb(
 		bool pose = pipe_id == 1U + id % 7U && slot >= 0
 			&& data_length <= relay_direct_payload_max(relay_profile, (uint8_t)slot)
 			&& relay_frame_is_pose(pdu_data, data_length, id);
-#ifdef CONFIG_RELAY_FRAME_LEDGER
-		/* Observe RF arrival without publishing a forced-dropped frame. The
-		 * phase is an ISR-time estimate of its preamble, not a receipt bit. */
-		if (pose && ledger_child_enabled(id)) {
-			uint32_t frame = relay_frame_near(relay_frame_anchor, relay_start_anchor, start_ticks);
-			uint32_t slot_start = relay_frame_start(relay_origin, frame) + slot * RELAY_SLOT_TICKS;
-			ledger_note(relay_session, frame, id, LEDGER_DIRECT_SEEN,
-				(int32_t)(start_ticks - slot_start), 255, 0);
-		}
-#endif
 		/* The control frame can preempt the deferred RX event after D10 has reached the
 		 * radio. Freeze RF receipt here; publication keeps its own watermark.
 		 * A configured drop must still be announced as missing. */
@@ -4650,9 +4627,6 @@ static void esb_receive_repair(const struct esb_payload *payload, uint32_t event
 			return;
 		}
 	}
-#ifdef CONFIG_RELAY_FRAME_LEDGER
-	relay_pool_received[slot]++;
-#endif
 
 	for (unsigned i = 0; i < repair.count; i++) {
 		const struct relay_repair_record *r = &repair.records[i];
@@ -4666,14 +4640,8 @@ static void esb_receive_repair(const struct esb_payload *payload, uint32_t event
 			relay_rx_stats.duplicate_stale++;
 			if (relay_coord_was_published(&relay_coord, child, captured)) {
 				relay_rx_stats.repair.duplicate[child]++;
-#ifdef CONFIG_RELAY_FRAME_LEDGER
-				ledger_note(relay_session, captured, child, LEDGER_DUPLICATE, -(int16_t)r->source.rssi, repair.helper, frame - captured);
-#endif
 			} else {
 				relay_rx_stats.repair.obsolete[child]++;
-#ifdef CONFIG_RELAY_FRAME_LEDGER
-				ledger_note(relay_session, captured, child, LEDGER_OBSOLETE, -(int16_t)r->source.rssi, repair.helper, frame - captured);
-#endif
 			}
 			continue;
 		}
@@ -4688,9 +4656,6 @@ static void esb_receive_repair(const struct esb_payload *payload, uint32_t event
 		}
 		relay_rx_stats.repair_accepted++;
 		relay_rx_stats.repair.age[child][frame - captured]++;
-#ifdef CONFIG_RELAY_FRAME_LEDGER
-		ledger_note(relay_session, captured, child, LEDGER_ACCEPT, -(int16_t)r->source.rssi, repair.helper, frame - captured);
-#endif
 		/* A fresh repaired pose also renews the child's membership. */
 		tdma_shadow_observe(child, TDMA_SHADOW_EVIDENCE_DATA);
 		relay_coord_note_frame(&relay_coord, child, RC_RELAYED, RC_SEQ_NORMAL, skipped,
@@ -7009,34 +6974,6 @@ bool esb_relay_blocks_ota(uint8_t id)
 	return relayed;
 }
 
-void esb_relay_print_pool(void)
-{
-#ifdef CONFIG_RELAY_FRAME_LEDGER
-	for (unsigned ch = 0; ch < 16; ch++) {
-		printk(
-			"  direct_frames child=%u expected=%u missing=%u\n",
-			ch,
-			relay_direct_expected[ch],
-			relay_direct_missing[ch]
-		);
-	}
-	for (unsigned r = 0; r < 6; r++) {
-		printk("  R_frames R=%u frames=%u\n", r, relay_r_frames[r]);
-	}
-	for (unsigned slot = 0; slot < MAX(2U, RELAY_REPAIR_SLOTS); slot++) {
-		printk(
-			"  pool slot=%u repair=%u report=%u maintenance=%u idle=%u received=%u\n",
-			slot,
-			relay_pool_reserved[slot][0],
-			relay_pool_reserved[slot][1],
-			relay_pool_reserved[slot][2],
-			relay_pool_reserved[slot][3],
-			relay_pool_received[slot]
-		);
-	}
-#endif
-}
-
 void esb_relay_layout_print(void)
 {
 	unsigned key = irq_lock();
@@ -7262,7 +7199,6 @@ void esb_relay_print_status(void)
 			}
 		}
 	}
-	esb_relay_print_pool();
 	printk("relay: arrivals=%u duplicate_stale=%u direct_accepted=%u repair_accepted=%u\n"
 	       "relay: block_mask=0x%04x remaining_ms=%u\n",
 		relay_rx_stats.arrivals, relay_rx_stats.duplicate_stale,
@@ -8022,67 +7958,7 @@ static void relay_control_thread(void)
 			relay_control_repeat_err = schedule;
 			relay_control_err = schedule;
 		}
-#ifdef CONFIG_RELAY_FRAME_LEDGER
-		if (!err) {
-			relay_r_frames[control.repair_count]++;
-			for (unsigned ch = 0; ch < 16; ch++) {
-				if (control.expected & BIT(ch)) {
-					relay_direct_expected[ch]++;
-					relay_direct_missing[ch] += !!(control.missing[0] & BIT(ch));
-				}
-			}
-			for (unsigned slot = 0; slot < control.repair_count; slot++) {
-				const struct relay_grant *g = &control.grants[slot];
-				unsigned kind = g->owner == RELAY_OWNER_MAINTENANCE ? 2 :
-					g->owner >= RELAY_MAX_TRACKERS ? 3 : g->children ? 0 : 1;
-				relay_pool_reserved[slot][kind]++;
-			}
-		}
-#endif
 
-#ifdef CONFIG_RELAY_FRAME_LEDGER
-		ledger_note(
-			relay_session,
-			control.frame,
-			3,
-			40,
-			control.repair_count,
-			relay_control_next_repairs(&control),
-			relay_control_next2_repairs(&control)
-		);
-		ledger_note(relay_session, control.frame, 3, 42, relay_demand_state.quiet, relay_demand_state.target, 0);
-		for (unsigned child = 0; child < RELAY_MAX_TRACKERS; child++) {
-			if (!ledger_child_enabled(child)) continue;
-			uint16_t helpers = 0;
-			for (unsigned slot = 0; slot < control.repair_count; slot++) {
-				const struct relay_grant *g = &control.grants[slot];
-				if (g->owner < RELAY_MAX_TRACKERS && (g->children & BIT(child)))
-					helpers |= BIT(g->owner);
-			}
-			for (unsigned age = 0; age < relay_control_cache_frames(&control); age++) {
-				if (!(relay_control_missing(&control, age) & BIT(child))) {
-					continue;
-				}
-				uint32_t captured = control.frame - age;
-				ledger_note(relay_session, captured, child, LEDGER_B, err, 255, age);
-				/* Record the actual frozen grants, including non-USB helpers.
-				 * Planning evidence stays separate from receiver acceptance. */
-				ledger_note(relay_session, captured, child, LEDGER_RESCUE_PLAN,
-					plan.rescue_child, plan.rescue_helper, age);
-				ledger_note(relay_session, captured, child, LEDGER_GRANT_HELPERS,
-					helpers, plan.rescue_age, age);
-				ledger_note(
-					relay_session,
-					captured,
-					child,
-					LEDGER_SURVEY_HISTORY,
-					relay_plan_watch_const(&plan, age)->survey,
-					relay_plan_watch_const(&plan, age)->helpers[child],
-					age
-				);
-			}
-		}
-#endif
         relay_control_sent += err == 0;
 		relay_control_failed += err != 0;
 		relay_control_err = err ? err : relay_control_err;

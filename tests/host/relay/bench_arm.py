@@ -203,7 +203,6 @@ for channel, name in enumerate(('egu_ramp_up', 'disabled_egu', 'egu_timer_start'
 call('esb_fem_for_rx_set')
 u.mem_write(sym['relay_profile.lto_priv.0'], b'\x01')
 # Keep the synthetic coordinator fixture outside all linked device RAM.
-# Ledger images extend beyond the historical fixed 0x20028000 placement.
 assert sym['_image_ram_end'] < 0x2003c000, 'Device overlaps model scratch'
 fixture_ram = 0x21000000
 initial_ram = bytes(u.mem_read(0x20000000,sym['_image_ram_end']-0x20000000))

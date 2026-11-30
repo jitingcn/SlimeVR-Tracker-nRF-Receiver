@@ -131,6 +131,6 @@ int main(void)
 	assert(relay_coord_publish(&rc, 0, UINT32_MAX));
 	assert(relay_coord_publish(&rc, 0, 0));
 	assert(relay_coord_was_published(&rc, 0, UINT32_MAX));
-	puts("relay negotiation, watch capacity, primary/backup grants and frame ledger: passed");
+	puts("relay negotiation, watch capacity, primary/backup grants: passed");
 	return 0;
 }

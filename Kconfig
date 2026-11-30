@@ -219,15 +219,6 @@ config RELAY_RAMFUNC
     default n if SOC_NRF52833
     default y
 
-config RELAY_FRAME_LEDGER
-    bool "Relay frame ledger"
-    default n
-
-config RELAY_RESCUE_DIAGNOSTICS
-    bool "Rescue candidate eligibility ledger"
-    default n
-    depends on RELAY_FRAME_LEDGER
-
 config RELAY_CYCLE_DIAGNOSTICS
     bool "Detailed relay CPU cycle diagnostics"
     depends on CPU_CORTEX_M_HAS_DWT

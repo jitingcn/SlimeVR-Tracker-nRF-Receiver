@@ -1,5 +1,4 @@
 #if defined(CONFIG_RELAY)
-#include "frame_ledger.h"
 #include "connection/relay_protocol.h"
 #endif
 /*
@@ -1061,8 +1060,6 @@ static void console_thread(void)
 						"<max_trackers|max_repairs|repair_floor|control_repeat_mode|slot_ticks|tps_min|tps_max> <value>\n"
 					);
 				}
-			} else if (argc == 2 && strcmp(arg, "pool") == 0) {
-				esb_relay_print_pool();
 			} else if (argc == 1) {
 				esb_relay_print_status();
 			} else if (argc == 2 && (strcmp(arg, "auto") == 0 || strcmp(arg, "on") == 0)) {
