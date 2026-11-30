@@ -15,7 +15,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 SRC = Path(os.environ.get("SOURCE_ROOT", HERE.parents[2])) / "src"
 source = select_relay((SRC / "console.c").read_text())
-declarations = source[source.index("#define CONSOLE_LINE_QUEUE_DEPTH"):source.index("#define DFU_EXISTS")]
+declarations = source[source.index("#define CONSOLE_LINE_QUEUE_DEPTH"):source.index("static const char *meows")]
 functions = source[source.index("static bool console_echo_has_data_locked(void)"):source.index("static void console_thread(void)\n{")]
 
 with tempfile.TemporaryDirectory(prefix="receiver-console-lifecycle-") as directory:

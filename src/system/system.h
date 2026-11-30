@@ -8,6 +8,8 @@
 #include "led.h"
 #include "status.h"
 
+#define DFU_EXISTS (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT)
+
 #define STORED_TRACKERS 1
 #define RBT_CNT_ID 2 // Reserved legacy NVS key; do not reuse.
 #define STORED_ADDR_0 3

@@ -29,12 +29,12 @@ def function(source, name):
 
 system = (args.source_root / 'src/system/system.c').read_text()
 main = (args.source_root / 'src/main.c').read_text()
-constants = '\n'.join(re.findall(r'^#define (?:ADAFRUIT_\w+|DFU_EXISTS) .+$', system, re.M))
+header = (args.source_root / 'src/system/system.h').read_text()
+constants = '\n'.join(re.findall(r'^#define (?:ADAFRUIT_\w+|DFU_EXISTS) .+$', header + '\n' + system, re.M))
 production = constants + '\nstatic uint32_t boot_reset_reason;\n'
 production += '#if ADAFRUIT_RECOVERY_ENABLED\n'
 production += re.search(r'^static bool bootloader_supports_recovery;', system, re.M).group(0)
 production += '\n#endif\n'
-header = (args.source_root / 'src/system/system.h').read_text()
 production += re.search(r'^struct sys_fatal_record \{.*?^\};', header, re.M | re.S).group(0) + '\n'
 production += '#define __noinit\n' + re.search(
     r'^static __noinit struct sys_fatal_record fatal_record;\n#define FATAL_RECORD_MAGIC .*$', system, re.M).group(0) + '\n'

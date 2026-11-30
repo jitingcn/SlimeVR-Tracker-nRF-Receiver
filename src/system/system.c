@@ -2,7 +2,6 @@
 #include "connection/esb.h"
 #include "system/led.h"
 #include "system/status.h"
-#include <hal/nrf_power.h>
 
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/pwm.h>
@@ -38,15 +37,13 @@ static int64_t press_time = 0;
 static int64_t last_press_duration = 0;
 bool button_held_from_init;
 static void button_thread(void);
-/* below ESB_THREAD_PRIORITY; keep equal with led/status */
+/* Equal with the LED worker; below ESB. */
 K_THREAD_DEFINE(button_thread_id, 2048, button_thread, NULL, NULL, NULL, BUTTON_THREAD_PRIORITY, 0, 0);
 #else
 #define BUTTON_EXISTS false
 #pragma message "Button GPIO does not exist"
 #endif
 
-// DFU support check
-#define DFU_EXISTS (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT)
 #define ADAFRUIT_DFU_MAGIC_UF2_RESET 0x57
 #define ADAFRUIT_DFU_MAGIC_OTA_RESET 0xA8
 #define ADAFRUIT_DFU_MAGIC_SKIP 0x6D
@@ -290,11 +287,11 @@ static void button_thread(void)
 	int num_presses = 0;
 	int64_t last_press = 0;
 	int64_t press_start_time = 0;
-	bool long_press_5s_handled = false;
+#if DFU_EXISTS
 	bool long_press_10s_handled = false;
+#endif
 	int64_t last_blink_time = 0;
 	bool led_state = false;
-	bool long_press_5s_triggered = false; // Track if 5s function has been triggered
 
 	while (1)
 	{
@@ -302,9 +299,9 @@ static void button_thread(void)
 		if (press_time && !press_start_time)
 		{
 			press_start_time = press_time;
-			long_press_5s_handled = false;
+#if DFU_EXISTS
 			long_press_10s_handled = false;
-			long_press_5s_triggered = false;
+#endif
 			set_status(SYS_STATUS_BUTTON_PRESSED, true);
 			// Immediate LED response
 			set_led(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_HIGHEST);
@@ -331,16 +328,14 @@ static void button_thread(void)
 				LOG_INF("Button held for %lld seconds", hold_duration / 1000);
 			}
 
-			// Handle long press actions with proper sequencing
-			if (hold_duration >= 10000 && !long_press_10s_handled) // 10 seconds - DFU mode
+#if DFU_EXISTS
+			if (hold_duration >= 10000 && !long_press_10s_handled)
 			{
 				long_press_10s_handled = true;
-#if DFU_EXISTS
 				LOG_INF("DFU mode requested (10s)");
 				sys_enter_dfu(false);
-#endif
 			}
-			// Note: 5s function is no longer triggered during hold, only checked on release
+#endif
 		}
 
 		// Handle button release
@@ -350,7 +345,7 @@ static void button_thread(void)
 			last_press_duration = 0;
 
 			// Check for long press (execute 5s function only on release)
-			if (press_duration >= 5000 && press_duration < 10000 && !long_press_5s_triggered)
+			if (press_duration >= 5000 && press_duration < 10000)
 			{
 				LOG_INF("Clear all pairings requested (5s) - triggered on release");
 				if (esb_clear() == 0) {
@@ -358,7 +353,6 @@ static void button_thread(void)
 				} else {
 					LOG_ERR("Pairings were not cleared");
 				}
-				long_press_5s_triggered = true;
 				// Reset counters
 				num_presses = 0;
 				last_press = 0;
@@ -382,8 +376,6 @@ static void button_thread(void)
 			// Clear button pressed status and LED
 			set_status(SYS_STATUS_BUTTON_PRESSED, false);
 			set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
-			long_press_5s_handled = false;
-			long_press_10s_handled = false;
 		}
 
 		// Handle multiple press patterns (only for short presses)
@@ -402,14 +394,11 @@ static void button_thread(void)
 			case 2: // Exit pairing mode
 				LOG_INF("Exit pairing mode requested");
 				esb_finish_pair();
-				set_status(SYS_STATUS_PAIRING_MODE, false);
 				set_led(SYS_LED_PATTERN_ONESHOT_PROGRESS, SYS_LED_PRIORITY_HIGHEST);
 				break;
 
 			case 3: // Enter pairing mode (non-blocking)
 				LOG_INF("Enter pairing mode requested");
-				set_status(SYS_STATUS_PAIRING_MODE, true);
-				// Use non-blocking pairing mode
 				esb_start_pairing();
 				break;
 

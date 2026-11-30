@@ -60,7 +60,7 @@ esb_header = (src / 'connection/esb.h').read_text()
 
 flags = '\n'.join(re.findall(r'^#define ESB_(?:PONG_FLAG|RAW_)\w+[^\n]*', esb_header, re.M))
 protocol = '#define SLIMENRF_ESB\n' + flags + '\n#include "rcv_cmd.h"\n'
-console_declarations = console[console.index('#define CONSOLE_LINE_QUEUE_DEPTH'):console.index('#define DFU_EXISTS')]
+console_declarations = console[console.index('#define CONSOLE_LINE_QUEUE_DEPTH'):console.index('static const char *meows')]
 console_functions = console[console.index('static bool console_echo_has_data_locked(void)'):
                             console.index('static void console_thread(void)\n{')]
 console_thread = function(select_relay(console, enabled=False), 'console_thread')

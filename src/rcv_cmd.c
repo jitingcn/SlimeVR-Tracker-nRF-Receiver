@@ -23,8 +23,6 @@
 
 LOG_MODULE_REGISTER(rcv_cmd, LOG_LEVEL_INF);
 
-#define DFU_EXISTS (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT)
-
 static atomic_t rssi_scan_busy = ATOMIC_INIT(0);
 
 /* Async completion ACK for tracker channel-all (seq/opcode from STARTED request). */

@@ -4,12 +4,14 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ucontext.h>
 #include "system/led.h"
+#include "system/status.h"
 #include "thread_priority.h"
 
 #define LED_STRIP_EXISTS (VARIANT == 3)
@@ -37,6 +39,7 @@
 #define SYS_INIT(...)
 #define ARG_UNUSED(x) ((void)(x))
 #define LOG_DBG(...) ((void)0)
+#define LOG_INF(...) ((void)0)
 #define LOG_WRN(...) ((void)0)
 #define LOG_ERR(...) (logged_errors++)
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)
@@ -46,6 +49,10 @@ struct k_spinlock { bool held; };
 typedef int k_spinlock_key_t;
 struct k_sem { unsigned count, limit; struct sim_thread *waiter; };
 #define K_SEM_DEFINE(name, initial, maximum) struct k_sem name = {.count = initial, .limit = maximum}
+typedef atomic_int atomic_t;
+#define atomic_or atomic_fetch_or
+#define atomic_and atomic_fetch_and
+#define atomic_get atomic_load
 struct k_mutex { struct sim_thread *owner; };
 struct spi_dt_spec { int unused; };
 struct spi_buf { void *buf; size_t len; };
@@ -301,6 +308,26 @@ static void init_case(enum sys_led_pattern request, int priority)
 }
 
 #if LED_EXISTS || LED_STRIP_EXISTS
+static void test_status_preserves_connection_led(void)
+{
+    _Static_assert(SYS_STATUS_CONNECTION_ERROR == 2 && SYS_STATUS_BUTTON_PRESSED == 32 &&
+                   SYS_STATUS_SERIAL_ACTIVE == 128, "receiver status bit values");
+    init_case(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SYSTEM);
+    set_status(SYS_STATUS_SERIAL_ACTIVE, true);
+    set_status(SYS_STATUS_BUTTON_PRESSED, true);
+    set_led(SYS_LED_PATTERN_SHORT, SYS_LED_PRIORITY_CONNECTION);
+    set_status(SYS_STATUS_CONNECTION_ERROR, true);
+    CHECK(current_led_pattern == SYS_LED_PATTERN_SHORT);
+    set_status(SYS_STATUS_BUTTON_PRESSED, false);
+    set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_CONNECTION);
+    CHECK(get_status(SYS_STATUS_CONNECTION_ERROR) && !get_status(SYS_STATUS_BUTTON_PRESSED));
+    CHECK(get_status(SYS_STATUS_SERIAL_ACTIVE) && current_led_pattern == SYS_LED_PATTERN_ERROR_B);
+    set_status(SYS_STATUS_CONNECTION_ERROR, false);
+    CHECK(!get_status(SYS_STATUS_CONNECTION_ERROR) && get_status(SYS_STATUS_SERIAL_ACTIVE));
+    CHECK(current_led_pattern == SYS_LED_PATTERN_LONG);
+    set_status(SYS_STATUS_SERIAL_ACTIVE, false);
+}
+
 static void run_worker_to_wait(void)
 {
     for (int steps = 0; steps < 40; steps++) {
@@ -500,6 +527,7 @@ static void test_force_off_waits_for_black(bool at_reset)
 int main(void)
 {
 #if LED_EXISTS || LED_STRIP_EXISTS
+    test_status_preserves_connection_led();
     test_priority_and_oneshot_guard();
     test_oneshot_completion(SYS_LED_PATTERN_ONESHOT_PROGRESS, false);
     test_oneshot_completion(SYS_LED_PATTERN_ONESHOT_POWEROFF, true);
@@ -515,7 +543,7 @@ int main(void)
     test_old_suspended_owner_interleaving(false, ESB_THREAD_PRIORITY);
     test_old_suspended_owner_interleaving(false, 0);
     test_old_suspended_owner_interleaving(true, ESB_THREAD_PRIORITY);
-    test_old_suspended_owner_interleaving(true, STATUS_THREAD_PRIORITY);
+    test_old_suspended_owner_interleaving(true, BUTTON_THREAD_PRIORITY);
     test_old_suspended_owner_interleaving(true, 0);
     test_force_off_waits_for_black(false);
     test_force_off_waits_for_black(true);

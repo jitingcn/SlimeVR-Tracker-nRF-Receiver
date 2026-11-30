@@ -1,8 +1,6 @@
 #include "globals.h"
-#include "util.h"
 
 #include <errno.h>
-#include <math.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/pwm.h>
@@ -196,43 +194,38 @@ static bool led_pin_reset(void)
 #endif
 
 #ifdef LED_RGB_COLOR
-static const int led_pwm_period[5][3] = {
+static const int led_pwm_period[][3] = {
 	{CONFIG_LED_DEFAULT_COLOR_R, CONFIG_LED_DEFAULT_COLOR_G, CONFIG_LED_DEFAULT_COLOR_B}, // Default
 	{0, 10000, 0}, // Success
 	{10000, 0, 0}, // Error
-	{8000, 2000, 0}, // Charging
 	{0, 0, 10000}, // Pairing
 };
 #elif defined(LED_TRI_COLOR)
-static const int led_pwm_period[5][3] = {
+static const int led_pwm_period[][3] = {
 	{0, 0, 10000}, // Default
 	{0, 10000, 0}, // Success
 	{10000, 0, 0}, // Error
-	{6000, 4000, 0}, // Charging
 	{0, 0, 10000}, // Pairing
 };
 #elif defined(LED_RG_COLOR)
-static const int led_pwm_period[5][2] = {
+static const int led_pwm_period[][2] = {
 	{CONFIG_LED_DEFAULT_COLOR_R, CONFIG_LED_DEFAULT_COLOR_G}, // Default
 	{0, 10000}, // Success
 	{10000, 0}, // Error
-	{8000, 2000}, // Charging
 	{4000, 6000}, // Pairing
 };
 #elif defined(LED_DUAL_COLOR)
-static const int led_pwm_period[5][2] = {
+static const int led_pwm_period[][2] = {
 	{0, 10000}, // Default
 	{0, 10000}, // Success
 	{10000, 0}, // Error
-	{6000, 4000}, // Charging
 	{0, 10000}, // Pairing
 };
 #else
-static const int led_pwm_period[5][1] = {
+static const int led_pwm_period[][1] = {
 	{10000}, // Default
 	{10000}, // Success
 	{10000}, // Error
-	{10000}, // Charging
 	{10000}, // Pairing
 };
 #endif
@@ -398,11 +391,6 @@ static void led_thread(void)
 			led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, led_pattern_state * 10000);
 			wait_ms = 500;
 			break;
-		case SYS_LED_PATTERN_FLASH:
-			led_pattern_state = (led_pattern_state + 1) % 2;
-			led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, led_pattern_state * 10000);
-			wait_ms = 200;
-			break;
 
 		case SYS_LED_PATTERN_ONESHOT_POWERON:
 			led_pattern_state++;
@@ -441,55 +429,17 @@ static void led_thread(void)
 				wait_ms = 200;
 			break;
 
-		case SYS_LED_PATTERN_ON_PERSIST:
-			led_pin_set(SYS_LED_COLOR_SUCCESS, 2000, 10000);
-			break;
-		case SYS_LED_PATTERN_LONG_PERSIST:
-			led_pattern_state = (led_pattern_state + 1) % 2;
-			led_pin_set(SYS_LED_COLOR_CHARGING, 2000, led_pattern_state * 10000);
-			wait_ms = 500;
-			break;
-		case SYS_LED_PATTERN_PULSE_PERSIST:
-			led_pattern_state = (led_pattern_state + 1) % 1000;
-			int led_value = led_pattern_state > 500 ? 1000 - led_pattern_state : led_pattern_state;
-			if (led_value < 200)
-				led_value = (led_value) * 30;
-			else if (led_value < 300)
-				led_value = (led_value - 200) * 20 + 6000;
-			else if (led_value < 400)
-				led_value = (led_value - 300) * 15 + 8000;
-			else
-				led_value = (led_value - 400) * 5 + 9500;
-			led_pin_set(SYS_LED_COLOR_CHARGING, 10000, led_value);
-			wait_ms = 5;
-			break;
 		case SYS_LED_PATTERN_ACTIVE_PERSIST:
 			led_pattern_state = (led_pattern_state + 1) % 2;
 			led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, !led_pattern_state * 10000);
 			wait_ms = led_pattern_state ? 9700 : 300;
 			break;
 
-		case SYS_LED_PATTERN_ERROR_A:
-			led_pattern_state = (led_pattern_state + 1) % 10;
-			led_pin_set(SYS_LED_COLOR_ERROR, 10000, (led_pattern_state < 4 && led_pattern_state % 2) * 10000);
-			wait_ms = 500;
-			break;
 		case SYS_LED_PATTERN_ERROR_B:
 			led_pattern_state = (led_pattern_state + 1) % 10;
 			led_pin_set(SYS_LED_COLOR_ERROR, 10000, (led_pattern_state < 6 && led_pattern_state % 2) * 10000);
 			wait_ms = 500;
 			break;
-		case SYS_LED_PATTERN_ERROR_C:
-			led_pattern_state = (led_pattern_state + 1) % 10;
-			led_pin_set(SYS_LED_COLOR_ERROR, 10000, (led_pattern_state < 8 && led_pattern_state % 2) * 10000);
-			wait_ms = 500;
-			break;
-		case SYS_LED_PATTERN_ERROR_D:
-			led_pattern_state = (led_pattern_state + 1) % 2;
-			led_pin_set(SYS_LED_COLOR_ERROR, 10000, led_pattern_state * 10000);
-			wait_ms = 500;
-			break;
-
 		default:
 			break;
 		}

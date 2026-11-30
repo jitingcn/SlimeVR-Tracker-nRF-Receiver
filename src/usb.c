@@ -36,7 +36,6 @@
 #include "system/status.h"
 #include "thread_priority.h"
 
-#define DFU_EXISTS (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT)
 #define ADAFRUIT_DFU_MAGIC_SERIAL_ONLY_RESET 0x4E
 
 static void usb_ctrl_thread(void);

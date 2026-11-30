@@ -51,6 +51,10 @@ def prop(name):
 # Use its current physical frame encodings and reset interval in the driver.
 assert prop("chain-length") == 1
 app = led[led.index("#if LED_EXISTS || LED_STRIP_EXISTS\nstatic enum sys_led_pattern"):]
+status = (ROOT / "src/system/status.c").read_text()
+app += '\n' + status[status.index("static atomic_t status_state;"):].replace(
+    'LOG_MODULE_REGISTER(status, LOG_LEVEL_INF);', ''
+)
 driver_source = [
     "#if LED_STRIP_EXISTS",
     f'#include "{ZEPHYR / "include/zephyr/dt-bindings/led/led.h"}"',
