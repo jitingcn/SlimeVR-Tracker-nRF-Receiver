@@ -179,6 +179,12 @@ production += "\n".join(control_function(name) for name in (
     "rcv_cmd_remote_flag_hid", "rcv_cmd_remote_sens_set_hid",
     "rcv_cmd_remote_sens_auto_hid", "rcv_cmd_remote_test_on_hid",
     "rcv_cmd_remote_test_off_hid"))
+start = control.index("if (opcode == ESB_PONG_FLAG_SENS_SET)")
+end = control.index("} else if (opcode == ESB_PONG_FLAG_SENS_AUTO)", start)
+production += ("\nstatic uint8_t hid_sens_set(const uint8_t *buf, size_t args_len) {\n"
+               "uint8_t seq = buf[1], opcode = buf[2], target = buf[4], status;\n"
+               "const uint8_t *args = &buf[4];\n" + control[start:end] +
+               "} else { assert(false); } return status; }\n")
 with tempfile.TemporaryDirectory(prefix="receiver-channel-migration-") as directory:
     temporary = Path(directory)
     generated = temporary / "test.c"

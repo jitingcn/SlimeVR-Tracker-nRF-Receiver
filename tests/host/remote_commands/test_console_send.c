@@ -10,7 +10,7 @@
 static unsigned requests;
 static uint8_t last_target, last_flag, last_axis;
 static uint16_t last_value;
-static float last_sens[3];
+static int16_t last_sens[3];
 uint8_t rcv_cmd_remote_flag(uint8_t target, uint8_t flag)
 {
     assert(rcv_hid_opcode_is_pong_flag(flag));
@@ -26,7 +26,7 @@ uint8_t rcv_cmd_tracker_channel_all(uint8_t channel)
     return RCV_HID_ST_STARTED;
 }
 uint8_t rcv_cmd_tracker_channel_clear_all(void) { assert(false); return 0; }
-uint8_t rcv_cmd_remote_sens_set(uint8_t target, float x, float y, float z)
+uint8_t rcv_cmd_remote_sens_set(uint8_t target, int16_t x, int16_t y, int16_t z)
 {
     requests++;
     last_target = target;
@@ -210,11 +210,14 @@ static void test_manual_sens_set(void)
     char single[] = "send 7 sens +1.25,-2.5,5e-1 \t";
     run_send_line(single);
     assert(requests == 1 && last_target == 7);
-    assert(last_sens[0] == 1.25f && last_sens[1] == -2.5f && last_sens[2] == 0.5f);
+    assert(last_sens[0] == 125 && last_sens[1] == -250 && last_sens[2] == 50);
     char all[] = "send all sens .5,+1,-2e1";
     run_send_line(all);
     assert(requests == 2 && last_target == RCV_HID_TARGET_ALL);
-    assert(last_sens[0] == 0.5f && last_sens[1] == 1.0f && last_sens[2] == -20.0f);
+    assert(last_sens[0] == 50 && last_sens[1] == 100 && last_sens[2] == -2000);
+    char limits[] = "send 7 sens -327.68,327.67,0";
+    run_send_line(limits);
+    assert(requests == 3 && last_sens[0] == INT16_MIN && last_sens[1] == INT16_MAX && last_sens[2] == 0);
 
     char invalid[][40] = {
         "send 7 sens 1,2",          "send 7 sens ,1,2,3",
@@ -225,10 +228,12 @@ static void test_manual_sens_set(void)
         "send 7 sens 1,2,-inf",    "send 7 sens 1e100,2,3",
         "send 7 sens 1,1e-100,3",  "send 7 sens 1, 2,3",
         "send 7 sens 1,2,3 extra", "send all sens 1,2,3 extra more",
+        "send 7 sens -327.681,0,0", "send 7 sens 0,327.671,0",
+        "send all sens 0,0,400",
     };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
         run_send_line(invalid[i]);
-        assert(requests == 2);
+        assert(requests == 3);
     }
 }
 

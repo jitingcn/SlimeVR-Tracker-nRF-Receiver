@@ -321,8 +321,16 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 			float values[3];
 
 			if (!arg4 && !arg5 && parse_float_triplet(arg3, values)) {
+				for (size_t i = 0; i < 3; i++) {
+					if (values[i] < INT16_MIN / 100.0f || values[i] > INT16_MAX / 100.0f) {
+						printk("Sens set values must be between -327.68 and 327.67\n");
+						return;
+					}
+				}
 				uint8_t tid = target_all ? RCV_HID_TARGET_ALL : tracker_id;
-				if (rcv_cmd_remote_sens_set(tid, values[0], values[1], values[2]) == RCV_HID_ST_QUEUED) {
+				if (rcv_cmd_remote_sens_set(tid, (int16_t)(values[0] * 100.0f),
+							   (int16_t)(values[1] * 100.0f),
+							   (int16_t)(values[2] * 100.0f)) == RCV_HID_ST_QUEUED) {
 					if (target_all) {
 						printk(
 							"Sens set (%.2f,%.2f,%.2f) request sent to all active trackers\n",

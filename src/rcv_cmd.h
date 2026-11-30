@@ -55,8 +55,8 @@ uint8_t rcv_cmd_remote_test_off(uint8_t target_id);
  * Shares the HID remote job; all targets uses the active-tracker scan. */
 uint8_t rcv_cmd_remote_wom_command(uint8_t target_id, uint16_t minutes);
 
-/* sens set / sens auto helpers */
-uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, float x, float y, float z);
+/* SENS_SET arguments are signed hundredths, as transmitted. */
+uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, int16_t x, int16_t y, int16_t z);
 uint8_t rcv_cmd_remote_sens_auto(uint8_t target_id, uint8_t axis, uint16_t revolutions);
 
 /*

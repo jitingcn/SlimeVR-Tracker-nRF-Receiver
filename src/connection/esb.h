@@ -246,8 +246,9 @@ uint32_t esb_send_remote_command_test_on_all(uint16_t tps);
 uint32_t esb_send_remote_command_test_on_all_tx(uint16_t tps, uint16_t token);
 uint32_t esb_send_remote_command_test_off_all(void);
 uint32_t esb_send_remote_command_test_off_all_tx(uint16_t token);
-bool esb_send_remote_command_sens(uint8_t tracker_id, float x, float y, float z);
-bool esb_send_remote_command_sens_tx(uint8_t tracker_id, float x, float y, float z, uint16_t token);
+/* SENS_SET arguments are signed hundredths, as transmitted. */
+bool esb_send_remote_command_sens(uint8_t tracker_id, int16_t x, int16_t y, int16_t z);
+bool esb_send_remote_command_sens_tx(uint8_t tracker_id, int16_t x, int16_t y, int16_t z, uint16_t token);
 bool esb_send_remote_command_sens_auto(uint8_t tracker_id, uint8_t axis, uint16_t revolutions);
 bool esb_send_remote_command_sens_auto_tx(uint8_t tracker_id, uint8_t axis, uint16_t revolutions, uint16_t token);
 /* Active-scan then queue. Returns bitmask of targeted tracker ids. Blocks ~1s. */

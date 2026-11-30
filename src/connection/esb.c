@@ -5819,13 +5819,8 @@ static bool esb_remote_target_paired(uint8_t id)
 	return id < MAX_TRACKERS && id < stored_trackers && stored_tracker_addr[id] != 0;
 }
 
-bool esb_send_remote_command_sens_tx(uint8_t tracker_id, float x, float y, float z, uint16_t token)
+bool esb_send_remote_command_sens_tx(uint8_t tracker_id, int16_t x, int16_t y, int16_t z, uint16_t token)
 {
-	if (tracker_id >= MAX_TRACKERS) {
-		return false;
-	}
-	int16_t sensitivity[3] = {(int16_t)(x * 100.0f), (int16_t)(y * 100.0f),
-				 (int16_t)(z * 100.0f)};
 	unsigned int key = irq_lock();
 	if (!esb_remote_target_paired(tracker_id)) {
 		irq_unlock(key);
@@ -5833,20 +5828,20 @@ bool esb_send_remote_command_sens_tx(uint8_t tracker_id, float x, float y, float
 	}
 	uint16_t owner = esb_remote_cmd_publish_token(
 		tracker_id, ESB_PONG_FLAG_SENS_SET,
-		tracker_slots[tracker_id].pending_sens_data[0] == sensitivity[0] &&
-		tracker_slots[tracker_id].pending_sens_data[1] == sensitivity[1] &&
-		tracker_slots[tracker_id].pending_sens_data[2] == sensitivity[2], token);
-	tracker_slots[tracker_id].pending_sens_data[0] = sensitivity[0];
-	tracker_slots[tracker_id].pending_sens_data[1] = sensitivity[1];
-	tracker_slots[tracker_id].pending_sens_data[2] = sensitivity[2];
+		tracker_slots[tracker_id].pending_sens_data[0] == x &&
+		tracker_slots[tracker_id].pending_sens_data[1] == y &&
+		tracker_slots[tracker_id].pending_sens_data[2] == z, token);
+	tracker_slots[tracker_id].pending_sens_data[0] = x;
+	tracker_slots[tracker_id].pending_sens_data[1] = y;
+	tracker_slots[tracker_id].pending_sens_data[2] = z;
 	tracker_slots[tracker_id].remote_cmd_token = owner;
 	tracker_slots[tracker_id].tracker_remote_command = ESB_PONG_FLAG_SENS_SET;
 	irq_unlock(key);
-	LOG_INF("Queued SENS_SET for tracker %u: %.2f, %.2f, %.2f", tracker_id, (double)x, (double)y, (double)z);
+	LOG_INF("Queued SENS_SET for tracker %u: %d, %d, %d (hundredths)", tracker_id, x, y, z);
 	return true;
 }
 
-bool esb_send_remote_command_sens(uint8_t tracker_id, float x, float y, float z)
+bool esb_send_remote_command_sens(uint8_t tracker_id, int16_t x, int16_t y, int16_t z)
 {
 	return esb_send_remote_command_sens_tx(tracker_id, x, y, z, 0);
 }

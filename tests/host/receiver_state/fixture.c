@@ -220,7 +220,7 @@ static void test_tuples(void)
 	new_tuple.sens[0] = 100; new_tuple.sens[1] = 200; new_tuple.sens[2] = 300;
 	new_tuple.command = ESB_PONG_FLAG_SENS_SET;
 	observe_tuple = true;
-	esb_send_remote_command_sens(0, 1, 2, 3);
+	esb_send_remote_command_sens(0, 100, 200, 300);
 	assert(same_tuple(capture(), new_tuple));
 	old_tuple = capture(); new_tuple = old_tuple;
 	new_tuple.axis = 2; new_tuple.turns = 17; new_tuple.command = ESB_PONG_FLAG_SENS_AUTO;

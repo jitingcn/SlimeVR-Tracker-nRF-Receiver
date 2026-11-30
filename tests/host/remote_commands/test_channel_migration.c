@@ -244,6 +244,7 @@ static uint8_t crc8_ccitt(uint8_t crc, const uint8_t *data, size_t len) {
     return crc;
 }
 static uint16_t sys_get_be16(const uint8_t *p) { return (p[0] << 8) | p[1]; }
+static uint16_t sys_get_le16(const uint8_t *p) { return p[0] | (p[1] << 8); }
 static void raw_arq_process_isr(uint16_t seq, struct esb_payload *p, bool *has) {}
 static void esb_ota_relay_fill_ack(uint8_t id, uint32_t pipe, struct esb_payload *p,
                                  bool *has, const uint8_t *data, uint8_t len) {
@@ -572,9 +573,9 @@ static void test_command_publication(void) {
     };
 
     reset(1);
-    esb_send_remote_command_sens(0, 1, 2, 3);
+    esb_send_remote_command_sens(0, 100, 200, 300);
     arm_publication(sens_old, sens_new);
-    esb_send_remote_command_sens(0, 4, -5, 6);
+    esb_send_remote_command_sens(0, 400, -500, 600);
     finish_publication(5);
 
     reset(1);
@@ -651,6 +652,20 @@ static void observe_retired_timeout_pong(void) {
     assert(test_pong(0).data[7] == ESB_PONG_FLAG_NORMAL);
     assert(hid_status == -1);
 }
+static void test_hid_sens_wire_values(void) {
+    reset(1);
+    remote_confirm_cb = on_remote_confirm;
+    const uint8_t cmd[] = {254, 1, ESB_PONG_FLAG_SENS_SET, 0, 0, 0x35, 0, 0, 0x80, 0xff, 0x7f};
+    assert(hid_sens_set(cmd, sizeof(cmd) - 4) == RCV_HID_ST_STARTED);
+    struct esb_payload ack = test_pong(0);
+    assert(ack.data[7] == ESB_PONG_FLAG_SENS_SET);
+    assert(sys_get_be16(&ack.data[3]) == 0x0035);
+    assert(sys_get_be16(&ack.data[5]) == 0x8000);
+    assert(sys_get_be16(&ack.data[8]) == 0x7fff);
+    echo_ack(0, &ack);
+    assert(hid_status == RCV_HID_ST_OK && hid_completions == 1);
+}
+
 static void test_hid_timeout_cancellation(void) {
     reset(3);
     remote_hid_pending = remote_hid_expected = remote_hid_confirmed = 0;
@@ -660,7 +675,7 @@ static void test_hid_timeout_cancellation(void) {
 
     /* 1. Ordinary 5s timeout clears matching unconfirmed command. */
     hid_status = -1;
-    assert(rcv_cmd_remote_sens_set_hid(1, ESB_PONG_FLAG_SENS_SET, 0, 1, 2, 3) == RCV_HID_ST_STARTED);
+    assert(rcv_cmd_remote_sens_set_hid(1, ESB_PONG_FLAG_SENS_SET, 0, 100, 200, 300) == RCV_HID_ST_STARTED);
     uint16_t first_token = remote_hid_cmd_token;
     assert(first_token != 0 && tracker_slots[0].remote_cmd_token == first_token);
     assert(hid_timer_due == now + REMOTE_HID_CONFIRM_TIMEOUT_MS);
@@ -688,9 +703,9 @@ static void test_hid_timeout_cancellation(void) {
 
     /* 2. Later same-flag console command (token 0) is preserved on HID timeout. */
     hid_status = -1;
-    assert(rcv_cmd_remote_sens_set_hid(3, ESB_PONG_FLAG_SENS_SET, 0, 1, 2, 3) == RCV_HID_ST_STARTED);
+    assert(rcv_cmd_remote_sens_set_hid(3, ESB_PONG_FLAG_SENS_SET, 0, 100, 200, 300) == RCV_HID_ST_STARTED);
     assert(tracker_slots[0].remote_cmd_token == remote_hid_cmd_token);
-    esb_send_remote_command_sens(0, 4, 5, 6);
+    esb_send_remote_command_sens(0, 400, 500, 600);
     assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_SENS_SET);
     assert(tracker_slots[0].remote_cmd_token == 0);
     struct esb_payload console_ack = test_pong(0);
@@ -702,7 +717,7 @@ static void test_hid_timeout_cancellation(void) {
     echo_ack(0, &console_ack);
     assert(remote_hid_pending == REMOTE_HID_ACTIVE && hid_status == -1);
     assert(hid_completions == previous_completions);
-    esb_send_remote_command_sens(0, 4, 5, 6);
+    esb_send_remote_command_sens(0, 400, 500, 600);
     now += REMOTE_HID_CONFIRM_TIMEOUT_MS;
     remote_hid_timeout_handler(NULL);
     assert(!remote_hid_pending && hid_status == RCV_HID_ST_ENOENT);
@@ -719,7 +734,7 @@ static void test_hid_timeout_cancellation(void) {
 
     /* 3. Later different-flag command is also preserved on HID timeout. */
     hid_status = -1;
-    assert(rcv_cmd_remote_sens_set_hid(4, ESB_PONG_FLAG_SENS_SET, 0, 1, 2, 3) == RCV_HID_ST_STARTED);
+    assert(rcv_cmd_remote_sens_set_hid(4, ESB_PONG_FLAG_SENS_SET, 0, 100, 200, 300) == RCV_HID_ST_STARTED);
     esb_send_remote_command(0, ESB_PONG_FLAG_MEOW);
     now += REMOTE_HID_CONFIRM_TIMEOUT_MS;
     remote_hid_timeout_handler(NULL);
@@ -728,7 +743,7 @@ static void test_hid_timeout_cancellation(void) {
 
     /* 4. Stale token never cancels a newer HID transaction with the same flag. */
     hid_status = -1;
-    assert(rcv_cmd_remote_sens_set_hid(5, ESB_PONG_FLAG_SENS_SET, 0, 7, 8, 9) == RCV_HID_ST_STARTED);
+    assert(rcv_cmd_remote_sens_set_hid(5, ESB_PONG_FLAG_SENS_SET, 0, 700, 800, 900) == RCV_HID_ST_STARTED);
     uint16_t live_token = remote_hid_cmd_token;
     assert(live_token != first_token);
     key = irq_lock();
@@ -743,10 +758,10 @@ static void test_hid_timeout_cancellation(void) {
 
     /* 5. Multi-target timeout clears unconfirmed slots without touching a confirmed slot's new command. */
     hid_status = -1;
-    assert(rcv_cmd_remote_sens_set_hid(6, ESB_PONG_FLAG_SENS_SET, RCV_HID_TARGET_ALL, 1, 2, 3) == RCV_HID_ST_STARTED);
+    assert(rcv_cmd_remote_sens_set_hid(6, ESB_PONG_FLAG_SENS_SET, RCV_HID_TARGET_ALL, 100, 200, 300) == RCV_HID_ST_STARTED);
     echo(0, ESB_PONG_FLAG_SENS_SET);
     assert(remote_hid_pending && hid_status == -1);
-    esb_send_remote_command_sens(0, 9, 9, 9);
+    esb_send_remote_command_sens(0, 900, 900, 900);
     now += REMOTE_HID_CONFIRM_TIMEOUT_MS;
     remote_hid_timeout_handler(NULL);
     assert(!remote_hid_pending && hid_status == RCV_HID_ST_ENOENT);
@@ -872,8 +887,8 @@ static void test_hid_then_console_coalescing(void) {
     assert(hid_completions == 1 && hid_completed_seq == 20 && hid_status == RCV_HID_ST_OK);
 
     reset(1);
-    assert(rcv_cmd_remote_sens_set_hid(21, ESB_PONG_FLAG_SENS_SET, 0, 1, 2, 3) == RCV_HID_ST_STARTED);
-    esb_send_remote_command_sens(0, 1, 2, 3);
+    assert(rcv_cmd_remote_sens_set_hid(21, ESB_PONG_FLAG_SENS_SET, 0, 100, 200, 300) == RCV_HID_ST_STARTED);
+    esb_send_remote_command_sens(0, 100, 200, 300);
     ack = test_pong(ESB_PONG_FLAG_NORMAL);
     assert(ack.data[7] == ESB_PONG_FLAG_SENS_SET);
     now = hid_timer_due;
@@ -1004,7 +1019,7 @@ static unsigned finishing_rejections;
 static void try_request_while_finishing(void) {
     assert(!irq_depth && remote_hid_pending == REMOTE_HID_FINISHING);
     assert(remote_hid_seq == 30 && remote_hid_opcode == ESB_PONG_FLAG_MEOW);
-    assert(rcv_cmd_remote_sens_set_hid(31, ESB_PONG_FLAG_SENS_SET, 0, 1, 2, 3) == RCV_HID_ST_EBUSY);
+    assert(rcv_cmd_remote_sens_set_hid(31, ESB_PONG_FLAG_SENS_SET, 0, 100, 200, 300) == RCV_HID_ST_EBUSY);
     ++finishing_rejections;
 }
 
@@ -1018,7 +1033,7 @@ static void test_empty_unicast_preserves_sticky_policy(void) {
         assert(rcv_cmd_remote_flag_hid(40, ESB_PONG_FLAG_MEOW, id,
                                       ESB_PONG_FLAG_MEOW) == RCV_HID_ST_ENOENT);
         assert(rcv_cmd_remote_sens_set_hid(41, ESB_PONG_FLAG_SENS_SET, id,
-                                          1, 2, 3) == RCV_HID_ST_ENOENT);
+                                          100, 200, 300) == RCV_HID_ST_ENOENT);
         assert(rcv_cmd_remote_test_on_hid(42, ESB_PONG_FLAG_TEST_MODE_ON, id, 500) == RCV_HID_ST_ENOENT);
         assert(rcv_cmd_remote_test_off_hid(43, ESB_PONG_FLAG_TEST_MODE_OFF, id) == RCV_HID_ST_ENOENT);
         assert(!remote_hid_pending && hid_timer_due == -1 && hid_completions == 0);
@@ -1049,7 +1064,7 @@ static void test_empty_scan_finish_isolation(void) {
            hid_completed_opcode == ESB_PONG_FLAG_MEOW && hid_status == RCV_HID_ST_ENOENT);
     assert(hid_timer_due == -1);
 
-    assert(rcv_cmd_remote_sens_set_hid(32, ESB_PONG_FLAG_SENS_SET, 0, 1, 2, 3) == RCV_HID_ST_STARTED);
+    assert(rcv_cmd_remote_sens_set_hid(32, ESB_PONG_FLAG_SENS_SET, 0, 100, 200, 300) == RCV_HID_ST_STARTED);
     int64_t due = now + REMOTE_HID_CONFIRM_TIMEOUT_MS;
     assert(hid_timer_due == due && test_pong(0).data[7] == ESB_PONG_FLAG_SENS_SET);
     now = due - 1;
@@ -1635,7 +1650,7 @@ static void test_hid_reserved_pongs(bool arm_first)
     tdma_staged.activation_ticks = relay_stage_lead_ticks(&relay_applied_settings, 16);
     if (arm_first) rcv_cmd_hid_stage_started();
     else remote_hid_arm_expected(BIT(0), token);
-    esb_send_remote_command_sens_tx(0, 1, 2, 3, token);
+    esb_send_remote_command_sens_tx(0, 100, 200, 300, token);
     for (unsigned ms = 500; ms <= 4500; ms += 1000) {
         now = ms;
         now_ticks = ms * 32768 / 1000;
@@ -1677,7 +1692,7 @@ static void test_consecutive_hid_stages(void)
     tdma_staged.p = (struct tdma_publication){.new_mask = UINT16_MAX, .profile = 1};
     tdma_staged.activation_ticks = lead;
     hid_status = -1;
-    assert(rcv_cmd_remote_sens_set_hid(1, ESB_PONG_FLAG_SENS_SET, 0, 1, 2, 3) == RCV_HID_ST_STARTED);
+    assert(rcv_cmd_remote_sens_set_hid(1, ESB_PONG_FLAG_SENS_SET, 0, 100, 200, 300) == RCV_HID_ST_STARTED);
     /* Start another stage at each activation and service the timer when due. */
     for (uint32_t ms = 1; ms <= bound; ++ms) {
         now = ms;
@@ -1694,7 +1709,7 @@ static void test_consecutive_hid_stages(void)
     assert(!remote_hid_pending && hid_status == RCV_HID_ST_ENOENT);
     /* The expired HID command is withdrawn rather than left for a late PING. */
     assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
-    assert(rcv_cmd_remote_sens_set_hid(2, ESB_PONG_FLAG_SENS_SET, 0, 4, 5, 6) == RCV_HID_ST_STARTED);
+    assert(rcv_cmd_remote_sens_set_hid(2, ESB_PONG_FLAG_SENS_SET, 0, 400, 500, 600) == RCV_HID_ST_STARTED);
     assert(hid_timer_due == now + REMOTE_HID_CONFIRM_TIMEOUT_MS + esb_reserved_pong_ms(BIT(0)));
     remote_hid_abort();
     tdma_staged.valid = false;
@@ -2059,6 +2074,7 @@ int main(void) {
     test_receiver_owned_ota_coalescing();
     test_hid_then_console_coalescing();
     test_broadcast_publication_confirmations();
+    test_hid_sens_wire_values();
     test_sticky_early_confirmations();
     test_sticky_armed_confirmations();
     test_empty_unicast_preserves_sticky_policy();

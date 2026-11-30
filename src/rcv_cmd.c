@@ -713,8 +713,8 @@ static uint8_t rcv_cmd_remote_flag_hid(uint8_t seq, uint8_t opcode, uint8_t targ
 	return RCV_HID_ST_STARTED;
 }
 
-static uint8_t rcv_cmd_remote_sens_set_hid(uint8_t seq, uint8_t opcode, uint8_t target_id, float x,
-					  float y, float z)
+static uint8_t rcv_cmd_remote_sens_set_hid(uint8_t seq, uint8_t opcode, uint8_t target_id,
+					 int16_t x, int16_t y, int16_t z)
 {
 	uint8_t st = remote_hid_begin(seq, opcode, ESB_PONG_FLAG_SENS_SET);
 	if (st != RCV_HID_ST_STARTED) {
@@ -936,7 +936,7 @@ uint8_t rcv_cmd_remote_flag(uint8_t target_id, uint8_t pong_flag)
 	return esb_send_remote_command_arg_tx(target_id, pong_flag, 0, 0) ? RCV_HID_ST_QUEUED : RCV_HID_ST_ENOENT;
 }
 
-uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, float x, float y, float z)
+uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, int16_t x, int16_t y, int16_t z)
 {
 	if (target_id == RCV_HID_TARGET_ALL) {
 		for (uint8_t i = 0; i < stored_trackers && i < MAX_TRACKERS; i++) {
@@ -1047,8 +1047,7 @@ bool rcv_cmd_process_hid(const uint8_t *buf, size_t len, uint32_t usb_generation
 				int16_t xi = (int16_t)sys_get_le16(&args[1]);
 				int16_t yi = (int16_t)sys_get_le16(&args[3]);
 				int16_t zi = (int16_t)sys_get_le16(&args[5]);
-				status = rcv_cmd_remote_sens_set_hid(seq, opcode, target, xi / 100.0f,
-								     yi / 100.0f, zi / 100.0f);
+				status = rcv_cmd_remote_sens_set_hid(seq, opcode, target, xi, yi, zi);
 			}
 		} else if (opcode == ESB_PONG_FLAG_SENS_AUTO) {
 			if (args_len < 4) {
