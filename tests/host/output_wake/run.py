@@ -78,8 +78,18 @@ static bool atomic_cas(atomic_t *a, int32_t old, int32_t v) {
 static int32_t atomic_set(atomic_t *a, int32_t v) { int32_t old=*a; *a=v; return old; }
 static int32_t atomic_add(atomic_t *a, int32_t v) { int32_t old=*a; *a+=v; return old; }
 static int32_t atomic_get(const atomic_t *a) { return *a; }
-static unsigned int irq_lock(void) { return 0; }
-static void irq_unlock(unsigned int key) { (void)key; }
+static unsigned irq_depth;
+static void (*irq_unlock_hook)(void);
+static unsigned int irq_lock(void) { return irq_depth++; }
+static void irq_unlock(unsigned int key) {
+    assert(irq_depth == key + 1);
+    irq_depth = key;
+    if (!irq_depth && irq_unlock_hook) {
+        void (*hook)(void) = irq_unlock_hook;
+        irq_unlock_hook = NULL;
+        hook();
+    }
+}
 static bool atomic_test_and_set_bit(atomic_t *a, int bit) { bool old=(*a & BIT(bit))!=0; *a |= BIT(bit); return old; }
 static bool atomic_test_and_clear_bit(atomic_t *a, int bit) { bool old=(*a & BIT(bit))!=0; *a &= ~BIT(bit); return old; }
 static void atomic_clear_bit(atomic_t *a, int bit) { *a &= ~BIT(bit); }
@@ -145,16 +155,21 @@ static bool device_is_ready(const struct device *dev) { return true; }
 
 hid_source = select_relay((src / 'hid.c').read_text())
 hid_decls = hid_source[hid_source.index('static struct k_work'):hid_source.index('static const uint8_t hid_report_desc')]
+hid_decls += hid_source[hid_source.index('static uint32_t dropped_reports'):hid_source.index('static void hid_fill_padding')]
 split_writer = 'hid_write_packet_n_internal(' in hid_source
 hid_functions = '\n'.join(function(hid_source, name) for name in [
-    'packet_device_addr', 'hid_stats_record_reports', 'hid_fill_padding', 'send_report',
+    'packet_device_addr', 'hid_stats_record_reports', 'hid_stats_update_idle_if_needed',
+    'hid_stats_snapshot', 'hid_fill_padding', 'send_report',
     'int_in_ready_cb', 'input_report_done_cb', 'iface_ready_cb',
     'report_event_handler', 'hid_usb_state_changed', 'composite_pre_init',
     'hid_type_byte1_is_tracker_id', 'hid_type_has_rssi_slot',
     *(['hid_push_packet', 'hid_note_dropped'] if split_writer else []),
     'hid_enqueue_packet', 'hid_write_tracker_event',
     *(['hid_write_packet_n_internal'] if split_writer else []), 'hid_write_packet_n'])
+hid_functions += '\n' + hid_source[hid_source.index('#define DROPPED_REPORT_LOG_INTERVAL'):hid_source.index('uint32_t hid_get_current_tps')]
 hid = common + r'''
+#include <setjmp.h>
+#include <stdarg.h>
 #define RCV_HID_TYPE_CMD_ACK 251
 #define RCV_HID_TYPE_CMD 254
 #include "tracker_events.h"
@@ -175,8 +190,27 @@ static const uint8_t hid_report_desc[1];
 static const int ops;
 static uint16_t sent_device_addr;
 static int64_t last_registration_sent;
-static uint32_t dropped_reports, max_dropped_reports, total_dropped_reports;
-static uint32_t tracker_drops[MAX_TRACKERS], total_tracker_drops[MAX_TRACKERS];
+static jmp_buf drop_worker_exit;
+static unsigned drop_sleep_ms, drop_log_count;
+static char drop_logs[4][64];
+static bool esb_get_stats_detailed_enabled(void) { return true; }
+static void k_msleep(unsigned int ms) {
+    assert(!irq_depth && ms > 0);
+    if (drop_sleep_ms >= 2000) longjmp(drop_worker_exit, 1);
+    drop_sleep_ms += ms;
+    now += ms;
+}
+static void hid_log(const char *fmt, ...) {
+    assert(!irq_depth);
+    if (!drop_sleep_ms) return;
+    assert(drop_log_count < sizeof(drop_logs) / sizeof(drop_logs[0]));
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(drop_logs[drop_log_count++], sizeof(drop_logs[0]), fmt, args);
+    va_end(args);
+}
+#undef LOG_INF
+#define LOG_INF(...) hid_log(__VA_ARGS__)
 static int8_t rssi_smooth_update(uint8_t id, int8_t rssi) { return rssi; }
 static uint8_t submitted[128][64];
 static const uint8_t *inflight;
@@ -193,6 +227,10 @@ static void publish(unsigned id, uint8_t type) { uint8_t p[16]={0}; p[0]=type; p
 static void done(void) { assert(inflight); const uint8_t *p=inflight; inflight=NULL; input_report_done_cb(hdev, p); }
 static void setup(void) { assert(composite_pre_init()==0); iface_ready_cb(hdev, true); hid_usb_state_changed(true); advance(2); }
 static void publish_behind_reserved_head(void) { publish(1,240); advance(2); assert(submissions==0); }
+static void drop_tracker_report(void) {
+    const uint8_t packet[16] = {0, 1};
+    hid_note_dropped(packet);
+}
 static uint32_t event_record(uint8_t record[16]) {
     uint8_t args[]={1,1,255,31}, result[12];
     assert(tracker_events_control(args,4,tracker_events_usb_generation(),result)==0);
@@ -248,6 +286,19 @@ int main(int argc, char **argv) {
         assert(submissions==MAX_REPORTS/4);
         assert(submitted[submissions-1][2*16]==RCV_HID_TYPE_CMD_ACK);
         assert(submitted[submissions-1][3*16]==240);
+    } else if (!strcmp(argv[1], "hid-drop-interval")) {
+        const uint8_t cmd_ack[16] = {RCV_HID_TYPE_CMD_ACK, 1};
+        drop_tracker_report();
+        drop_tracker_report();
+        hid_note_dropped(cmd_ack);
+        irq_unlock_hook = drop_tracker_report;
+        if (!setjmp(drop_worker_exit)) hid_dropped_reports_logging();
+        assert(!irq_unlock_hook && drop_log_count == 4);
+        assert(!strcmp(drop_logs[0], "Dropped reports: 3 (max: 3)"));
+        assert(!strcmp(drop_logs[1], "HID drops trk 1: 2"));
+        assert(!strcmp(drop_logs[2], "Dropped reports: 1 (max: 1)"));
+        assert(!strcmp(drop_logs[3], "HID drops trk 1: 1"));
+        assert(hid_get_total_drop_count() == 4 && hid_get_total_tracker_drop_count(1) == 3);
     } else if (!strcmp(argv[1], "hid-frame-backlog")) {
         k_timer_stop(&event_timer);
         for (unsigned i=0;i<12;i++) publish(i,240);
@@ -405,7 +456,7 @@ int main(int argc, char **argv) {
 '''
 
 cases = ['hid-idle', 'hid-producer-completion', 'hid-retry', 'hid-ready', 'hid-reserved-head', 'hid-control-reserve', 'hid-registration', 'hid-frame-backlog',
-         'hid-event-stale-retry', 'hid-event-valid-retry', 'hid-event-classification',
+         'hid-event-stale-retry', 'hid-event-valid-retry', 'hid-event-classification', 'hid-drop-interval',
          'cdc-idle', 'cdc-full-zero', 'cdc-disable-race', 'cdc-close-reopen', 'cdc-stop-start', 'cdc-wrap']
 selected = args.case or cases
 with tempfile.TemporaryDirectory(prefix='receiver-wake-smoke-') as directory:

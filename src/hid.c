@@ -307,6 +307,8 @@ static uint16_t max_dropped_reports = 0;
 static uint32_t tracker_drops[MAX_TRACKERS] = {0};
 static uint32_t total_dropped_reports = 0;
 static uint32_t total_tracker_drops[MAX_TRACKERS] = {0};
+/* Only the logging thread uses this snapshot. */
+static uint32_t logged_tracker_drops[MAX_TRACKERS];
 
 uint32_t hid_get_total_drop_count(void)
 {
@@ -417,16 +419,22 @@ static void hid_dropped_reports_logging(void)
 			bool had_activity = false;
 			uint32_t current_tps = hid_stats_snapshot(&had_activity);
 
-			if (dropped_reports)
-				LOG_INF("Dropped reports: %u (max: %u)", dropped_reports, max_dropped_reports);
+			unsigned int key = irq_lock();
+			uint32_t drops = dropped_reports;
+			uint16_t peak = max_dropped_reports;
 			dropped_reports = 0;
 			max_dropped_reports = 0;
-
 			for (int i = 0; i < MAX_TRACKERS; i++) {
-				if (tracker_drops[i]) {
-					LOG_INF("HID drops trk %u: %u", i, tracker_drops[i]);
-					tracker_drops[i] = 0;
-				}
+				logged_tracker_drops[i] = tracker_drops[i];
+				tracker_drops[i] = 0;
+			}
+			irq_unlock(key);
+
+			if (drops)
+				LOG_INF("Dropped reports: %u (max: %u)", drops, peak);
+			for (int i = 0; i < MAX_TRACKERS; i++) {
+				if (logged_tracker_drops[i])
+					LOG_INF("HID drops trk %u: %u", i, logged_tracker_drops[i]);
 			}
 
 			if (had_activity && current_tps != last_logged_tps) {
