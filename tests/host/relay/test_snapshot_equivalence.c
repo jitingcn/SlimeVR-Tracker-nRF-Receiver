@@ -24,9 +24,11 @@ int main(void)
 			a.t[c].rssi = next() % 100;
 			a.maintenance_ms[c] = now - next() % 4001;
 			a.report_ms[c] = now - next() % 2001;
-			for (unsigned h = 0; h < RC_MAX; h++)
+			for (unsigned h = 0; h < RC_MAX; h++) {
 				a.peer[h][c] = (struct rc_peer){.expected = 120, .heard = next() % 121,
-					.rssi_x8 = next() % 800, .evidence_ms = now - next() % 12001};
+					.rssi_x8 = next() % 800};
+				a.peer_evidence_ms[h][c] = now - next() % 12001;
+			}
 			for (unsigned k = 0; k < 2; k++)
 				a.choice[c][k] = (struct rc_choice){.valid = next() % 2, .helper = next() % RC_MAX,
 					.challenger = next() % RC_MAX, .streak = next() % 3, .since_ms = now - next() % 2001};

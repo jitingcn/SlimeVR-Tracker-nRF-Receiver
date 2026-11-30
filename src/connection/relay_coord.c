@@ -87,6 +87,8 @@ void relay_coord_forget(struct relay_coord *rc, uint8_t id, uint32_t now_ms)
 	for (unsigned i = 0; i < RC_MAX; i++) {
 		memset(&rc->peer[id][i], 0, sizeof(rc->peer[id][i]));
 		memset(&rc->peer[i][id], 0, sizeof(rc->peer[i][id]));
+		rc->peer_evidence_ms[id][i] = 0;
+		rc->peer_evidence_ms[i][id] = 0;
 	}
 }
 
@@ -444,6 +446,7 @@ void relay_coord_fast_reset(struct relay_coord *rc)
 	rc->published_valid = 0;
 	memset(rc->choice, 0, sizeof(rc->choice));
 	memset(rc->peer, 0, sizeof(rc->peer));
+	memset(rc->peer_evidence_ms, 0, sizeof(rc->peer_evidence_ms));
 	rc->learn_members = 0;
 	memset(rc->report_ms, 0, sizeof(rc->report_ms));
 	rc->report_next = rc->survey_next = 0;
@@ -519,10 +522,11 @@ uint16_t relay_coord_peer_ratio(const struct rc_peer *p)
 }
 
 /* Directed evidence older than 10 s says nothing about the current layout. */
-static void rc_peer_expire(struct rc_peer *p, uint32_t now)
+static void rc_peer_expire(struct rc_peer *p, uint32_t *evidence_ms, uint32_t now)
 {
-	if ((int32_t)(now - p->evidence_ms) >= 10000) {
+	if (relay_peer_expired(*evidence_ms, now)) {
 		memset(p, 0, sizeof(*p));
+		*evidence_ms = 0;
 	}
 }
 
@@ -533,16 +537,16 @@ void relay_coord_expire_peer(struct relay_coord *rc, unsigned helper,
 	if ((unsigned)helper >= RC_MAX || (unsigned)child >= RC_MAX) {
 		return;
 	}
-	rc_peer_expire(&rc->peer[helper][child], now);
+	rc_peer_expire(&rc->peer[helper][child], &rc->peer_evidence_ms[helper][child], now);
 }
 
-static void rc_peer_capture(struct rc_peer *p, uint8_t rssi, uint32_t now)
+static void rc_peer_capture(struct rc_peer *p, uint32_t *evidence_ms, uint8_t rssi, uint32_t now)
 {
-	rc_peer_expire(p, now);
+	rc_peer_expire(p, evidence_ms, now);
 	if (rssi) {
 		p->rssi_x8 = relay_rssi_avg_x8(p->rssi_x8, rssi);
 	}
-	p->evidence_ms = now;
+	*evidence_ms = now;
 }
 
 void relay_coord_capture(struct relay_coord *rc, uint8_t h, uint8_t child, uint8_t rssi, uint32_t now)
@@ -550,7 +554,7 @@ void relay_coord_capture(struct relay_coord *rc, uint8_t h, uint8_t child, uint8
 	if ((unsigned)h >= RC_MAX || (unsigned)child >= RC_MAX) {
 		return;
 	}
-	rc_peer_capture(&rc->peer[h][child], rssi, now);
+	rc_peer_capture(&rc->peer[h][child], &rc->peer_evidence_ms[h][child], rssi, now);
 }
 
 bool relay_coord_report_granted(const struct relay_control *grant, unsigned slot,
@@ -568,7 +572,7 @@ void relay_coord_observe(struct relay_coord *rc, uint8_t helper, uint8_t child,
 		return;
 	}
 	struct rc_peer *p = &rc->peer[helper][child];
-	rc_peer_capture(p, heard ? rssi : 0, now);
+	rc_peer_capture(p, &rc->peer_evidence_ms[helper][child], heard ? rssi : 0, now);
 	/* A report can bring 239 stored counts up to 359 before halving.
 	 * Heard never exceeds expected; both fit in bytes after decay. */
 	unsigned total_expected = (unsigned)p->expected + expected;
@@ -729,8 +733,6 @@ static bool rc_cover(struct rc_learn_snapshot *rc, struct rc_choice preferred[RC
 void relay_learn_snapshot_tick(struct rc_learn_snapshot *rc, uint32_t now)
 {
 	uint8_t load[RC_MAX] = {0};
-	for (unsigned h = 0; h < RC_MAX; h++)
-		for (unsigned c = 0; c < RC_MAX; c++) rc_peer_expire(&rc->peer[h][c], now);
 	rc_learn_preferences(rc, now);
 	struct rc_choice preferred[RC_MAX][2];
 	memcpy(preferred, rc->choice, sizeof(preferred));
@@ -1617,10 +1619,14 @@ static void rc_copy_plan(struct rc_plan_snapshot *s, const struct relay_coord *r
 }
 void relay_coord_learn_tick(struct relay_coord *rc, uint32_t now)
 {
+	for (unsigned h = 0; h < RC_MAX; h++) {
+		for (unsigned c = 0; c < RC_MAX; c++) {
+			relay_coord_expire_peer(rc, h, c, now);
+		}
+	}
 	struct rc_learn_snapshot s;
 	rc_copy_learn(&s, rc);
 	relay_learn_snapshot_tick(&s, now);
-	memcpy(rc->peer, s.peer, sizeof(rc->peer));
 	memcpy(rc->choice, s.choice, sizeof(rc->choice));
 }
 void relay_coord_plan_watch(struct relay_coord *rc, struct relay_control *c)

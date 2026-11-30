@@ -50,18 +50,18 @@ static void peer_count_decay(void)
 	evidence(&rc, helper, child, 120, 118, 42, now);
 	assert(p->expected == 179 && p->heard == 174);
 	assert(relay_coord_peer_ratio(p) == 972);
-	assert(p->evidence_ms == now && p->rssi_x8 == 392);
+	assert(rc.peer_evidence_ms[helper][child] == now && p->rssi_x8 == 392);
 
 	/* A silent report refreshes the pair without contributing RSSI. */
 	evidence(&rc, helper, child, 30, 0, 10, now + 9999);
 	relay_coord_expire_peer(&rc, helper, child, now + 19998);
 	assert(p->expected == 209 && p->heard == 174);
-	assert(p->evidence_ms == now + 9999 && p->rssi_x8 == 392);
+	assert(rc.peer_evidence_ms[helper][child] == now + 9999 && p->rssi_x8 == 392);
 
 	/* At 10 seconds the new report starts fresh rather than accumulating. */
 	evidence(&rc, helper, child, 30, 0, 10, now + 19999);
 	assert(p->expected == 30 && !p->heard);
-	assert(p->evidence_ms == now + 19999 && !p->rssi_x8);
+	assert(rc.peer_evidence_ms[helper][child] == now + 19999 && !p->rssi_x8);
 }
 
 static void learning(void)
@@ -88,7 +88,7 @@ static void learning(void)
 	assert(rc.peer[2][1].expected == 120 && !rc.peer[2][1].heard);
 	assert(rc.peer[2][1].rssi_x8 == 440);
 	/* A sustained 50 permille gain replaces the primary on the second tick. */
-	rc.peer[2][0] = (struct rc_peer){.expected=120,.heard=120,.rssi_x8=160,.evidence_ms=0};
+	rc.peer[2][0] = (struct rc_peer){.expected=120,.heard=120,.rssi_x8=160};
 	relay_coord_learn_tick(&rc, 1000);
 	assert(rc.choice[0][0].helper == 3);
 	rc.peer[2][0].heard = 114;

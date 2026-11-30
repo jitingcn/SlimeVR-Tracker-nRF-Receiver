@@ -37,14 +37,15 @@ static uint32_t k_cycle_get_32(void){return 1;}
 static void relay_learn_update(uint32_t now);
 static unsigned irq_lock(void){assert(!locked);locked=true;locks++;return 0;}
 static void irq_unlock(unsigned key){(void)key;assert(locked);locked=false;}
-static uint32_t k_uptime_get_32(void){assert(!locked);return 5000;}
+static uint32_t learn_now=5000;
+static uint32_t k_uptime_get_32(void){assert(!locked);return learn_now;}
 static void plan_watch(struct rc_plan_snapshot *snapshot,struct relay_control *c){
  assert(!locked);assert(snapshot->learn.t[15].direct_permille==987);
- assert(snapshot->learn.peer[15][14].heard==77);
+ assert(snapshot->learn.peer[15][14].heard==(plans ? 88 : 77));
  assert(snapshot->watch[0].frame==12 && snapshot->receipt[0].received==8);
  /* Learning can run while control frame still holds its captured input. */
  struct rc_plan_snapshot before = *snapshot;
- relay_learn_update(5000);
+ relay_learn_update(learn_now);
  assert(!memcmp(snapshot, &before, sizeof(before)));
  relay_plan_snapshot_watch(snapshot,c);plans++;
  /* Concurrent evidence must survive; planning publishes no coordinator state. */
@@ -59,13 +60,26 @@ static void encode(uint8_t *wire,const struct relay_control *c){assert(!locked);
 int main(void){
  relay_coord_init(&relay_coord);relay_coord.enabled=true;
  for(unsigned i=0;i<11;i++)relay_coord_note_caps(&relay_coord,i,RELAY_INFO_CAPS);
- relay_coord.t[15].direct_permille=987;relay_coord.peer[15][14].heard=77;
+ relay_coord.t[15].direct_permille=987;
+ relay_coord_observe(&relay_coord,15,14,100,77,50,1);
+ relay_coord.t[2].direct_permille=1000;
+ relay_coord_observe(&relay_coord,2,0,30,0,0,0);
+ relay_coord.choice[0][0]=(struct rc_choice){.helper=2,.valid=true};
  relay_coord.watch[0].frame=12;relay_coord.receipt[0].received=8;
  struct relay_control c={.profile=1,.session=42,.epoch=2,.members=0x7ff,.expected=0x7ff,.repair_count=RELAY_REPAIR_SLOTS};
  struct rc_grant_plan p;struct esb_payload wire;
  relay_control_plan(&c,&p,&wire,relay_origin,relay_layout_generation);
- assert(plans==3 && !locked && locks==RC_MAX+RELAY_CACHE_MAX_FRAMES+2 + 2+RC_MAX*RC_MAX+RC_MAX);
+ assert(plans==3 && !locked && locks==2*RC_MAX+RELAY_CACHE_MAX_FRAMES+4);
+ assert(!(c.primary_valid&1));
  assert(relay_coord.peer[15][14].heard==88);
+ /* Crossing 10 s doesn't age a frame's captured plan; learning ages live evidence. */
+ learn_now=10000;
+ relay_coord.choice[0][0]=(struct rc_choice){.helper=2,.valid=true};
+ relay_control_plan(&c,&p,&wire,relay_origin,relay_layout_generation);
+ assert(!(c.primary_valid&1) && relay_coord.peer[2][0].expected==0);
+ relay_coord.choice[0][0]=(struct rc_choice){.helper=2,.valid=true};
+ relay_control_plan(&c,&p,&wire,relay_origin,relay_layout_generation);
+ assert((c.primary_valid&1) && (c.helpers[0]&15)==2);
  assert(relay_control_context_current(&c,100));
  c.epoch++;assert(!relay_control_context_current(&c,100));c.epoch--;
  c.session++;assert(!relay_control_context_current(&c,100));c.session--;

@@ -190,12 +190,12 @@ int main(void) {
  on_learning_wait = submit_at_learning_wait;
  run_until_blocked(relay_learning_thread);
  assert(!on_learning_wait && !relay_learning_queue.count);
- assert(relay_coord.peer[2][3].evidence_ms == 99);
+ assert(relay_coord.peer_evidence_ms[2][3] == 99);
 
  relay_defer_capture(&relay_coord,1,3,50,100);
  for(unsigned i=1;i<17;i++)relay_defer_capture(&relay_coord,1,2,50,100+i);
- assert(relay_coord.peer[1][3].evidence_ms==100);
- assert(relay_learning_overflow==1 && relay_coord.peer[1][2].evidence_ms==116);
+ assert(relay_coord.peer_evidence_ms[1][3]==100);
+ assert(relay_learning_overflow==1 && relay_coord.peer_evidence_ms[1][2]==116);
  const uint32_t frame = 30;
  struct relay_control c={.session=42,.epoch=3,.frame=frame,.members=BIT(1),.repair_count=1};
  c.grants[0].owner=1;
@@ -226,7 +226,7 @@ int main(void) {
  assert(!relay_defer_report(&relay_coord,&c,frame,0,&p,200));
  --c.epoch;
  --p.epoch;
- assert(relay_learning_queue.count==0 && relay_coord.peer[1][2].evidence_ms==116);
+ assert(relay_learning_queue.count==0 && relay_coord.peer_evidence_ms[1][2]==116);
 
  /* Subsequent grant and decoder-buffer reuse cannot change accepted observations. */
  assert(relay_defer_report(&relay_coord,&c,frame,0,&p,200));
@@ -240,18 +240,18 @@ int main(void) {
  relay_defer_capture(&relay_coord,1,4,50,300);
  relay_pairing_revision[9]++;
  assert(!k_msgq_get(&relay_learning_queue,&r,0));relay_learning_apply(&r);
- assert(relay_coord.peer[1][4].evidence_ms==300);
+ assert(relay_coord.peer_evidence_ms[1][4]==300);
 
  /* Resetting the capture's child fences that capture even on the same session/epoch. */
  relay_defer_capture(&relay_coord,1,5,50,305);
  relay_pairing_revision[5]++;
  assert(!k_msgq_get(&relay_learning_queue,&r,0));relay_learning_apply(&r);
- assert(relay_coord.peer[1][5].evidence_ms==0);
+ assert(relay_coord.peer_evidence_ms[1][5]==0);
 
  /* Records submitted after the revocation on the applied layout are accepted. */
  relay_defer_capture(&relay_coord,1,5,50,306);
  assert(!k_msgq_get(&relay_learning_queue,&r,0));relay_learning_apply(&r);
- assert(relay_coord.peer[1][5].evidence_ms==306);
+ assert(relay_coord.peer_evidence_ms[1][5]==306);
 
  /* Mixed report: unrelated reset keeps all; resetting one child drops only that entry. */
  struct relay_control cm={.session=42,.epoch=3,.frame=frame,.members=BIT(1)|BIT(6)|BIT(7),.repair_count=5};
@@ -287,14 +287,14 @@ int main(void) {
  assert(relay_defer_report(&relay_coord,&full_grant,frame,0,&full,430));
  ++relay_session;
  assert(!k_msgq_get(&relay_learning_queue,&r,0));relay_learning_apply(&r);
- assert(relay_coord.peer[0][8].evidence_ms==420 && relay_coord.peer[0][15].evidence_ms==0);
+ assert(relay_coord.peer_evidence_ms[0][8]==420 && relay_coord.peer_evidence_ms[0][15]==0);
  --relay_session;
 
  assert(relay_defer_report(&relay_coord,&full_grant,frame,0,&full,440));
  assert(!k_msgq_get(&relay_learning_queue,&r,0));relay_learning_apply(&r);
  for (unsigned i=0;i<RELAY_PEER_REPORT_ENTRIES;i++) {
   const struct rc_peer *peer=&relay_coord.peer[0][8+i];
-  assert(peer->expected==20+i && peer->heard==i && peer->evidence_ms==440);
+  assert(peer->expected==20+i && peer->heard==i && relay_coord.peer_evidence_ms[0][8+i]==440);
   assert(peer->rssi_x8==8U*(i ? 50+i : 64));
  }
  return 0;

@@ -8,6 +8,23 @@ source = subprocess.check_output(['git', 'show', '2133815:src/connection/relay_c
 source = source[:source.index('bool relay_coord_direct_ready')] + source[source.index('bool relay_coord_is_capable'):]
 # Omit the old diagnostic copies when building against the current plan layout.
 source = source.replace('\t\t\t*relay_plan_watch(p, age) = *w;\n', '').replace('\t\t\tp->valid |= 1U << age;\n', '')
+# Adapt the reference to the current state layout without changing its expiry policy.
+source = source.replace('memset(rc->peer, 0, sizeof(rc->peer));',
+    'memset(rc->peer, 0, sizeof(rc->peer));\n\tmemset(rc->peer_evidence_ms, 0, sizeof(rc->peer_evidence_ms));')
+source = source.replace('memset(&rc->peer[i][id], 0, sizeof(rc->peer[i][id]));',
+    'memset(&rc->peer[i][id], 0, sizeof(rc->peer[i][id]));\n\t\trc->peer_evidence_ms[id][i] = rc->peer_evidence_ms[i][id] = 0;')
+source = source.replace('rc_peer_expire(struct rc_peer *p, uint32_t now)',
+    'rc_peer_expire(struct rc_peer *p, uint32_t *stamp, uint32_t now)')
+source = source.replace('now - p->evidence_ms', 'now - *stamp').replace(
+    'memset(p, 0, sizeof(*p));', 'memset(p, 0, sizeof(*p));\n\t\t*stamp = 0;')
+source = source.replace('rc_peer_expire(&rc->peer[helper][child], now)',
+    'rc_peer_expire(&rc->peer[helper][child], &rc->peer_evidence_ms[helper][child], now)').replace(
+    'rc_peer_expire(p, now)', 'rc_peer_expire(p, &rc->peer_evidence_ms[h][child], now)').replace(
+    'p->evidence_ms = now', 'rc->peer_evidence_ms[h][child] = now')
+source = source.replace('void relay_learn_snapshot_tick(struct rc_learn_snapshot *rc, uint32_t now)',
+    'static void baseline_snapshot_tick(struct rc_learn_snapshot *rc, uint32_t stamp[RC_MAX][RC_MAX], uint32_t now)').replace(
+    'rc_peer_expire(&rc->peer[h][c], now)', 'rc_peer_expire(&rc->peer[h][c], &stamp[h][c], now)').replace(
+    'relay_learn_snapshot_tick(&s, now)', 'baseline_snapshot_tick(&s, rc->peer_evidence_ms, now)')
 source = source.encode()
 with tempfile.TemporaryDirectory() as directory:
     p = Path(directory)

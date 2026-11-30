@@ -6,7 +6,20 @@ source=(here/'cedeea0_coord.inc').read_bytes()
 with tempfile.TemporaryDirectory() as d:
  p=Path(d)
  # Use the current plan layout; the old diagnostic copies do not affect grants.
- (p/'old.c').write_bytes(source.replace(b'\t\t\tp->watch[age] = *w;\n\t\t\tp->valid |= 1U << age;\n', b''))
+ old=source.replace(b'\t\t\tp->watch[age] = *w;\n\t\t\tp->valid |= 1U << age;\n', b'')
+ # The retained policy uses the current coordinator's split evidence storage.
+ old=old.replace(b'memset(rc->peer, 0, sizeof(rc->peer));',
+     b'memset(rc->peer, 0, sizeof(rc->peer));\n\tmemset(rc->peer_evidence_ms, 0, sizeof(rc->peer_evidence_ms));')
+ old=old.replace(b'rc_peer_expire(struct rc_peer *p, uint32_t now)',
+     b'rc_peer_expire(struct rc_peer *p, uint32_t *stamp, uint32_t now)')
+ old=old.replace(b'now - p->evidence_ms', b'now - *stamp').replace(
+     b'memset(p, 0, sizeof(*p));', b'memset(p, 0, sizeof(*p));\n\t\t*stamp = 0;')
+ old=old.replace(b'rc_peer_expire(&rc->peer[helper][child], now)',
+     b'rc_peer_expire(&rc->peer[helper][child], &rc->peer_evidence_ms[helper][child], now)').replace(
+     b'rc_peer_expire(&rc->peer[h][c], now)', b'rc_peer_expire(&rc->peer[h][c], &rc->peer_evidence_ms[h][c], now)').replace(
+     b'rc_peer_expire(p, now)', b'rc_peer_expire(p, &rc->peer_evidence_ms[h][child], now)').replace(
+     b'p->evidence_ms = now', b'rc->peer_evidence_ms[h][child] = now')
+ (p/'old.c').write_bytes(old)
  names=sorted(set(re.findall(rb'\brelay_coord_\w+\b',source)))
  (p/'rename.h').write_text('\n'.join('#define '+n.decode()+' cedeea0_'+n.decode() for n in names)+'\n')
  cc=shlex.split(os.environ.get('CC','cc'));flags=['-std=c11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-I'+str(root/'src/connection')]

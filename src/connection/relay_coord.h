@@ -118,9 +118,8 @@ uint32_t relay_stage_lead_ticks(const struct relay_runtime_settings *applied, ui
 struct rc_peer {
 	uint8_t expected, heard;
 	uint16_t rssi_x8;
-	uint32_t evidence_ms;
 };
-_Static_assert(sizeof(struct rc_peer) == 8, "compact directed peer evidence");
+_Static_assert(sizeof(struct rc_peer) == 4, "compact directed peer evidence");
 struct rc_choice {
 	uint8_t helper, challenger, streak;
 	bool valid;
@@ -172,6 +171,7 @@ struct relay_coord {
 	bool auto_exit_pending;
 	uint8_t cache_frames;
 	struct rc_peer peer[RC_MAX][RC_MAX]; /* helper -> child */
+	uint32_t peer_evidence_ms[RC_MAX][RC_MAX];
 	struct rc_choice choice[RC_MAX][2];
 	uint16_t learn_members;
 	uint8_t survey_next, report_next;
@@ -207,10 +207,17 @@ struct rc_plan_snapshot {
 	uint32_t maintenance_ms[RC_MAX], report_ms[RC_MAX];
 	uint8_t maintenance_next, report_next, survey_next, cache_frames;
 };
+/* The snapshot contains evidence already aged by the caller. */
 void relay_learn_snapshot_tick(struct rc_learn_snapshot *rc, uint32_t now_ms);
 void relay_plan_snapshot_watch(struct rc_plan_snapshot *rc, struct relay_control *c);
 void relay_plan_snapshot_grants(struct rc_plan_snapshot *rc, struct relay_control *c,
 	struct rc_grant_plan *p, uint32_t now_ms, bool stage_maintenance);
+
+/* A report newer than this pass's time is fresh, even across rollover. */
+static inline bool relay_peer_expired(uint32_t evidence_ms, uint32_t now)
+{
+	return (int32_t)(now - evidence_ms) >= 10000;
+}
 
 /* Background expiry; caller must serialize against report updates. */
 void relay_coord_expire_peer(struct relay_coord *rc, unsigned helper,

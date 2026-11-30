@@ -2754,26 +2754,37 @@ static void relay_learn_update(uint32_t now)
 	uint16_t members = (uint16_t)tdma_active_mask;
 	memcpy(pairing_rev, relay_pairing_revision, sizeof(pairing_rev));
 	irq_unlock(key);
-	/* Recheck live timestamps under a per-cell lock. A report newer than
-	 * this pass's timestamp is fresh, including across clock rollover. */
 	for (unsigned h = 0; h < RC_MAX; h++) {
+		uint32_t evidence_ms[RC_MAX];
+		key = irq_lock();
+		uint32_t start = k_cycle_get_32();
+		snapshot.t[h].direct_permille = relay_coord.t[h].direct_permille;
+		snapshot.t[h].rssi = relay_coord.t[h].rssi;
+		memcpy(snapshot.peer[h], relay_coord.peer[h], sizeof(snapshot.peer[h]));
+		memcpy(evidence_ms, relay_coord.peer_evidence_ms[h], sizeof(evidence_ms));
+		memcpy(snapshot.choice[h], relay_coord.choice[h], sizeof(snapshot.choice[h]));
+		relay_learn_lock_max = MAX(relay_learn_lock_max, k_cycle_get_32() - start);
+		irq_unlock(key);
 		for (unsigned c = 0; c < RC_MAX; c++) {
+			struct rc_peer *p = &snapshot.peer[h][c];
+			uint32_t observed = evidence_ms[c];
+			if (!relay_peer_expired(observed, now) ||
+			    !(observed || p->expected || p->rssi_x8)) {
+				continue;
+			}
 			key = irq_lock();
-			uint32_t start = k_cycle_get_32();
+			start = k_cycle_get_32();
+			if (session != relay_session || epoch != relay_epoch || members != tdma_active_mask ||
+			    pairing_rev[h] != relay_pairing_revision[h] || pairing_rev[c] != relay_pairing_revision[c]) {
+				irq_unlock(key);
+				return;
+			}
+			/* A report may have refreshed the pair since we copied the row. */
 			relay_coord_expire_peer(&relay_coord, h, c, now);
+			*p = relay_coord.peer[h][c];
 			relay_learn_lock_max = MAX(relay_learn_lock_max, k_cycle_get_32() - start);
 			irq_unlock(key);
 		}
-	}
-	for (unsigned i = 0; i < RC_MAX; i++) {
-		key = irq_lock();
-		uint32_t start = k_cycle_get_32();
-		snapshot.t[i].direct_permille = relay_coord.t[i].direct_permille;
-		snapshot.t[i].rssi = relay_coord.t[i].rssi;
-		memcpy(snapshot.peer[i], relay_coord.peer[i], sizeof(snapshot.peer[i]));
-		memcpy(snapshot.choice[i], relay_coord.choice[i], sizeof(snapshot.choice[i]));
-		relay_learn_lock_max = MAX(relay_learn_lock_max, k_cycle_get_32() - start);
-		irq_unlock(key);
 	}
 	snapshot.learn_members = members;
 	relay_learn_snapshot_tick(&snapshot, now);
@@ -7855,7 +7866,6 @@ static void relay_control_plan(struct relay_control *control, struct rc_grant_pl
 	}
 	key = irq_lock();
 	IRQ_PROBE_BEGIN(plan);
-	snapshot.learn.learn_members = relay_coord.learn_members;
 	snapshot.maintenance_next = relay_coord.maintenance_next;
 	snapshot.report_next = relay_coord.report_next;
 	snapshot.survey_next = relay_coord.survey_next;

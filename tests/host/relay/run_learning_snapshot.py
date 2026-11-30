@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Production publication keeps concurrent evidence and rejects a changed epoch."""
+"""Exercise expiry and publication against concurrent reports and roster changes."""
 from pathlib import Path as _RelayPath
 import sys as _relay_sys
 _relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
@@ -25,16 +25,25 @@ static uint32_t relay_session=42, relay_learn_lock_max;
 static uint8_t relay_epoch=1;
 static uint8_t relay_pairing_revision[MAX_TRACKERS];
 static uint16_t tdma_active_mask=0x7ff;
-static bool locked, change_epoch, change_session, change_members, change_pairing;
-static unsigned irq_lock(void) { assert(!locked); locked=true; return 0; }
-static void irq_unlock(unsigned key) { (void)key; assert(locked); locked=false; }
+static bool locked, change_epoch, change_session, change_members, change_pairing, revoke_candidate;
+static unsigned locks, change_after_lock;
+static uint32_t refresh_ms;
+static unsigned irq_lock(void) { assert(!locked); locked=true; locks++; return 0; }
+static void irq_unlock(unsigned key) {
+ (void)key; assert(locked); locked=false;
+ if (locks != change_after_lock) return;
+ change_after_lock=0;
+ if (revoke_candidate) tdma_active_mask ^= 1;
+ else relay_coord_observe(&relay_coord,2,0,30,29,50,refresh_ms);
+}
 static uint32_t k_cycle_get_32(void) { return 1; }
 void test_learn_tick(struct rc_learn_snapshot *snapshot, uint32_t now) {
- (void)now; assert(!locked);
+ assert(!locked);
  assert(snapshot->learn_members==tdma_active_mask);
+ assert(!memcmp(&snapshot->peer[2][0], &relay_coord.peer[2][0], sizeof(struct rc_peer)));
  snapshot->choice[0][0].valid=true; snapshot->choice[0][0].helper=2;
  /* An ISR/report arrived after the snapshot. Publishing must retain it. */
- relay_coord.peer[2][0].heard=77;
+ relay_coord_observe(&relay_coord,4,1,80,77,50,now);
  if(change_epoch) relay_epoch++;
  if(change_session) relay_session++;
  if(change_members) tdma_active_mask ^= 1;
@@ -42,13 +51,46 @@ void test_learn_tick(struct rc_learn_snapshot *snapshot, uint32_t now) {
 }
 '''+'\n#define relay_learn_snapshot_tick test_learn_tick\n'+src[a:b]+r'''
 int main(void) {
- relay_coord.peer[2][0]=(struct rc_peer){.expected=30,.evidence_ms=0};
- relay_coord.peer[3][0]=(struct rc_peer){.expected=30,.heard=29,.evidence_ms=10001};
  relay_learn_update(10000);
+ assert(locks==RC_MAX+2 && !locked);
+ assert(relay_coord.peer[4][1].heard==77);
+
+ relay_coord_init(&relay_coord);
+ relay_coord.peer[2][0]=(struct rc_peer){.expected=30};
+ relay_coord.peer[3][0]=(struct rc_peer){.expected=30,.heard=29};
+ relay_coord.peer_evidence_ms[3][0]=10001;
+ locks=0;
+ relay_learn_update(10000);
+ assert(locks==RC_MAX+3 && !locked);
  assert(relay_coord.peer[2][0].expected==0);
  assert(relay_coord.peer[3][0].expected==30);
  assert(relay_coord.choice[0][0].valid && relay_coord.choice[0][0].helper==2);
- assert(relay_coord.peer[2][0].heard==77 && !locked);
+
+ relay_coord_init(&relay_coord);
+ uint32_t now=5;
+ relay_coord_observe(&relay_coord,2,0,30,0,0,now-10000U);
+ relay_coord_observe(&relay_coord,3,0,30,29,50,now-9999U);
+ locks=0;
+ relay_learn_update(now);
+ assert(locks==RC_MAX+3 && !relay_coord.peer[2][0].expected);
+ assert(relay_coord.peer[3][0].heard==29);
+
+ relay_coord_init(&relay_coord);
+ now=UINT32_MAX-3;
+ relay_coord_observe(&relay_coord,2,0,30,0,0,now-10000U);
+ locks=0; change_after_lock=4; refresh_ms=2; /* After copying helper row 2. */
+ relay_learn_update(now);
+ assert(locks==RC_MAX+3 && !locked && !change_after_lock);
+ assert(relay_coord.peer_evidence_ms[2][0]==2 && relay_coord.peer[2][0].heard==29);
+
+ relay_coord_init(&relay_coord);
+ relay_coord_observe(&relay_coord,2,0,30,0,0,0);
+ locks=0; change_after_lock=4; revoke_candidate=true;
+ relay_learn_update(10000);
+ assert(locks==5 && !locked && !change_after_lock);
+ assert(relay_coord.peer[2][0].expected==30 && !relay_coord.choice[0][0].valid);
+ tdma_active_mask ^= 1;
+ relay_coord_init(&relay_coord);
  relay_coord.choice[0][0].valid=false; change_epoch=true;
  relay_learn_update(2);
  assert(!relay_coord.choice[0][0].valid && !locked);
@@ -68,7 +110,7 @@ with tempfile.TemporaryDirectory() as d:
  p=Path(d); (p/'test.c').write_text(code)
  subprocess.run(shlex.split(os.environ.get('CC','cc'))+['-std=c11','-fsanitize=address,undefined','-Wall','-Wextra','-Werror','-I'+str(root/'src/connection'),str(p/'test.c'),str(root/'src/connection/relay_coord.c'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
-print('Learning runs unlocked, preserves new peer evidence, rejects stale epoch publication')
+print('Learning locks only for expiry candidates, preserves refreshed evidence, and fences roster changes')
 
 # A proof update may invalidate both selected helpers between one-second TPS
 # reports. The actual monitor block must refresh choices in that same pass.
