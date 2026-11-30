@@ -95,9 +95,6 @@ static void irq_unlock(unsigned int key)
     }
 }
 
-static void k_sched_lock(void) { assert(!irq_depth); }
-static void k_sched_unlock(void) { assert(!irq_depth); }
-
 typedef int atomic_t;
 static int atomic_get(const atomic_t *value) { return *value; }
 static int atomic_set(atomic_t *value, int next) { int old = *value; *value = next; return old; }
@@ -731,25 +728,29 @@ static void sample(uint8_t tracker, uint16_t seq)
     run_work();
 }
 
-static void test_raw_reconfigure(void)
+static void test_raw_reconfigure(bool delayed_reset)
 {
     start_single();
     receive_raw(2, 9);
     assert(buf_used() == 15 && dc_frames_queued == 1);
 
+    /* A deferred reset can arrive after the SDK has accepted a fresh open. */
+    raw_dtr = delayed_reset;
     const struct usbd_msg reset = {.type = USBD_MSG_RESET};
     registered_callback(&slimevr_usbd, &reset);
-    assert(raw_dtr && !usb_configured && !buf_used() && dc_discarded_bytes_total == 15);
+    assert(!usb_configured && !buf_used() && dc_discarded_bytes_total == 15);
     receive_raw(2, 10);
     configure_usb();
     const struct usbd_msg console_dtr = {
         .type = USBD_MSG_CDC_ACM_CONTROL_LINE_STATE, .dev = &zephyr_console,
     };
     registered_callback(&slimevr_usbd, &console_dtr);
-    receive_raw(2, 11);
-    assert(dc_frames_queued == 1 && dc_frames_dropped == 2 && !buf_used());
+    if (!delayed_reset) {
+        receive_raw(2, 11);
+        assert(dc_frames_queued == 1 && dc_frames_dropped == 2 && !buf_used());
+    }
 
-    raw_line_state_changed(true);
+    raw_dtr = true; /* Lose the raw SET_CONTROL_LINE_STATE notification. */
     sample(2, 12);
     assert(dc_frames_queued == 2 && dc_discarded_bytes_total == 15);
     assert(data_collect_is_target(2) && radio_count == 1);
@@ -789,8 +790,8 @@ int main(int argc, char **argv)
         assert(setup_entered && device_enabled && usb_enabled && usb_ctrl_start_sem == 1);
         configure_usb();
         raw_dtr = strcmp(argv[1], "raw-reopen") != 0;
-        if (!strcmp(argv[1], "raw-reconfigure")) {
-            test_raw_reconfigure();
+        if (!strcmp(argv[1], "raw-reconfigure") || !strcmp(argv[1], "raw-delayed-reset")) {
+            test_raw_reconfigure(!strcmp(argv[1], "raw-delayed-reset"));
             expect_output(frame2_12, sizeof(frame2_12));
         } else if (!strcmp(argv[1], "console-commands")) {
             test_console_commands();
@@ -833,6 +834,14 @@ int main(int argc, char **argv)
                 raw_line_state_changed(true);
                 sample(2, 12);
                 expect_output(frame2_12, sizeof(frame2_12));
+                receive_raw(2, 13);
+                assert(buf_used() == 15);
+                raw_dtr = false; /* Lose the close notification, too. */
+                run_work();
+                expect_output(frame2_12, sizeof(frame2_12));
+                assert(!buf_used() && dc_discarded_bytes_total == 15);
+                receive_raw(2, 14);
+                assert(dc_frames_queued == 2 && dc_frames_dropped == 2);
                 assert(radio_count == 1);
             } else {
                 assert(!strcmp(argv[1], "raw-only") || !strcmp(argv[1], "early-vbus"));

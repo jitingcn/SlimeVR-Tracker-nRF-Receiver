@@ -39,7 +39,6 @@ LOG_MODULE_REGISTER(data_collect, LOG_LEVEL_INF);
 /* Dedicated CDC ACM UART device for data collection (separate from console) */
 static const struct device *cdc_dev;
 static bool cdc_ready;
-static volatile bool cdc_wait_for_line_state;
 
 /* Ring buffer for CDC output to decouple ISR-context writes from USB.
  * 16 KB holds ~284 frames (57 bytes each) ≈ 716 ms at 400 Hz. */
@@ -85,18 +84,13 @@ static void buf_put(uint8_t byte)
 	dc_buf_head = (dc_buf_head + 1) % DATA_COLLECT_BUF_SIZE;
 }
 
-static bool cdc_dtr_is_set(void)
+static bool cdc_host_is_open(void)
 {
 	uint32_t dtr = 0;
 
-	return cdc_dev != NULL &&
+	return receiver_usb_is_configured() && cdc_dev != NULL &&
 	       uart_line_ctrl_get(cdc_dev, UART_LINE_CTRL_DTR, &dtr) == 0 &&
 	       dtr != 0;
-}
-
-static bool cdc_host_is_open(void)
-{
-	return receiver_usb_is_configured() && !cdc_wait_for_line_state && cdc_dtr_is_set();
 }
 
 static void dc_discard_buffer_locked(void)
@@ -119,24 +113,15 @@ static bool dc_check_host_or_discard(void)
 void data_collect_cdc_usb_reset(void)
 {
 	unsigned int key = irq_lock();
-	/* Zephyr can retain DTR after disabling the CDC class. */
-	cdc_wait_for_line_state = cdc_dtr_is_set();
 	dc_discard_buffer_locked();
 	irq_unlock(key);
 }
 
 void data_collect_cdc_line_state_changed(const struct device *dev)
 {
-	if (!cdc_ready || dev != cdc_dev) {
-		return;
+	if (cdc_ready && dev == cdc_dev) {
+		dc_check_host_or_discard();
 	}
-
-	unsigned int key = irq_lock();
-	cdc_wait_for_line_state = false;
-	if (!cdc_host_is_open()) {
-		dc_discard_buffer_locked();
-	}
-	irq_unlock(key);
 }
 
 static uint32_t dc_contiguous_len(void)
@@ -183,8 +168,7 @@ static void dc_uart_irq_callback(const struct device *dev, void *user_data)
 			continue;
 		}
 
-		/* This callback runs in the CDC workqueue, not in an ISR. */
-		k_sched_lock();
+		/* The cooperative CDC workqueue cannot be preempted by other tail writers. */
 		int accepted = 0;
 		if (dc_check_host_or_discard()) {
 			uint32_t len = dc_contiguous_len();
@@ -195,7 +179,6 @@ static void dc_uart_irq_callback(const struct device *dev, void *user_data)
 				}
 			}
 		}
-		k_sched_unlock();
 		if (accepted <= 0 || dc_buf_tail == dc_buf_head) {
 			dc_tx_pause(dev);
 		}

@@ -24,7 +24,7 @@ timeout_cases = ('timeout-rx', 'timeout-batch-rx', 'timeout-same-single', 'timeo
 parser.add_argument('--source-root', type=Path, default=HERE.parents[2])
 parser.add_argument('--case', choices=(
     'raw-only', 'single-console', 'batch-console', 'raw-reopen', 'early-vbus',
-    'raw-reconfigure',
+    'raw-reconfigure', 'raw-delayed-reset',
     'device-not-ready', 'callback-failure', 'disabled', 'dedicated-hid',
     'console-commands',
 ) + timeout_cases)
@@ -129,8 +129,8 @@ production += '\n#endif\n'
 
 cases = {
     'cdc': ('raw-only', 'single-console', 'batch-console', 'raw-reopen',
-            'raw-reconfigure', 'early-vbus', 'device-not-ready', 'callback-failure',
-            'console-commands') + timeout_cases,
+            'raw-reconfigure', 'raw-delayed-reset', 'early-vbus', 'device-not-ready',
+            'callback-failure', 'console-commands') + timeout_cases,
     'disabled': ('disabled',),
     'hid': ('dedicated-hid',),
     'raw-hid': timeout_cases,
