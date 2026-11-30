@@ -1,7 +1,9 @@
 #include <assert.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "rcv_cmd.h"
 #include "console_send.h"
 #include "parse_args.h"
@@ -11,21 +13,36 @@ static unsigned requests;
 static uint8_t last_target, last_flag, last_axis;
 static uint16_t last_value;
 static int16_t last_sens[3];
+static uint8_t forced_status;
+static char console_reply[256];
+
+int printk(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int size = vsnprintf(console_reply, sizeof(console_reply), fmt, args);
+    va_end(args);
+    return size;
+}
+
 uint8_t rcv_cmd_remote_flag(uint8_t target, uint8_t flag)
 {
     assert(rcv_hid_opcode_is_pong_flag(flag));
     requests++;
     last_target = target;
     last_flag = flag;
-    return RCV_HID_ST_QUEUED;
+    return forced_status ? forced_status : RCV_HID_ST_QUEUED;
 }
 uint8_t rcv_cmd_tracker_channel_all(uint8_t channel)
 {
     requests++;
     last_value = channel;
-    return RCV_HID_ST_STARTED;
+    return forced_status ? forced_status : RCV_HID_ST_STARTED;
 }
-uint8_t rcv_cmd_tracker_channel_clear_all(void) { assert(false); return 0; }
+uint8_t rcv_cmd_tracker_channel_clear_all(void)
+{
+    return forced_status ? forced_status : RCV_HID_ST_STARTED;
+}
 uint8_t rcv_cmd_remote_sens_set(uint8_t target, int16_t x, int16_t y, int16_t z)
 {
     requests++;
@@ -33,7 +50,7 @@ uint8_t rcv_cmd_remote_sens_set(uint8_t target, int16_t x, int16_t y, int16_t z)
     last_sens[0] = x;
     last_sens[1] = y;
     last_sens[2] = z;
-    return RCV_HID_ST_QUEUED;
+    return forced_status ? forced_status : RCV_HID_ST_QUEUED;
 }
 uint8_t rcv_cmd_remote_sens_auto(uint8_t target, uint8_t axis, uint16_t rev)
 {
@@ -41,7 +58,7 @@ uint8_t rcv_cmd_remote_sens_auto(uint8_t target, uint8_t axis, uint16_t rev)
     last_target = target;
     last_axis = axis;
     last_value = rev;
-    return RCV_HID_ST_QUEUED;
+    return forced_status ? forced_status : RCV_HID_ST_QUEUED;
 }
 uint8_t rcv_cmd_remote_test_on(uint8_t target, uint16_t tps)
 {
@@ -237,12 +254,34 @@ static void test_manual_sens_set(void)
     }
 }
 
+static void test_send_failure_output(void)
+{
+    forced_status = RCV_HID_ST_EBUSY;
+    console_handle_send("all", "channel", "30", NULL, NULL);
+    assert(strstr(console_reply, "Channel change failed: status"));
+    console_handle_send("all", "clearchannel", NULL, NULL, NULL);
+    assert(strstr(console_reply, "Clear channel failed: status"));
+    forced_status = RCV_HID_ST_EINVAL;
+    console_handle_send("16", "sens", "1,2,3", NULL, NULL);
+    assert(strstr(console_reply, "Sens set failed: status"));
+
+    forced_status = RCV_HID_ST_ENOENT;
+    console_handle_send("all", "meow", NULL, NULL, NULL);
+    assert(strstr(console_reply, "not queued: no active trackers"));
+    console_handle_send("all", "sens", "auto", "z", NULL);
+    assert(strstr(console_reply, "Sens auto request not queued: no active trackers"));
+    console_handle_send("all", "sens", "1,2,3", NULL, NULL);
+    assert(strstr(console_reply, "Sens set request not queued: no active trackers"));
+    forced_status = 0;
+}
+
 int main(void)
 {
     test_bounded_decimal();
     test_u8_decimal();
     test_send_decimal();
     test_manual_sens_set();
+    test_send_failure_output();
     test_calibration_commands();
     test_wom_commands();
     char *targets[] = {"0", "all"};

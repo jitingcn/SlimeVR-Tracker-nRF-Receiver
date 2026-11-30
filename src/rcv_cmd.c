@@ -928,8 +928,7 @@ uint8_t rcv_cmd_remote_flag(uint8_t target_id, uint8_t pong_flag)
 		return RCV_HID_ST_EINVAL;
 	}
 	if (target_id == RCV_HID_TARGET_ALL) {
-		(void)esb_send_remote_command_all(pong_flag);
-		return RCV_HID_ST_QUEUED;
+		return esb_send_remote_command_all(pong_flag) ? RCV_HID_ST_QUEUED : RCV_HID_ST_ENOENT;
 	}
 	if (target_id >= MAX_TRACKERS) {
 		return RCV_HID_ST_EINVAL;
@@ -955,8 +954,7 @@ uint8_t rcv_cmd_remote_sens_auto(uint8_t target_id, uint8_t axis, uint16_t revol
 		return RCV_HID_ST_EINVAL;
 	}
 	if (target_id == RCV_HID_TARGET_ALL) {
-		(void)esb_send_remote_command_sens_auto_all(axis, revolutions);
-		return RCV_HID_ST_QUEUED;
+		return esb_send_remote_command_sens_auto_all(axis, revolutions) ? RCV_HID_ST_QUEUED : RCV_HID_ST_ENOENT;
 	}
 	if (target_id >= MAX_TRACKERS) {
 		return RCV_HID_ST_EINVAL;

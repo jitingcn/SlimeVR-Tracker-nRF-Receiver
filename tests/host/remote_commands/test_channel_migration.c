@@ -303,11 +303,6 @@ static void remote_hid_send_completion(uint8_t status) {
     if (hid_completion_hook) { void (*hook)(void) = hid_completion_hook; hid_completion_hook = NULL; hook(); }
 }
 static bool rcv_hid_opcode_is_pong_flag(uint8_t flag) { return flag != ESB_PONG_FLAG_NORMAL; }
-static uint8_t rcv_cmd_remote_flag(uint8_t target_id, uint8_t pong_flag) {
-    ARG_UNUSED(target_id);
-    ARG_UNUSED(pong_flag);
-    return RCV_HID_ST_EINVAL;
-}
 /* PRODUCTION BODIES */
 static void publish_raw_off(uint8_t id, uint8_t flag) {
     unsigned key = irq_lock();
@@ -703,6 +698,20 @@ static void test_sens_all_active_scan(void) {
     assert(rcv_cmd_remote_sens_set(RCV_HID_TARGET_ALL, 100, 200, 300) == RCV_HID_ST_QUEUED);
     assert(tracker_slots[2].tracker_remote_command == ESB_PONG_FLAG_SENS_SET);
     assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+}
+
+static void test_console_broadcast_status(void) {
+    reset(1);
+    tracker_slots[0].stats.last_packet_time = now - 1;
+    assert(rcv_cmd_remote_flag(RCV_HID_TARGET_ALL, ESB_PONG_FLAG_MEOW) == RCV_HID_ST_ENOENT);
+    assert(rcv_cmd_remote_sens_auto(RCV_HID_TARGET_ALL, 2, 5) == RCV_HID_ST_ENOENT);
+    assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+    tracker_slots[0].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    assert(rcv_cmd_remote_flag(RCV_HID_TARGET_ALL, ESB_PONG_FLAG_MEOW) == RCV_HID_ST_QUEUED);
+    assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_MEOW);
+    tracker_slots[0].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    assert(rcv_cmd_remote_sens_auto(RCV_HID_TARGET_ALL, 2, 5) == RCV_HID_ST_QUEUED);
+    assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_SENS_AUTO);
 }
 
 static void test_hid_timeout_cancellation(void) {
@@ -2119,6 +2128,7 @@ int main(void) {
     test_broadcast_publication_confirmations();
     test_hid_sens_wire_values();
     test_sens_all_active_scan();
+    test_console_broadcast_status();
     test_sticky_early_confirmations();
     test_sticky_armed_confirmations();
     test_empty_unicast_preserves_sticky_policy();

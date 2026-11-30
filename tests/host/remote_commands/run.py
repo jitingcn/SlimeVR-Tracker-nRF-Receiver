@@ -145,7 +145,7 @@ if __name__ == "__main__":
         temporary = Path(directory)
         (temporary / "zephyr/sys").mkdir(parents=True)
         (temporary / "esb.h").write_text("struct esb_evt;\n")
-        (temporary / "zephyr/sys/printk.h").write_text("#define printk(...) ((void)0)\n")
+        (temporary / "zephyr/sys/printk.h").write_text("int printk(const char *fmt, ...);\n")
         extract_spec = importlib.util.spec_from_file_location("extract", HERE.parent / "tdma_loss/run.py")
         extract = importlib.util.module_from_spec(extract_spec)
         extract_spec.loader.exec_module(extract)

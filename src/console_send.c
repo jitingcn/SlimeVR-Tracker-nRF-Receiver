@@ -40,6 +40,8 @@ static void console_send_flag(bool target_all, uint8_t tracker_id, uint8_t flag,
 		} else {
 			printk("%s request sent to tracker %d\n", name, tracker_id);
 		}
+	} else if (target_all && st == RCV_HID_ST_ENOENT) {
+		printk("%s request not queued: no active trackers\n", name);
 	} else {
 		printk("%s failed: status %u\n", name, st);
 	}
@@ -224,6 +226,8 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 		uint8_t st = rcv_cmd_tracker_channel_all((uint8_t)channel);
 		if (st == RCV_HID_ST_STARTED || st == RCV_HID_ST_OK) {
 			printk("Setting RF channel to %d for all active trackers and receiver\n", (int)channel);
+		} else {
+			printk("Channel change failed: status %u\n", st);
 		}
 		return;
 	} else if (strcmp(arg2, "clearchannel") == 0) {
@@ -235,6 +239,8 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 		uint8_t st = rcv_cmd_tracker_channel_clear_all();
 		if (st == RCV_HID_ST_STARTED || st == RCV_HID_ST_OK) {
 			printk("Clearing RF channel for all active trackers and receiver\n");
+		} else {
+			printk("Clear channel failed: status %u\n", st);
 		}
 		return;
 	} else if (strcmp(arg2, "sens") == 0) {
@@ -314,8 +320,12 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 						revolutions
 					);
 				}
+			} else if (target_all && st == RCV_HID_ST_ENOENT) {
+				printk("Sens auto request not queued: no active trackers\n");
 			} else if (!target_all) {
 				printk("Sens auto request not queued: tracker %d is not active or invalid\n", tracker_id);
+			} else {
+				printk("Sens auto failed: status %u\n", st);
 			}
 		} else {
 			float values[3];
@@ -328,9 +338,10 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 					}
 				}
 				uint8_t tid = target_all ? RCV_HID_TARGET_ALL : tracker_id;
-				if (rcv_cmd_remote_sens_set(tid, (int16_t)(values[0] * 100.0f),
-							   (int16_t)(values[1] * 100.0f),
-							   (int16_t)(values[2] * 100.0f)) == RCV_HID_ST_QUEUED) {
+				uint8_t st = rcv_cmd_remote_sens_set(tid, (int16_t)(values[0] * 100.0f),
+								    (int16_t)(values[1] * 100.0f),
+								    (int16_t)(values[2] * 100.0f));
+				if (st == RCV_HID_ST_QUEUED) {
 					if (target_all) {
 						printk(
 							"Sens set (%.2f,%.2f,%.2f) request sent to all active trackers\n",
@@ -347,6 +358,10 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 							tracker_id
 						);
 					}
+				} else if (target_all && st == RCV_HID_ST_ENOENT) {
+					printk("Sens set request not queued: no active trackers\n");
+				} else {
+					printk("Sens set failed: status %u\n", st);
 				}
 			} else {
 				printk("Error: Invalid format. Use: sens <x>,<y>,<z> or sens reset\n");
@@ -522,7 +537,7 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 						tps == 0 ? ", built-in default" : ""
 					);
 				}
-			} else if (st == RCV_HID_ST_ENOENT) {
+			} else if (target_all && st == RCV_HID_ST_ENOENT) {
 				printk("Test mode enable failed: no active trackers\n");
 			} else {
 				printk("Test mode enable failed: status %u\n", st);
@@ -535,7 +550,7 @@ void console_handle_send(char *arg, char *arg2, char *arg3, char *arg4, char *ar
 				} else {
 					printk("Test mode disable sent to tracker %d\n", tracker_id);
 				}
-			} else if (st == RCV_HID_ST_ENOENT) {
+			} else if (target_all && st == RCV_HID_ST_ENOENT) {
 				printk("Test mode disable failed: no active trackers\n");
 			} else {
 				printk("Test mode disable failed: status %u\n", st);

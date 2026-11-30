@@ -176,7 +176,7 @@ production += "\n".join(control_function(name) for name in (
     "rcv_cmd_collect_batch_start", "rcv_cmd_collect_batch_stop",
     "remote_hid_abort", "remote_hid_finish", "remote_hid_charge_stage",
     "rcv_cmd_hid_stage_started", "remote_hid_arm_expected",
-    "rcv_cmd_remote_sens_set",
+    "rcv_cmd_remote_flag", "rcv_cmd_remote_sens_set", "rcv_cmd_remote_sens_auto",
     "remote_hid_timeout_handler", "remote_hid_job_handler", "on_remote_confirm", "remote_hid_begin",
     "rcv_cmd_remote_flag_hid", "rcv_cmd_remote_sens_set_hid",
     "rcv_cmd_remote_sens_auto_hid", "rcv_cmd_remote_test_on_hid",
