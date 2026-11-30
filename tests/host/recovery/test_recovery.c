@@ -9,6 +9,8 @@
 #define CODE_UNREACHABLE __builtin_unreachable()
 #define SYS_REBOOT_COLD 0
 #define K_MSEC(x) (x)
+#define K_FOREVER (-1)
+#define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #ifndef TEST_GENERATED_CONFIG
 #define CONFIG_BOARD_HAS_NRF5_BOOTLOADER 0
 #ifdef TEST_UF2
@@ -41,7 +43,6 @@ static struct { volatile uint32_t RESETREAS; } reset_regs;
 #define POWER_RESETREAS_VBUS_Msk (1u << 20)
 #define RESET_RESETREAS_VBUS_Msk POWER_RESETREAS_VBUS_Msk
 static unsigned locks, barriers, panics, logs, reboots, confirms;
-static void (*button_sleep_hook)(unsigned ms);
 static uint32_t inject_marker;
 static unsigned int irq_lock(void) {
     assert(locks == 0);
@@ -89,14 +90,11 @@ static void k_sleep(int64_t ms) {
     sleeps++;
     now += ms;
 }
-static void k_msleep(unsigned ms) {
-    assert(!locks);
-    if (button_sleep_hook) {
-        button_sleep_hook(ms);
-    } else {
-        now += ms;
-    }
-}
+static void k_msleep(unsigned ms);
+struct k_sem { bool given; };
+#define K_SEM_DEFINE(name, initial, limit) struct k_sem name = {.given = (initial)}
+static void k_sem_give(struct k_sem *sem) { sem->given = true; }
+static int k_sem_take(struct k_sem *sem, int64_t ms);
 static bool boot_is_img_confirmed(void) { assert(now >= 60000); return confirmed; }
 static int boot_write_img_confirmed(void) { confirms++; return confirm_error; }
 enum {
@@ -109,9 +107,15 @@ enum {
 };
 static int last_led_pattern;
 static bool button_status, pin_pressed;
-static unsigned pairing_starts, dfu_requests;
+static unsigned dfu_requests;
+static int64_t dfu_at;
+static struct { int64_t at; int pattern; } led_history[6];
 static void set_led(int pattern, int priority) {
     assert(!locks);
+    if (led_calls < ARRAY_SIZE(led_history)) {
+        led_history[led_calls].at = now;
+        led_history[led_calls].pattern = pattern;
+    }
     (void)priority; led_calls++;
     last_led_pattern = pattern;
 }
@@ -120,7 +124,6 @@ static void set_status(int status, bool enabled) {
     button_status = enabled;
 }
 static bool button_read(void) { return pin_pressed; }
-#define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX_TRACKERS 1
 #define snprintk snprintf
@@ -136,10 +139,11 @@ static void record_button_action(char action) {
     button_actions[button_action_count] = '\0';
     button_action_at = now;
 }
-static int esb_clear(void) { record_button_action('C'); return 0; }
+static int esb_clear_result;
+static int esb_clear(void) { record_button_action('C'); return esb_clear_result; }
 static void esb_finish_pair(void) { record_button_action('E'); }
-static void esb_start_pairing(void) { record_button_action('P'); pairing_starts++; }
-static void sys_enter_dfu(bool ota) { assert(!locks && !ota); dfu_requests++; }
+static void esb_start_pairing(void) { record_button_action('P'); }
+static void sys_enter_dfu(bool ota) { assert(!locks && !ota); dfu_requests++; dfu_at = now; }
 
 struct device;
 struct gpio_callback { int unused; };
@@ -179,70 +183,6 @@ static void button_edge(bool pressed) {
 }
 
 static jmp_buf button_exit;
-static void button_poll(unsigned ms) {
-    static unsigned step;
-    assert(ms == 50);
-    now += ms;
-    switch (step++) {
-    case 0:
-        assert(!button_status);
-        button_edge(true);
-        break;
-    case 1:
-        assert(button_status && last_led_pattern == SYS_LED_PATTERN_ON);
-        now++;
-        button_edge(false);
-        now++;
-        button_edge(true);
-        break;
-    case 2:
-        assert(button_status && last_led_pattern == SYS_LED_PATTERN_ON);
-        now++;
-        button_edge(false);
-        break;
-    case 3:
-        assert(!button_status && last_led_pattern == SYS_LED_PATTERN_OFF);
-        now += 1000;
-        break;
-    case 4:
-        assert(pairing_starts == 1);
-        button_edge(true);
-        break;
-    case 5:
-        assert(button_status);
-        now += 9950;
-        button_edge(false);
-        now++;
-        button_edge(true);
-        break;
-    case 6:
-        assert(button_status && dfu_requests == 0);
-        now += 9950;
-        break;
-    case 7:
-#if DFU_EXISTS
-        assert(dfu_requests == 1);
-#else
-        assert(dfu_requests == 0);
-#endif
-        longjmp(button_exit, 1);
-    default:
-        assert(!"unexpected button poll");
-    }
-}
-
-static void button_gestures(void) {
-    unsigned actions_before = button_action_count;
-    /* The first complete press arrives before the worker observes either edge. */
-    now = 10;
-    button_edge(true);
-    now += 51;
-    button_edge(false);
-    button_sleep_hook = button_poll;
-    if (!setjmp(button_exit)) button_thread();
-    button_sleep_hook = NULL;
-    assert(button_action_count == actions_before + 1);
-}
 
 struct timed_button_edge {
     int64_t at;
@@ -252,10 +192,7 @@ static const struct timed_button_edge *replay_edges;
 static size_t replay_count, replay_next;
 static int64_t replay_end;
 
-static void button_replay_sleep(unsigned ms) {
-    assert(ms == 50 || ms == 1000);
-    if (ms == 50) assert(button_status == pin_pressed);
-    int64_t end = now + ms;
+static void button_replay_until(int64_t end) {
     while (replay_next < replay_count && replay_edges[replay_next].at <= end) {
         const struct timed_button_edge *edge = &replay_edges[replay_next++];
         assert(edge->at >= now);
@@ -263,7 +200,31 @@ static void button_replay_sleep(unsigned ms) {
         button_edge(edge->pressed);
     }
     now = end;
-    if (ms == 50 && now >= replay_end) longjmp(button_exit, 1);
+}
+
+static void k_msleep(unsigned ms) {
+    assert(!locks && ms == 1000);
+    button_replay_until(now + ms);
+}
+
+static int k_sem_take(struct k_sem *sem, int64_t ms) {
+    assert(!locks && button_status == pin_pressed);
+    assert(now != 0 || ms == K_FOREVER);
+    if (!sem->given) {
+        bool have_edge = replay_next < replay_count;
+        if (ms == K_FOREVER && !have_edge) {
+            longjmp(button_exit, 1);
+        }
+        int64_t end = ms == K_FOREVER ? replay_edges[replay_next].at : now + ms;
+        assert(end > now && end <= replay_end);
+        if (have_edge && replay_edges[replay_next].at < end) {
+            end = replay_edges[replay_next].at;
+        }
+        button_replay_until(end);
+    }
+    bool given = sem->given;
+    sem->given = false;
+    return given ? 0 : -1;
 }
 
 static void button_replay(const struct timed_button_edge *edges, size_t count,
@@ -272,15 +233,49 @@ static void button_replay(const struct timed_button_edge *edges, size_t count,
     now = 0;
     button_action_count = 0;
     button_actions[0] = '\0';
+    dfu_requests = 0;
+    led_calls = 0;
     replay_edges = edges;
     replay_count = count;
     replay_next = 0;
     replay_end = edges[count - 1].at + 2200;
-    button_sleep_hook = button_replay_sleep;
+    button_wake_sem.given = false;
     if (!setjmp(button_exit)) button_thread();
-    button_sleep_hook = NULL;
     assert(replay_next == replay_count && !button_status && !pin_pressed);
     assert(strcmp(button_actions, actions) == 0);
+}
+
+static void button_gestures(void) {
+    const struct timed_button_edge triple[] = {
+        {10, true}, {60, false}, {61, true}, {112, false},
+        {1050, true}, {1112, false}, {1200, true}, {1260, false},
+    };
+    button_replay(triple, ARRAY_SIZE(triple), "P");
+    assert(button_action_at == 2261);
+
+    const struct timed_button_edge clear[] = {{10, true}, {5010, false}};
+    button_replay(clear, ARRAY_SIZE(clear), "C");
+    assert(button_action_at == 5010 && led_calls == ARRAY_SIZE(led_history));
+    for (size_t i = 0; i < ARRAY_SIZE(led_history) - 1; i++) {
+        assert(led_history[i].at == 10 + (int64_t)i * 1000);
+        assert(led_history[i].pattern == (i % 2 ? SYS_LED_PATTERN_OFF : SYS_LED_PATTERN_ON));
+    }
+    assert(last_led_pattern == SYS_LED_PATTERN_ONESHOT_COMPLETE);
+
+    esb_clear_result = -1;
+    button_replay(clear, ARRAY_SIZE(clear), "C");
+    assert(last_led_pattern == SYS_LED_PATTERN_OFF);
+    esb_clear_result = 0;
+
+    const struct timed_button_edge dfu[] = {
+        {10, true}, {10010, false}, {10010, true}, {21011, false},
+    };
+    button_replay(dfu, ARRAY_SIZE(dfu), "");
+#if DFU_EXISTS
+    assert(dfu_requests == 1 && dfu_at == 20010);
+#else
+    assert(dfu_requests == 0);
+#endif
 }
 
 static void button_gestures_during_shutdown(void) {
@@ -289,7 +284,7 @@ static void button_gestures_during_shutdown(void) {
         {1260, true}, {1320, false}, {1390, true}, {1450, false},
     };
     button_replay(triple, ARRAY_SIZE(triple), "SP");
-    assert(button_action_at > 2450 && button_action_at <= 2500);
+    assert(button_action_at == 2451);
 
     struct timed_button_edge boundary[] = {
         {10, true}, {70, false}, {1130, true}, {1190, false},
@@ -320,7 +315,7 @@ static void button_gestures_during_shutdown(void) {
     overflow[n++] = (struct timed_button_edge){4250, true};
     overflow[n++] = (struct timed_button_edge){4310, false};
     button_replay(overflow, n, "SS");
-    assert(button_action_at > 6310 && button_action_at <= 6360);
+    assert(button_action_at == 6311);
 }
 
 static void snapshot_and_button(void) {
@@ -469,7 +464,6 @@ int main(void) {
         fatal(false, 0x100u | POWER_RESETREAS_VBUS_Msk);
     }
     button_gestures_during_shutdown();
-    pairing_starts = 0;
     button_gestures();
     puts("receiver recovery: runtime capability, timer reuse, snapshot/button, "
          "60s acknowledgment, pending requests, early/final fatal, button gestures passed");

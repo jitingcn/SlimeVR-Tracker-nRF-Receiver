@@ -34,6 +34,9 @@ LOG_MODULE_REGISTER(system, LOG_LEVEL_INF);
 #define BUTTON_EXISTS true
 static const struct gpio_dt_spec button0 = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
 #define BUTTON_SEQUENCE_MS 1000
+#define BUTTON_BLINK_MS 1000
+#define BUTTON_DFU_MS 10000
+static K_SEM_DEFINE(button_wake_sem, 0, 1);
 /* The GPIO IRQ records releases even while the button thread scans for trackers. */
 static int64_t press_time = 0;
 static struct button_release {
@@ -250,6 +253,7 @@ static void button_pressed(const struct device *dev, struct gpio_callback *cb, u
 		}
 	}
 	press_time = pressed ? current_time : 0;
+	k_sem_give(&button_wake_sem);
 }
 
 static struct gpio_callback button_cb_data;
@@ -262,12 +266,14 @@ static int sys_button_init(void)
 	bool reset_vbus_reset = boot_reset_reason & POWER_RESETREAS_VBUS_Msk;
 #endif
 	gpio_pin_configure_dt(&button0, GPIO_INPUT);
-	gpio_pin_interrupt_configure_dt(&button0, GPIO_INT_EDGE_BOTH);
 	gpio_init_callback(&button_cb_data, button_pressed, BIT(button0.pin));
 	gpio_add_callback(button0.port, &button_cb_data);
+	unsigned int key = irq_lock();
+	gpio_pin_interrupt_configure_dt(&button0, GPIO_INT_EDGE_BOTH);
 	if (!reset_vbus_reset) { // button held at init is only a deliberate hold if reset was not caused by VBUS (USB plug-in wake)
 		button_held_from_init = gpio_pin_get_dt(&button0);
 	}
+	irq_unlock(key);
 	return 0;
 }
 
@@ -314,6 +320,7 @@ static void button_thread(void)
 #endif
 	int64_t last_blink_time = 0;
 	bool led_state = false;
+	bool clear_feedback = false;
 
 	while (1)
 	{
@@ -345,11 +352,12 @@ static void button_thread(void)
 		if (press_duration)
 		{
 			// Check for long press (execute 5s function only on release)
-			if (press_duration >= 5000 && press_duration < 10000)
+			if (press_duration >= 5000 && press_duration < BUTTON_DFU_MS)
 			{
 				LOG_INF("Clear all pairings requested (5s) - triggered on release");
 				if (esb_clear() == 0) {
 					set_led(SYS_LED_PATTERN_ONESHOT_COMPLETE, SYS_LED_PRIORITY_HIGHEST);
+					clear_feedback = true;
 				} else {
 					LOG_ERR("Pairings were not cleared");
 				}
@@ -377,8 +385,12 @@ static void button_thread(void)
 		{
 			press_start_time = pressed_at;
 			set_status(SYS_STATUS_BUTTON_PRESSED, pressed_at != 0);
-			set_led(pressed_at ? SYS_LED_PATTERN_ON : SYS_LED_PATTERN_OFF,
-				SYS_LED_PRIORITY_HIGHEST);
+			/* The release must not replace the clear-pairings one-shot. */
+			if (pressed_at || !clear_feedback) {
+				set_led(pressed_at ? SYS_LED_PATTERN_ON : SYS_LED_PATTERN_OFF,
+					SYS_LED_PRIORITY_HIGHEST);
+			}
+			clear_feedback = false;
 			if (pressed_at)
 			{
 #if DFU_EXISTS
@@ -390,12 +402,13 @@ static void button_thread(void)
 			}
 		}
 
+		int64_t deadline = 0;
 		if (pressed_at && button_read())
 		{
 			int64_t hold_duration = current_time - press_start_time;
 
 			// Blink every second to confirm timing
-			if (current_time - last_blink_time >= 1000)
+			if (current_time - last_blink_time >= BUTTON_BLINK_MS)
 			{
 				led_state = !led_state;
 				if (led_state)
@@ -405,13 +418,18 @@ static void button_thread(void)
 				last_blink_time = current_time;
 				LOG_INF("Button held for %lld seconds", hold_duration / 1000);
 			}
+			deadline = last_blink_time + BUTTON_BLINK_MS;
 
 #if DFU_EXISTS
-			if (hold_duration >= 10000 && !long_press_10s_handled)
-			{
-				long_press_10s_handled = true;
-				LOG_INF("DFU mode requested (10s)");
-				sys_enter_dfu(false);
+			if (!long_press_10s_handled) {
+				int64_t dfu_deadline = press_start_time + BUTTON_DFU_MS;
+				if (current_time >= dfu_deadline) {
+					long_press_10s_handled = true;
+					LOG_INF("DFU mode requested (10s)");
+					sys_enter_dfu(false);
+				} else {
+					deadline = MIN(deadline, dfu_deadline);
+				}
 			}
 #endif
 		}
@@ -450,7 +468,18 @@ static void button_thread(void)
 			continue;
 		}
 
-		k_msleep(50); // Reduce check interval to improve responsiveness
+		if (last_release) {
+			int64_t sequence_deadline = last_release + BUTTON_SEQUENCE_MS + 1;
+			deadline = deadline ? MIN(deadline, sequence_deadline) : sequence_deadline;
+		}
+		if (!deadline) {
+			(void)k_sem_take(&button_wake_sem, K_FOREVER);
+		} else {
+			int64_t remaining = deadline - k_uptime_get();
+			if (remaining > 0) {
+				(void)k_sem_take(&button_wake_sem, K_MSEC(remaining));
+			}
+		}
 	}
 }
 #endif
