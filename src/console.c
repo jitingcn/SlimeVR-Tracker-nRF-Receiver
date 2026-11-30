@@ -1,5 +1,4 @@
 #if defined(CONFIG_RELAY)
-#include "frame_ledger.h"
 #include "connection/relay_protocol.h"
 #endif
 /*

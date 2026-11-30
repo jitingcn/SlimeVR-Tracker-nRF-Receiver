@@ -221,7 +221,16 @@ config RELAY_RAMFUNC
 
 config RELAY_FRAME_LEDGER
     bool "Relay frame ledger"
-    default n
+    depends on LOG_MODE_DEFERRED
+    help
+        Send per-frame relay events for one tracker ID to the deferred log.
+        This diagnostic can affect radio timing.
+
+config RELAY_FRAME_LEDGER_TRACKER
+    int "Tracker ID to log"
+    depends on RELAY_FRAME_LEDGER
+    range 0 15
+    default 0
 
 config RELAY_RESCUE_DIAGNOSTICS
     bool "Rescue candidate eligibility ledger"

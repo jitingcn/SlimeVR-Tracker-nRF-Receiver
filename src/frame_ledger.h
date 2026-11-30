@@ -24,11 +24,7 @@ enum ledger_event {
 #ifdef CONFIG_RELAY_FRAME_LEDGER
 void ledger_note(uint32_t session, uint32_t frame, uint8_t child,
                  uint8_t event, int16_t detail, uint8_t peer, uint8_t age);
-void ledger_command(int child);
-void ledger_command_mask(uint16_t mask);
 int ledger_child_enabled(unsigned child);
 #else
 #define ledger_note(...) ((void)0)
-static inline void ledger_command(int child) { (void)child; }
-static inline void ledger_command_mask(uint16_t mask) { (void)mask; }
 #endif
