@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise production OTA ownership with pthread leaves and controlled failures.
+"""Exercise production OTA logic with pthread leaves and modeled NVMC/USB.
 
 Modeled semaphore and join failures return immediately. They do not measure
 Zephyr wait durations, scheduling latency, or actual join behavior.
@@ -25,27 +25,53 @@ CASES = [
     'slot_abort_partial', 'slot_join_timeout', 'slot_immediate',
     'slot_verify_fifo',
 ]
+RAM_CASES = [
+    'ram_acl', 'ram_settings_ok', 'ram_settings_erase_error',
+    'ram_app_program_error', 'ram_settings_program_error',
+]
+CASES += ['mcuboot_offset', *RAM_CASES]
+
+
+def without_includes(source):
+    return re.sub(r'^#include[^\n]*\n', '', source, flags=re.M)
+
+
+def function(source, name):
+    return re.search(rf'^[^\n]*\b{name}\([^\n]*\)\n\{{\n.*?^\}}', source, re.M | re.S)[0]
+
+
+def with_nvmc_model(source):
+    # Relocate absolute flash pointers. Replace only the NVMC erase/program
+    # stores; the production loops, order, CRC and reset logic still execute.
+    source = re.sub(
+        r'(\((?:const )?volatile uint(?:8|32)_t \*\))\s*'
+        r'((?:addr|settings_addr)\b|\((?:src_addr|dst_addr) \+ offset\)|\(ctx->base \+ PAGE_SIZE\))',
+        r'\1(flash_memory + \2)', source,
+    )
+    source = source.replace('NRF_NVMC->ERASEPAGE = addr;', 'model_erase(addr);')
+    return re.sub(r'dst\[(\w+)\] = (word|(?:words|settings)\[\w+\]);',
+                  r'model_program(dst + \1, \2);', source)
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--source-root', type=Path, default=Path(__file__).resolve().parents[3])
 parser.add_argument('--case', action='append', choices=CASES)
 args = parser.parse_args()
-source = (args.source_root / 'src/receiver_ota_copy.h').read_text()
-source += (args.source_root / 'src/receiver_ota.c').read_text()
-copy_source = (args.source_root / 'src/receiver_ota_copy.c').read_text()
-source += copy_source[:copy_source.index('static __ramfunc void wait_ready(void)')]
-# Replace the unrelated board-info leaf; the fixture supplies the hardware copier.
-source = re.sub(r'^#include[^\n]*\n', '', source, flags=re.M)
-start = source.index('static void rcv_ota_send_fw_info(void)\n{')
-end = source.index('/* ── STATUS', start)
-source = source[:start] + 'static void rcv_ota_send_fw_info(void) {}\n\n' + source[end:]
-source = source.replace(
+src = args.source_root / 'src'
+copy_header = without_includes((src / 'receiver_ota_copy.h').read_text())
+receiver = without_includes((src / 'receiver_ota.c').read_text())
+receiver = receiver.replace(function(receiver, 'rcv_ota_send_fw_info'),
+                            'static void rcv_ota_send_fw_info(void) {}')
+receiver = receiver.replace(
     'static void rcv_ota_send_status(void)\n{',
     'static void rcv_ota_send_status(void)\n{\n\tif (status_entry_hook) status_entry_hook();',
 )
-fixtures = Path(__file__).with_name('fixture.c').read_text()
-prelude, tests = fixtures.split('/* PRODUCTION_SOURCE */')
+copy_source = with_nvmc_model(without_includes((src / 'receiver_ota_copy.c').read_text()))
 scenario_dir = Path(__file__).parent
+model = (scenario_dir / 'nvmc_model.inc').read_text()
+prelude, tests = (scenario_dir / 'fixture.c').read_text().replace('/* NVMC_MODEL */', model).split(
+    '/* PRODUCTION_SOURCE */'
+)
 cases_source = '\n'.join(
     (scenario_dir / filename).read_text()
     for filename in ('data_payload_cases.c', 'slot_cases.c')
@@ -53,24 +79,78 @@ cases_source = '\n'.join(
 tests = tests.replace('int main(', cases_source + '\nint main(', 1)
 tests = tests.replace('/* CRC_SETTINGS_CASES */', (scenario_dir / 'crc_settings_cases.c').read_text())
 cases = args.case or CASES
-protocol = (Path(__file__).resolve().parents[3] / 'src/esb_ota.h').read_text()
+protocol = (src / 'esb_ota.h').read_text()
 constants = '\n'.join(re.findall(r'^#define (?:OTA_|HID_OTA_)[^\n]+', protocol, re.M))
+
+
+def run_cases(root, code, cases, *, mcuboot=False, uf2=False, nrf52833=False):
+    if not cases:
+        return
+    executable = root / 'probe'
+    (root / 'probe.c').write_text(code)
+    subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
+        '-std=gnu11', '-O1', '-g', '-pthread', '-no-pie', '-Wl,--defsym,_flash_used=4096',
+        f'-DTEST_MCUBOOT={int(mcuboot)}', f'-DTEST_UF2={int(uf2)}', f'-DTEST_52833={int(nrf52833)}',
+        str(root / 'probe.c'), '-o', str(executable),
+    ], check=True)
+    for case in cases:
+        subprocess.run([str(executable), case], check=True, timeout=20)
+
+
+def writer_case(case, mcuboot, uf2, nrf52833):
+    if case in RAM_CASES:
+        return False
+    if case == 'mcuboot_offset':
+        return mcuboot
+    if case.startswith('crc_settings_'):
+        return uf2
+    if nrf52833:
+        return uf2 and case == 'acl_admission'
+    if mcuboot and case == 'slot_erase_failure':
+        return False
+    return mcuboot or case not in ('complete', 'activation_error', 'admission_complete', 'admission_error')
+
+
+def ram_probe_source():
+    ram_header = without_includes((src / 'receiver_ota_ram.h').read_text())
+    engine = without_includes((src / 'receiver_ota_ram.c').read_text())
+    ram_receiver = receiver.replace(function(receiver, 'rcv_ota_find_hid_endpoints'), '''
+static unsigned endpoint_checks;
+static bool rcv_ota_find_hid_endpoints(uint8_t *in, uint8_t *out)
+{
+    endpoint_checks++;
+    *in = 1;
+    *out = 2;
+    return true;
+}''')
+    # Keep the flash/protocol code and model only USB transport, timing and the ARM launcher.
+    engine = '\n'.join([
+        engine[:engine.index('static inline __attribute__((always_inline)) uint32_t cycles')],
+        function(engine, 'wdt_feed'),
+        function(engine, 'engine_reset'),
+        engine[engine.index('static OTA_RAM_TEXT void nvmc_wait'):engine.index('/* ── USB')],
+        '''
+static void send_status(struct engine_ctx *ctx, uint8_t code) { last_status[2] = code; }
+static void wait_in_consumed(struct engine_ctx *ctx, uint32_t timeout) {}
+static void delay_cycles(uint32_t n) {}
+''',
+        engine[engine.index('static OTA_RAM_TEXT void fail'):engine.index('static OTA_RAM_TEXT void handle_report')],
+    ])
+    common = prelude[:prelude.index('struct k_sem {')]
+    ram = (scenario_dir / 'ram_cases.inc').read_text().replace('/* NVMC_MODEL */', model)
+    return common + ram.replace('/* PRODUCTION_SOURCE */', '\n'.join([
+        constants, copy_header, ram_header, ram_receiver, with_nvmc_model(engine),
+    ]))
+
+
 with tempfile.TemporaryDirectory(prefix='receiver-ota-writer-') as directory:
     root = Path(directory)
-    (root / 'probe.c').write_text(prelude + constants + '\n' + source + tests)
-    for mcuboot, uf2 in ((0, 0), (1, 0), (0, 1)):
-        executable = root / f'probe-{mcuboot}-{uf2}'
-        subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
-            '-std=gnu11', '-O1', '-g', '-pthread', '-no-pie',
-            '-Wl,--defsym,_flash_used=4096', f'-DTEST_MCUBOOT={mcuboot}',
-            f'-DTEST_UF2={uf2}',
-            str(root / 'probe.c'), '-o', str(executable),
-        ], check=True)
-        for case in cases:
-            if case.startswith('crc_settings_') and not uf2:
-                continue
-            if mcuboot and case == 'slot_erase_failure':
-                continue
-            if not mcuboot and case in ('complete', 'activation_error', 'admission_complete', 'admission_error'):
-                continue
-            subprocess.run([str(executable), case], check=True, timeout=20)
+    writer_source = '\n'.join([prelude, constants, copy_header, receiver, copy_source, tests])
+    for mcuboot, uf2, nrf52833 in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 0, 1), (0, 1, 1)):
+        selected = [case for case in cases if writer_case(case, mcuboot, uf2, nrf52833)]
+        run_cases(root, writer_source, selected, mcuboot=mcuboot, uf2=uf2, nrf52833=nrf52833)
+    ram_cases = [case for case in cases if case in RAM_CASES]
+    if ram_cases:
+        source = ram_probe_source()
+        for nrf52833 in (0, 1):
+            run_cases(root, source, ram_cases, uf2=True, nrf52833=nrf52833)

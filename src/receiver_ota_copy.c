@@ -23,7 +23,7 @@ static __ramfunc void wait_ready(void)
 	} while (!NRF_NVMC->READY);
 }
 
-static __ramfunc void copy_page(uint32_t addr, const volatile uint32_t *src, uint32_t words)
+static __ramfunc void erase_page_for_write(uint32_t addr)
 {
 	NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Een;
 	__DSB();
@@ -32,7 +32,11 @@ static __ramfunc void copy_page(uint32_t addr, const volatile uint32_t *src, uin
 
 	NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Wen;
 	__DSB();
-	volatile uint32_t *dst = (volatile uint32_t *)addr;
+}
+
+static __ramfunc void write_words(volatile uint32_t *dst, const volatile uint32_t *src,
+				  uint32_t words)
+{
 	for (uint32_t w = 0; w < words; w++) {
 		uint32_t word = src[w];
 		if (word != UINT32_MAX) {
@@ -40,6 +44,12 @@ static __ramfunc void copy_page(uint32_t addr, const volatile uint32_t *src, uin
 			wait_ready();
 		}
 	}
+}
+
+static __ramfunc void copy_page(uint32_t addr, const volatile uint32_t *src, uint32_t words)
+{
+	erase_page_for_write(addr);
+	write_words((volatile uint32_t *)addr, src, words);
 
 	NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren;
 	__DSB();
@@ -47,7 +57,7 @@ static __ramfunc void copy_page(uint32_t addr, const volatile uint32_t *src, uin
 
 __ramfunc FUNC_NORETURN void rcv_ota_flash_copy_and_reset(
 	uint32_t src_addr, uint32_t dst_addr, uint32_t size, uint32_t settings_addr,
-	const uint32_t *settings_page)
+	const uint32_t *settings)
 {
 	__disable_irq();
 	MPU->CTRL = 0;
@@ -69,7 +79,15 @@ __ramfunc FUNC_NORETURN void rcv_ota_flash_copy_and_reset(
 	}
 
 	if (settings_addr != 0) {
-		copy_page(settings_addr, settings_page, RCV_OTA_FLASH_PAGE_SIZE / sizeof(*settings_page));
+		volatile uint32_t *dst = (volatile uint32_t *)settings_addr;
+
+		erase_page_for_write(settings_addr);
+		write_words(dst + 1, settings + 1, RCV_OTA_SETTINGS_WORDS - 1);
+		/* The bootloader may use the size and CRC as soon as bank 0 is valid. */
+		dst[0] = settings[0];
+		wait_ready();
+		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren;
+		__DSB();
 	}
 
 	SCB->AIRCR = (0x5FA << SCB_AIRCR_VECTKEY_Pos) | SCB_AIRCR_SYSRESETREQ_Msk;

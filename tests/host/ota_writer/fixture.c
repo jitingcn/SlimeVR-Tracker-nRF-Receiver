@@ -28,7 +28,13 @@ static struct { struct { uint32_t ADDR, SIZE, PERM; } ACL[8]; } acl;
 #define WDT_RR_RR_Reload 0x6e524635u
 static volatile struct { uint32_t RUNSTATUS, RREN, RR[8]; } watchdog;
 #define NRF_WDT (&watchdog)
+#if TEST_52833
+#define CONFIG_SOC_NRF52833 1
+#define FLASH_SIZE 0x80000u
+#else
 #define CONFIG_SOC_NRF52840 1
+#define FLASH_SIZE 0x100000u
+#endif
 #if TEST_MCUBOOT
 #define CONFIG_BOOTLOADER_MCUBOOT 1
 #endif
@@ -39,7 +45,7 @@ static volatile struct { uint32_t RUNSTATUS, RREN, RR[8]; } watchdog;
 #define DT_NODE_EXISTS(x) TEST_MCUBOOT
 #define DT_NODELABEL(x) 0
 #define DT_CHOSEN(x) 0
-#define PARTITION_NODE_OFFSET(x) 0x1000
+#define PARTITION_NODE_OFFSET(x) (TEST_MCUBOOT ? 0xc000 : 0x1000)
 #define PARTITION_ID(x) 0
 #define RCV_OTA_WRITER_PRIORITY 5
 #define RECEIVER_OTA_ID 0xFE
@@ -148,9 +154,16 @@ static unsigned creates, joins, join_failures;
 static pthread_mutex_t gate_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate_cond=PTHREAD_COND_INITIALIZER;
 static bool hold_write, hold_read, hold_erase, leaf_entered, release_leaf, thread_exited;
+static void writer_exited(void) {
+    pthread_mutex_lock(&gate_lock);
+    thread_exited=true;
+    pthread_cond_broadcast(&gate_cond);
+    pthread_mutex_unlock(&gate_lock);
+}
 static void *thread_entry(void *arg) {
     struct k_thread *t=arg; t->fn(NULL,NULL,NULL);
-    pthread_mutex_lock(&gate_lock); thread_exited=true; pthread_cond_broadcast(&gate_cond); pthread_mutex_unlock(&gate_lock); return NULL;
+    writer_exited();
+    return NULL;
 }
 static void k_thread_create(struct k_thread *t,void *stack,int size,void (*fn)(void *,void *,void *),void *a,void *b,void *c,int prio,int flags,int delay) {
     assert(!creates || t->joined); creates++; t->joined=false; t->fn=fn; thread_exited=false; assert(!pthread_create(&t->id,NULL,thread_entry,t));
@@ -185,13 +198,21 @@ static void release_and_wait(void) {
     while(!thread_exited) pthread_cond_wait(&gate_cond,&gate_lock);
     pthread_mutex_unlock(&gate_lock);
 }
-enum { SECONDARY_FLASH_BASE=0x80000, SECONDARY_FLASH_SIZE=0x8000 };
-static uint8_t flash_memory[0x100000];
+/* Receiver nrf528{33,40}_mcuboot.overlay layout, ending at storage_partition. */
+enum {
+    SECONDARY_FLASH_BASE=TEST_52833 ? 0x3d000 : 0x7d000,
+    SECONDARY_FLASH_SIZE=TEST_52833 ? 0x31000 : 0x71000,
+};
+static _Alignas(4) uint8_t flash_memory[FLASH_SIZE];
 static uint8_t *staging;
 static unsigned erases,writes,reads,reboots;
 static unsigned worker_erases,worker_writes,fail_erase_call,fail_write_call;
 static unsigned copies, fail_read_call;
 static int upgrade_error;
+static bool fail_flatten;
+static size_t secondary_image_offset;
+static size_t last_read_size;
+static uint32_t last_read_addr;
 static void erase_flash(uint32_t addr,size_t size) {
     assert(addr%4096==0 && size%4096==0);
     assert(addr<=sizeof(flash_memory) && size<=sizeof(flash_memory)-addr);
@@ -208,6 +229,7 @@ static int flash_erase(const struct device *d,uint32_t addr,size_t size) {
 static int flash_flatten(const struct device *d,uint32_t addr,size_t size) {
     assert(addr>=SECONDARY_FLASH_BASE && addr<=SECONDARY_FLASH_BASE+SECONDARY_FLASH_SIZE);
     assert(size<=SECONDARY_FLASH_SIZE-(addr-SECONDARY_FLASH_BASE));
+    if (fail_flatten) return -EIO;
     erase_flash(addr,size);
     return 0;
 }
@@ -237,6 +259,8 @@ static void wait_writes(unsigned count) {
 static int flash_read(const struct device *d,uint32_t addr,void *p,size_t size) {
     pause_leaf(hold_read);
     reads++;
+    last_read_addr=addr;
+    last_read_size=size;
     if (reads==fail_read_call) return -EIO;
     assert(addr<=sizeof(flash_memory) && size<=sizeof(flash_memory)-addr);
     memcpy(p,flash_memory+addr,size);
@@ -245,13 +269,15 @@ static int flash_read(const struct device *d,uint32_t addr,void *p,size_t size) 
 struct flash_area { uint32_t fa_off,fa_size; } secondary_area={SECONDARY_FLASH_BASE,SECONDARY_FLASH_SIZE};
 static int flash_area_open(int id,const struct flash_area **a) { *a=&secondary_area; return 0; }
 static void flash_area_close(const struct flash_area *a) {}
-static size_t boot_get_image_start_offset(int id) { return 0; }
-static ssize_t boot_get_area_trailer_status_offset(int id) { return SECONDARY_FLASH_SIZE; }
+static size_t boot_get_image_start_offset(int id) { return secondary_image_offset; }
+static ssize_t boot_get_area_trailer_status_offset(int id) { return SECONDARY_FLASH_SIZE-32; }
 static bool boot_is_img_confirmed(void) { return true; }
 #define BOOT_UPGRADE_TEST 0
 #define SYS_REBOOT_COLD 0
 static int boot_request_upgrade(int mode) { return upgrade_error; }
 static void sys_reboot(int type) { reboots++; }
+
+/* NVMC_MODEL */
 
 /* PRODUCTION_SOURCE */
 
@@ -263,16 +289,10 @@ static void wait_slot_free(unsigned slot) {
 }
 static void wait_writer_idle(void) { wait_msgq_idle(&page_write_msgq); }
 
-void rcv_ota_flash_copy_and_reset(uint32_t src_addr, uint32_t dst_addr, uint32_t size,
-                                  uint32_t settings_addr, const uint32_t *settings_page) {
-#if TEST_UF2
-    assert(settings_addr==RCV_OTA_BOOTLOADER_SETTINGS_ADDR);
-    assert(settings_page==page_write_reqs[0].words);
-    memcpy(flash_memory+settings_addr,settings_page,RCV_OTA_FLASH_PAGE_SIZE);
+static void model_reset(void) {
     copies++;
-#else
-    assert(!"hardware RAM copier is outside this probe");
-#endif
+    writer_exited();
+    pthread_exit(NULL);
 }
 static void command(uint8_t type) { uint8_t p[2]={type,RECEIVER_OTA_ID}; receiver_ota_process_hid(p,sizeof(p)); }
 static void begin_with_crc(uint32_t size,uint32_t crc) {
@@ -460,6 +480,7 @@ static void acl_admission(void) {
         {RCV_OTA_FLASH_BASE+page,ACL_ACL_PERM_WRITE_Msk,!TEST_MCUBOOT},
         {RCV_OTA_FLASH_END-page,ACL_ACL_PERM_READ_Msk,!TEST_MCUBOOT},
         {RCV_OTA_BOOTLOADER_SETTINGS_ADDR,ACL_ACL_PERM_WRITE_Msk,TEST_UF2},
+        {RCV_OTA_BOOTLOADER_SETTINGS_ADDR,ACL_ACL_PERM_READ_Msk,TEST_UF2},
         {RCV_OTA_FLASH_BASE+2*page,ACL_ACL_PERM_WRITE_Msk,false},
         {RCV_OTA_FLASH_BASE,0,false},
     };
@@ -476,6 +497,44 @@ static void acl_admission(void) {
         }
         command(HID_OTA_ABORT);
     }
+}
+
+static void mcuboot_offset(void) {
+    const uint32_t image_size=521;
+    const uint32_t slot_end=SECONDARY_FLASH_BASE+SECONDARY_FLASH_SIZE;
+    uint8_t image[521];
+    for (uint32_t i=0; i<image_size; i++) image[i]=data_image_byte(i);
+    uint32_t crc=crc32_ieee_update(0,image,sizeof(image));
+    memset(flash_memory+SECONDARY_FLASH_BASE-4096,0x12,4096);
+    memset(flash_memory+SECONDARY_FLASH_BASE,0x34,SECONDARY_FLASH_SIZE);
+    memset(flash_memory+slot_end,0x56,4096);
+    secondary_image_offset=4096;
+
+    begin(SECONDARY_FLASH_SIZE-32-secondary_image_offset+1);
+    assert(last_status[2]==OTA_STATUS_SIZE_ERROR && !creates && !erases);
+    fail_flatten=true;
+    begin_with_crc(image_size,crc);
+    assert(last_status[2]==OTA_STATUS_FLASH_ERROR && !creates && !erases);
+    fail_flatten=false;
+    begin_with_crc(image_size,crc);
+    assert(last_status[2]==OTA_STATUS_READY && creates==1 && erases==1);
+    assert(rcv_ota.staging_base==SECONDARY_FLASH_BASE+4096);
+    for (uint32_t i=SECONDARY_FLASH_BASE; i<slot_end; i++) assert(flash_memory[i]==0xff);
+
+    for (uint16_t seq=0; seq*60<image_size; seq++) {
+        size_t length=MIN(60,image_size-seq*60);
+        data_report(seq,length,length);
+    }
+    command(HID_OTA_VERIFY);
+    wait_writer_idle();
+    assert(last_status[2]==OTA_STATUS_VERIFY_OK && writes==1 && erases==1);
+    assert(!memcmp(staging,image,sizeof(image)));
+    for (uint32_t i=0; i<4096; i++) {
+        assert(flash_memory[SECONDARY_FLASH_BASE-4096+i]==0x12);
+        assert(flash_memory[SECONDARY_FLASH_BASE+i]==0xff);
+        assert(flash_memory[slot_end+i]==0x56);
+    }
+    command(HID_OTA_ABORT);
 }
 /* CRC_SETTINGS_CASES */
 int main(int argc,char **argv) {
@@ -498,6 +557,7 @@ int main(int argc,char **argv) {
     else if(!strcmp(argv[1],"activation_eligibility")) activation_eligibility();
     else if(!strcmp(argv[1],"raw_stop_admission")) raw_stop_admission();
     else if(!strcmp(argv[1],"acl_admission")) acl_admission();
+    else if(!strcmp(argv[1],"mcuboot_offset")) mcuboot_offset();
     else if(!strcmp(argv[1],"wdt_reload")) {
         watchdog.RREN=(1u<<1)|(1u<<7);
         feed_watchdog();
@@ -511,5 +571,5 @@ int main(int argc,char **argv) {
     else if(!strcmp(argv[1],"data_payload")) data_payload_cases();
     else if(!strcmp(argv[1],"abort")) { command(HID_OTA_ABORT); assert(joins==0); begin(256); command(HID_OTA_ABORT); assert(joins==1 && rcv_ota.state==RCV_OTA_IDLE); begin(512); command(HID_OTA_ABORT); assert(joins==2 && creates==2); }
     else abort();
-    printf("PASS %s mcuboot=%d\n",argv[1],TEST_MCUBOOT);
+    printf("PASS %s mcuboot=%d nrf52833=%d\n",argv[1],TEST_MCUBOOT,TEST_52833);
 }

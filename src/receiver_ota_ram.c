@@ -21,6 +21,7 @@
  * transfer or activation leaves the receiver in UF2 mode.
  */
 #include "receiver_ota_ram.h"
+#include "receiver_ota_copy.h"
 #include "esb_ota.h"
 #include "receiver_ota.h"
 
@@ -28,7 +29,7 @@
 #include <zephyr/toolchain.h>
 #include <nrfx.h>
 
-#define PAGE_SIZE             4096u
+#define PAGE_SIZE             RCV_OTA_FLASH_PAGE_SIZE
 #define PAGE_MASK             (PAGE_SIZE - 1u)
 #define PAGE_WORDS            (PAGE_SIZE / 4u)
 #define REPORT_SIZE           64u
@@ -36,8 +37,6 @@
 #define MIN_IMAGE_SIZE        0x20u       /* Minimum vector table size (8 words) */
 #define MCUBOOT_IMAGE_MAGIC   0x96F3B83Du
 #define UF2_RECOVERY_MAGIC    0x57u       /* Adafruit UF2 bootloader DFU magic */
-#define BL_BANK_VALID_APP     0x0001u     /* Adafruit bootloader settings: bank_0 */
-#define BL_BANK_INVALID_APP   0x00FFu     /* Adafruit bootloader settings: invalid bank */
 #define CYCLES_PER_MS         64000u      /* nRF52 HCLK (64 MHz) */
 #define MS(x)                 ((uint32_t)(x) * CYCLES_PER_MS)
 #define IDLE_TIMEOUT          MS(15000)
@@ -166,17 +165,15 @@ static OTA_RAM_TEXT bool nvmc_erase(struct engine_ctx *ctx, uint32_t addr)
 }
 
 static OTA_RAM_TEXT bool nvmc_program(struct engine_ctx *ctx, uint32_t addr,
-				      const uint8_t *src)
+				      const uint32_t *words, uint32_t count)
 {
-	const uint32_t *words = (const uint32_t *)src;
 	volatile uint32_t *dst = (volatile uint32_t *)addr;
 
 	NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Wen;
 	__DSB();
 	nvmc_wait();
-	/* Descending, so word 0 lands last: the settings bank marker becomes
-	 * valid only after the size, and page 0's vector table after its body. */
-	for (uint32_t i = PAGE_WORDS; i-- > 0u;) {
+	/* Write page 0's vector table after its body. */
+	for (uint32_t i = count; i-- > 0u;) {
 		if (words[i] != 0xFFFFFFFFu) {
 			dst[i] = words[i];
 			__DSB();
@@ -189,7 +186,7 @@ static OTA_RAM_TEXT bool nvmc_program(struct engine_ctx *ctx, uint32_t addr,
 	nvmc_wait();
 	ctx->flash_touched = 1u;
 
-	for (uint32_t i = 0; i < PAGE_WORDS; i++) {
+	for (uint32_t i = 0; i < count; i++) {
 		if (dst[i] != words[i]) {
 			return false;
 		}
@@ -205,7 +202,7 @@ static OTA_RAM_TEXT bool flash_erase(struct engine_ctx *ctx, uint32_t addr)
 static OTA_RAM_TEXT bool flash_program_page(struct engine_ctx *ctx, uint32_t addr,
 					    const uint8_t *src)
 {
-	return in_app(ctx, addr) && nvmc_program(ctx, addr, src);
+	return in_app(ctx, addr) && nvmc_program(ctx, addr, (const uint32_t *)src, PAGE_WORDS);
 }
 
 /* ── USB (bare USBD, endpoints already configured by Zephyr) ─────── */
@@ -401,27 +398,25 @@ static OTA_RAM_TEXT uint8_t validate_page0(const struct engine_ctx *ctx)
 	return 0u;
 }
 
-/*
- * Rewrite bank 0 of the bootloader settings page, keeping the rest of the
- * page. With valid=false bank 0 is marked invalid, so the bootloader stays in
- * UF2 mode whatever state page 0 is in. With valid=true it gets the new
- * image's CRC16 and size.
- */
+/* Keep the DFU record's SD/BL fields while replacing the application metadata. */
 static OTA_RAM_TEXT bool write_settings(struct engine_ctx *ctx, bool valid)
 {
 	const uint32_t addr = ctx->settings_addr;
 	const volatile uint32_t *cur = (const volatile uint32_t *)addr;
-	volatile uint32_t *buf = (volatile uint32_t *)ctx->page; /* no memcpy call */
-	uint16_t crc = crc16_image(ctx, ctx->image_size);
+	uint32_t *buf = (uint32_t *)ctx->page;
 
-	for (uint32_t i = 0; i < PAGE_WORDS; i++) {
+	for (uint32_t i = 0; i < RCV_OTA_SETTINGS_WORDS; i++) {
 		buf[i] = cur[i];
 	}
-	buf[0] = (valid ? BL_BANK_VALID_APP : BL_BANK_INVALID_APP) |
-		 ((uint32_t)crc << 16);                         /* bank_0, bank_0_crc */
-	buf[1] = (buf[1] & 0xFFFF0000u) | BL_BANK_INVALID_APP;  /* bank_1, padding */
-	buf[2] = ctx->image_size;                                /* bank_0_size */
-	return nvmc_erase(ctx, addr) && nvmc_program(ctx, addr, ctx->page);
+	buf[0] = valid ? RCV_OTA_BANK_VALID_APP | ((uint32_t)crc16_image(ctx, ctx->image_size) << 16)
+		       : 0xFFFF0000u | RCV_OTA_BANK_INVALID_APP;
+	buf[1] = (buf[1] & 0xFFFF0000u) | RCV_OTA_BANK_INVALID_APP;
+	buf[2] = ctx->image_size;
+
+	/* Verify the record body before making the bank marker visible. */
+	return nvmc_erase(ctx, addr) &&
+	       nvmc_program(ctx, addr + sizeof(*buf), buf + 1, RCV_OTA_SETTINGS_WORDS - 1) &&
+	       nvmc_program(ctx, addr, buf, 1);
 }
 
 /* Called when page `index` is complete (or the image ends inside it). */

@@ -9,10 +9,10 @@ static bool crc_settings_case(const char *name) {
 #if TEST_UF2
     bool mismatch=!strcmp(name,"crc_settings_mismatch");
     bool settings_error=!strcmp(name,"crc_settings_read_error");
+    assert(MODEL_SETTINGS_ADDR==RCV_OTA_BOOTLOADER_SETTINGS_ADDR);
     uint8_t *settings=flash_memory+RCV_OTA_BOOTLOADER_SETTINGS_ADDR;
-    uint8_t original[RCV_OTA_FLASH_PAGE_SIZE];
-    for(size_t i=0;i<sizeof(original);i++) original[i]=(uint8_t)(i%251);
-    memcpy(settings,original,sizeof(original));
+    seed_settings();
+    memset(flash_memory+RCV_OTA_FLASH_BASE,0x42,RCV_OTA_FLASH_PAGE_SIZE);
     begin_with_crc(521,mismatch?0xdcb55bd0:0xdcb55bd1);
     assert(rcv_ota.state==RCV_OTA_READY);
     uint8_t image[521];
@@ -39,7 +39,7 @@ static bool crc_settings_case(const char *name) {
         assert(last_status[2]==status);
         assert(command_puts[WRITER_CMD_ACTIVATE]==0 && copies==0 && reboots==0);
         assert(prepared_app_crc16==0xa5a5);
-        assert(!memcmp(settings,original,sizeof(original)));
+        assert(!memcmp(settings,initial_settings,sizeof(initial_settings)) && !settings_writes);
     } else {
         assert(last_status[2]==OTA_STATUS_VERIFY_OK);
         assert(prepared_app_crc16==0x8944);
@@ -47,17 +47,19 @@ static bool crc_settings_case(const char *name) {
         command(HID_OTA_ACTIVATE);
         wait_for_exit();
         assert(reads==4 && reboots==0);
+        assert(last_read_addr==RCV_OTA_BOOTLOADER_SETTINGS_ADDR && last_read_size==28);
         if(settings_error) {
             assert(rcv_ota.state==RCV_OTA_ERROR && last_status[2]==OTA_STATUS_FLASH_ERROR);
-            assert(copies==0);
+            assert(!copies && !settings_erases && !settings_writes);
+            assert(flash_memory[RCV_OTA_FLASH_BASE]==0x42);
+            assert(!memcmp(settings,initial_settings,sizeof(initial_settings)));
         } else {
             assert(copies==1);
-            sys_put_le32(0x89440001,original); /* bank 0 + app CRC */
-            original[4]=0xff;
-            original[5]=0;
-            sys_put_le32(521,original+8); /* bank 0 size */
+            assert_settings(0x89440001,521);
+            assert_settings_marker_last(1);
+            assert(!memcmp(flash_memory+RCV_OTA_FLASH_BASE,image,sizeof(image)));
+            assert(flash_memory[RCV_OTA_FLASH_BASE+sizeof(image)]==0xff);
         }
-        assert(!memcmp(settings,original,sizeof(original)));
     }
     command(HID_OTA_ABORT);
     assert(rcv_ota_writer_thread.joined);

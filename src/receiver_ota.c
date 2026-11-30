@@ -142,9 +142,6 @@ static bool writer_created;
 
 #if !CONFIG_RECEIVER_OTA_RAM_ENGINE && RCV_OTA_NEEDS_BL_SETTINGS
 
-#define BANK_VALID_APP      0x01
-#define BANK_INVALID_APP    0xFF
-
 static uint16_t prepared_app_crc16;
 #endif
 
@@ -600,7 +597,8 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	uint32_t target_flash_base = RCV_OTA_USE_MCUBOOT ? 0 :
 		(flash_base != 0 ? flash_base : RCV_OTA_FLASH_BASE);
 #if RCV_OTA_USE_MCUBOOT
-	uint32_t staging_base = secondary->fa_off + image_offset;
+	uint32_t secondary_base = secondary->fa_off;
+	uint32_t staging_base = secondary_base + image_offset;
 	uint32_t secondary_size = secondary->fa_size;
 	flash_area_close(secondary);
 #else
@@ -655,7 +653,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 #endif
 
 #if RCV_OTA_USE_MCUBOOT
-	int erase_err = flash_flatten(flash_dev, staging_base, secondary_size);
+	int erase_err = flash_flatten(flash_dev, secondary_base, secondary_size);
 	if (erase_err) {
 		LOG_ERR("RCV OTA: failed to erase MCUboot secondary slot: %d", erase_err);
 		rcv_ota.state = RCV_OTA_ERROR;
@@ -1057,9 +1055,9 @@ static void rcv_ota_do_activate(void)
 {
 #if RCV_OTA_NEEDS_BL_SETTINGS
 	/* VERIFY drains all queued DATA writes before this slot is reused. */
-	uint32_t *settings_page = page_write_reqs[0].words;
+	uint32_t *settings = page_write_reqs[0].words;
 	int err = flash_read(flash_dev, RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
-			     settings_page, RCV_OTA_FLASH_PAGE_SIZE);
+			     settings, RCV_OTA_SETTINGS_WORDS * sizeof(*settings));
 	if (err) {
 		LOG_ERR("RCV OTA: failed to read bootloader settings page: %d", err);
 		rcv_ota.state = RCV_OTA_ERROR;
@@ -1068,9 +1066,9 @@ static void rcv_ota_do_activate(void)
 		return;
 	}
 
-	settings_page[0] = BANK_VALID_APP | ((uint32_t)prepared_app_crc16 << 16);
-	settings_page[1] = (settings_page[1] & 0xFFFF0000u) | BANK_INVALID_APP;
-	settings_page[2] = rcv_ota.image_size;
+	settings[0] = RCV_OTA_BANK_VALID_APP | ((uint32_t)prepared_app_crc16 << 16);
+	settings[1] = (settings[1] & 0xFFFF0000u) | RCV_OTA_BANK_INVALID_APP;
+	settings[2] = rcv_ota.image_size;
 #endif
 
 	LOG_WRN("RCV OTA: activating new firmware...");
@@ -1098,7 +1096,7 @@ static void rcv_ota_do_activate(void)
 #if RCV_OTA_NEEDS_BL_SETTINGS
 	rcv_ota_flash_copy_and_reset(rcv_ota.staging_base, rcv_ota.target_flash_base,
 				     rcv_ota.image_size, RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
-				     settings_page);
+				     settings);
 #else
 	rcv_ota_flash_copy_and_reset(rcv_ota.staging_base, rcv_ota.target_flash_base,
 				     rcv_ota.image_size, 0, NULL);
@@ -1259,7 +1257,10 @@ static void rcv_ota_enter_ram_engine(uint32_t image_size, uint32_t image_crc32,
 		rcv_ota_refuse(OTA_STATUS_SIZE_ERROR);
 		return;
 	}
-	if (rcv_ota_range_acl_protected(RCV_OTA_FLASH_BASE, aligned_size, ACL_ACL_PERM_WRITE_Msk)) {
+	if (rcv_ota_range_acl_protected(RCV_OTA_FLASH_BASE, aligned_size, ACL_ACL_PERM_WRITE_Msk) ||
+	    rcv_ota_range_acl_protected(RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
+					RCV_OTA_FLASH_PAGE_SIZE,
+					ACL_ACL_PERM_READ_Msk | ACL_ACL_PERM_WRITE_Msk)) {
 		rcv_ota_refuse(OTA_STATUS_FLASH_ERROR);
 		return;
 	}
