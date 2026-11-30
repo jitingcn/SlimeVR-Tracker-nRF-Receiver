@@ -62,6 +62,8 @@ tdma_loss_recover_streak_ticks tdma_loss_probe_streak_ticks tdma_loss_pool_recei
 tdma_loss_pool_gaps tdma_loss_pool_ticks auto_loss_reset_epoch decision_ready_mask
 decision_fence_mask tdma_rx_discontinuity_pending relay_query_protected_mask
 relay_query_recovery_started_ms relay_query_recovering relay_query_suspending'''.split()
+pairing_state = '''pairing_start_time pairing_target_count pairing_initial_count
+pairing_target_reached_time pairing_new_devices_blocked'''.split()
 
 
 def declaration(name):
@@ -77,7 +79,7 @@ def function(name):
 
 
 constants = '\n'.join(re.findall(
-    r'^#define (?:PING_TIMEOUT_MS|REMOTE_COMMAND_ACTIVE_SCAN_MS|ESB_REMOTE_CMD_RETAIN_BIT|TDMA_SHADOW_\w+|TDMA_MEMBERSHIP_COHORT_MS|RX_PHASE_BUCKETS|RX_RSSI_BUCKETS)\b[^\n]*', live, re.M))
+    r'^#define (?:PAIRING_(?:TIMEOUT_SECONDS|EXIT_DELAY_MS)|PING_TIMEOUT_MS|REMOTE_COMMAND_ACTIVE_SCAN_MS|ESB_REMOTE_CMD_RETAIN_BIT|TDMA_SHADOW_\w+|TDMA_MEMBERSHIP_COHORT_MS|RX_PHASE_BUCKETS|RX_RSSI_BUCKETS)\b[^\n]*', live, re.M))
 protocol = (ROOT / 'src/connection/esb.h').read_text()
 constants += '\n' + '\n'.join(re.findall(
     r'^#define ESB_(?:PONG_FLAG_\w+|PING_FLAG_WOM_(?:RESULT|ERROR)|WOM_\w+|METADATA_MASK_VALID|REMOTE_CMD_TOKEN_MAX)\b[^\n]*',
@@ -87,7 +89,7 @@ declarations = constants + '\n' + '\n'.join(
     for kind, name in [('struct', 'packet_stats'), ('struct', 'tracker_slot'),
                        ('enum', 'tdma_shadow_evidence')])
 declarations += '\n' + '\n'.join(declaration(name) for name in
-    ['tracker_slots'] + atomic_arrays + slot_masks + scalars)
+    ['tracker_slots'] + atomic_arrays + slot_masks + scalars + pairing_state)
 declarations += '\n#if defined(CONFIG_TDMA_DIAGNOSTICS)\n'
 declarations += extract_block(live, r'^struct tdma_stats\s*\{', semicolon=True)
 declarations += '\n' + extract_block(live, r'^struct tracker_diag\s*\{', semicolon=True)
@@ -117,9 +119,10 @@ if re.search(r'^(?:void|bool) esb_send_remote_command_arg_tx\(', source, re.M):
     names.append('esb_send_remote_command_arg_tx')
 names.append('esb_send_remote_command_arg')
 if 'slots' in cases or 'pairing' in cases:
-    names += ['tracker_slot_reset', 'esb_add_pair']
+    names += ['tracker_slot_reset', 'tracker_add_pair_locked', 'esb_add_pair',
+              'reset_pairing_locked', 'stop_pairing_locked', 'esb_clear']
 if 'slots' in cases:
-    names += ['esb_pop_pair', 'esb_clear',
+    names += ['esb_pop_pair',
               'tdma_loss_reset_windows', 'tdma_sync_stats_reset', 'esb_rx_discontinuity',
               'esb_reset_all_stats',
               'esb_send_remote_wom_command', 'remote_wom_receive',
@@ -128,7 +131,8 @@ if 'pairing' in cases:
     # Older comparison sources may not have the warning helper.
     if re.search(r'^static void warn_pairing_storage_full\(', source, re.M):
         names.append('warn_pairing_storage_full')
-    names += ['esb_parse_pair', 'process_pairing_queue']
+    names += ['esb_parse_pair', 'esb_start_pairing_with_count', 'esb_start_pairing',
+              'process_pairing_queue', 'esb_finish_pair']
 functions = []
 for name in names:
     body = function(name)
@@ -211,7 +215,9 @@ with tempfile.TemporaryDirectory(prefix='receiver-state-') as directory:
     probe = temporary / 'probe.c'
     probe.write_text(fixture)
     executable = temporary / 'probe'
-    flags = [] if 'slots' in cases else ['-DSTATE_ONLY_LEGACY']
+    flags = ['-DCONFIG_PAIRING_TIMEOUT=300']
+    if 'slots' not in cases:
+        flags.append('-DSTATE_ONLY_LEGACY')
     if 'pairing' in cases:
         flags.append('-DTEST_PAIRING')
     for diagnostics in (False, True):

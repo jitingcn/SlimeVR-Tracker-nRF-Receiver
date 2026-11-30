@@ -101,11 +101,7 @@ void rcv_cmd_set_async_ack(rcv_cmd_async_ack_fn fn)
 
 uint8_t rcv_cmd_pair(uint8_t count)
 {
-	if (count == 0) {
-		esb_start_pairing();
-	} else {
-		esb_start_pairing_with_count(count);
-	}
+	esb_start_pairing_with_count(count);
 	return RCV_HID_ST_OK;
 }
 

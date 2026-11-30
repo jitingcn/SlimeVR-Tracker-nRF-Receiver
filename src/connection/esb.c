@@ -5389,58 +5389,58 @@ static void tracker_slot_reset(uint8_t id)
 	tracker_events_pairing_invalidate(BIT(id));
 }
 
+/* Caller holds tracker_store_lock; addr is already validated. */
+static int tracker_add_pair_locked(uint64_t addr)
+{
+	if (!tracker_store_ready) {
+		return -EIO;
+	}
+	for (int i = 0; i < stored_trackers; i++) {
+		if (stored_tracker_addr[i] == addr) {
+			return i;
+		}
+	}
+
+	if (stored_trackers >= MAX_TRACKERS) {
+		return -ENOSPC;
+	}
+	uint8_t assigned_id = stored_trackers;
+	uint64_t addresses[MAX_TRACKERS];
+	memcpy(addresses, stored_tracker_addr, sizeof(addresses));
+	addresses[assigned_id] = addr;
+	int err = tracker_roster_save(assigned_id + 1, addresses);
+	if (err) {
+		LOG_ERR("Pairing not saved: %d", err);
+		return err;
+	}
+	unsigned int key = irq_lock();
+	tracker_slot_reset(assigned_id);
+	stored_tracker_addr[assigned_id] = addr;
+	__asm__ volatile("" ::: "memory"); // compiler barrier
+	stored_trackers = assigned_id + 1;
+	irq_unlock(key);
+	tracker_events_pairing_cleanup();
+	LOG_INF("Added device on id %d with address %012llX", assigned_id, addr);
+	return assigned_id;
+}
+
 int esb_add_pair(uint64_t addr, bool checksum)
 {
 	if (!tracker_roster_address_valid(addr)) {
 		return -EINVAL;
 	}
 
-	bool new_entry = false;
-	int assigned_id = -1;
-
 	k_mutex_lock(&tracker_store_lock, K_FOREVER);
-	if (!tracker_store_ready) {
-		k_mutex_unlock(&tracker_store_lock);
-		return -EIO;
-	}
-	for (int i = 0; i < stored_trackers; i++) {
-		if (stored_tracker_addr[i] == addr) {
-			assigned_id = i;
-			break;
-		}
-	}
-
-	if (assigned_id < 0) {
-		if (stored_trackers >= MAX_TRACKERS) {
-			k_mutex_unlock(&tracker_store_lock);
-			LOG_WRN("Tracker storage full, cannot add %012llX", addr);
-			return -ENOSPC;
-		}
-		assigned_id = stored_trackers;
-		uint64_t addresses[MAX_TRACKERS];
-		memcpy(addresses, stored_tracker_addr, sizeof(addresses));
-		addresses[assigned_id] = addr;
-		int err = tracker_roster_save(assigned_id + 1, addresses);
-		if (err) {
-			k_mutex_unlock(&tracker_store_lock);
-			LOG_ERR("Pairing not saved: %d", err);
-			return err;
-		}
-		unsigned int key = irq_lock();
-		tracker_slot_reset(assigned_id);
-		stored_tracker_addr[assigned_id] = addr;
-		__asm__ volatile("" ::: "memory"); // compiler barrier
-		stored_trackers = assigned_id + 1;
-		irq_unlock(key);
-		tracker_events_pairing_cleanup();
-		new_entry = true;
-	}
-
+	uint8_t previous_count = stored_trackers;
+	int assigned_id = tracker_add_pair_locked(addr);
 	k_mutex_unlock(&tracker_store_lock);
-
-	if (new_entry) {
-		LOG_INF("Added device on id %d with address %012llX", assigned_id, addr);
-	} else {
+	if (assigned_id == -ENOSPC) {
+		LOG_WRN("Tracker storage full, cannot add %012llX", addr);
+	}
+	if (assigned_id < 0) {
+		return assigned_id;
+	}
+	if (assigned_id < previous_count) {
 		LOG_INF("Device already stored with id %d", assigned_id);
 	}
 
@@ -5523,6 +5523,7 @@ static void warn_pairing_storage_full(uint64_t addr, uint8_t count)
 	}
 }
 
+/* Caller holds tracker_store_lock through validation and persistence. */
 static bool esb_parse_pair(const uint8_t packet[8])
 {
 	uint64_t raw_addr = 0;
@@ -5533,106 +5534,108 @@ static bool esb_parse_pair(const uint8_t packet[8])
 		checksum = 8;
 	}
 
-	uint16_t send_tracker_id = 0;
-	uint8_t tracker_count_snapshot = 0;
-
-	k_mutex_lock(&tracker_store_lock, K_FOREVER);
-	tracker_count_snapshot = stored_trackers;
-	send_tracker_id = tracker_count_snapshot; // default to next available ID
-	for (uint8_t i = 0; i < tracker_count_snapshot; i++) {
-		if (found_addr != 0 && stored_tracker_addr[i] == found_addr) {
-			send_tracker_id = i;
-			break;
-		}
-	}
-	k_mutex_unlock(&tracker_store_lock);
-
-	bool checksum_valid = (checksum == packet[0]);
-	bool has_capacity = tracker_count_snapshot < MAX_TRACKERS;
-	if (checksum_valid && tracker_roster_address_valid(found_addr)
-	    && send_tracker_id == tracker_count_snapshot && !has_capacity) {
-		warn_pairing_storage_full(found_addr, tracker_count_snapshot);
+	if (checksum != packet[0] || !tracker_roster_address_valid(found_addr)) {
 		return false;
 	}
-	bool is_new_device = checksum_valid && found_addr != 0 && send_tracker_id == tracker_count_snapshot && has_capacity;
-	bool ack_valid = false;
-
-	if (is_new_device) {
-		int assigned_id = esb_add_pair(found_addr, false);
-		if (assigned_id == -ENOSPC) {
-			LOG_WRN("Maximum tracker slots reached, cannot pair %012llX", found_addr);
-			return false;
-		}
-		if (assigned_id < 0) {
-			LOG_ERR("Failed to store tracker address %012llX: %d", found_addr, assigned_id);
-			return false;
-		}
-		send_tracker_id = (uint16_t)assigned_id;
+	uint8_t previous_count = stored_trackers;
+	int assigned_id = tracker_add_pair_locked(found_addr);
+	if (assigned_id == -ENOSPC) {
+		warn_pairing_storage_full(found_addr, previous_count);
+		return false;
+	}
+	if (assigned_id < 0) {
+		LOG_ERR("Failed to store tracker address %012llX: %d", found_addr, assigned_id);
+		return false;
+	}
+	if (assigned_id == previous_count) {
 		set_led(SYS_LED_PATTERN_ONESHOT_PROGRESS, SYS_LED_PRIORITY_HIGHEST);
 	}
-
-	ack_valid = checksum_valid && send_tracker_id < MAX_TRACKERS;
-
-	return ack_valid;
+	return true;
 }
 
-void esb_start_pairing(void)
-{
-	LOG_INF("Pairing mode enabled (unified)");
-	esb_pairing = true;
-	esb_auto_loss_invalidate();
-	pairing_start_time = k_uptime_get();
-	pairing_target_count = 0; // No limit
-	pairing_initial_count = stored_trackers;
-	k_msgq_purge(&esb_pairing_msgq);
-	set_led(SYS_LED_PATTERN_SHORT, SYS_LED_PRIORITY_CONNECTION);
-}
-
-void esb_start_pairing_with_count(uint8_t target_count)
-{
-	LOG_INF("Pairing mode enabled (unified), target count: %u", target_count);
-	esb_pairing = true;
-	esb_auto_loss_invalidate();
-	pairing_start_time = k_uptime_get();
-	pairing_target_count = target_count;
-	pairing_initial_count = stored_trackers;
-	k_msgq_purge(&esb_pairing_msgq);
-	set_led(SYS_LED_PATTERN_SHORT, SYS_LED_PRIORITY_CONNECTION);
-}
-
-// Process new device pairing requests from the queue (called from esb_thread, non-blocking)
-static void process_pairing_queue(void)
-{
-	struct pairing_event evt;
-	while (k_msgq_get(&esb_pairing_msgq, &evt, K_NO_WAIT) == 0) {
-		if (evt.packet[1] != 0) {
-			continue; // Only process step 0 (pairing request)
-		}
-
-		bool ack_ready = esb_parse_pair(evt.packet);
-		if (!ack_ready) {
-			LOG_DBG("Pairing request invalid, not queueing response");
-			continue;
-		}
-
-		// Device is now registered — ack_handler will respond on the
-		// next pairing step 1 via esb_find_tracker() lookup.
-		LOG_INF("New device registered, ack_handler will respond on next step 1");
-		set_led(SYS_LED_PATTERN_ONESHOT_PROGRESS, SYS_LED_PRIORITY_HIGHEST);
-	}
-}
-
-void esb_finish_pair(void)
+static void reset_pairing_locked(void)
 {
 	esb_pairing = false;
+	k_msgq_purge(&esb_pairing_msgq);
 	pairing_start_time = 0;
 	pairing_target_count = 0;
 	pairing_initial_count = 0;
 	pairing_target_reached_time = 0;
 	atomic_set(&pairing_new_devices_blocked, 0);
-	k_msgq_purge(&esb_pairing_msgq);
-	set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_CONNECTION);
-	LOG_INF("Pairing mode disabled");
+}
+
+static void stop_pairing_locked(void)
+{
+	bool was_pairing = esb_pairing;
+	reset_pairing_locked();
+	if (was_pairing) {
+		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_CONNECTION);
+		LOG_INF("Pairing mode disabled");
+	}
+}
+
+void esb_start_pairing_with_count(uint8_t target_count)
+{
+	k_mutex_lock(&tracker_store_lock, K_FOREVER);
+	reset_pairing_locked();
+	pairing_start_time = k_uptime_get();
+	pairing_target_count = target_count;
+	pairing_initial_count = stored_trackers;
+	unsigned int key = irq_lock();
+	esb_pairing = true;
+	esb_auto_loss_invalidate();
+	irq_unlock(key);
+	set_led(SYS_LED_PATTERN_SHORT, SYS_LED_PRIORITY_CONNECTION);
+	k_mutex_unlock(&tracker_store_lock);
+	LOG_INF("Pairing mode enabled, target count: %u", target_count);
+}
+
+void esb_start_pairing(void)
+{
+	esb_start_pairing_with_count(0);
+}
+
+static void process_pairing_queue(void)
+{
+	k_mutex_lock(&tracker_store_lock, K_FOREVER);
+	int64_t now = k_uptime_get();
+	if (esb_pairing && PAIRING_TIMEOUT_SECONDS > 0 &&
+	    now - pairing_start_time >= PAIRING_TIMEOUT_SECONDS * 1000LL) {
+		LOG_INF("Pairing mode timeout (%d seconds), auto-exiting", PAIRING_TIMEOUT_SECONDS);
+		stop_pairing_locked();
+	}
+	while (esb_pairing) {
+		if (atomic_get(&pairing_new_devices_blocked)) {
+			if (now - pairing_target_reached_time >= PAIRING_EXIT_DELAY_MS) {
+				stop_pairing_locked();
+			}
+			break;
+		}
+		if (pairing_target_count && stored_trackers >= pairing_initial_count + pairing_target_count) {
+			/* The last device still needs its step-1 reply. */
+			pairing_target_reached_time = k_uptime_get();
+			atomic_set(&pairing_new_devices_blocked, 1);
+			k_msgq_purge(&esb_pairing_msgq);
+			LOG_INF("Pairing target reached, exiting in %d seconds", PAIRING_EXIT_DELAY_MS / 1000);
+			break;
+		}
+
+		struct pairing_event evt;
+		if (k_msgq_get(&esb_pairing_msgq, &evt, K_NO_WAIT) != 0) {
+			break;
+		}
+		if (evt.packet[1] == 0 && !esb_parse_pair(evt.packet)) {
+			LOG_DBG("Pairing request invalid, not queueing response");
+		}
+	}
+	k_mutex_unlock(&tracker_store_lock);
+}
+
+void esb_finish_pair(void)
+{
+	k_mutex_lock(&tracker_store_lock, K_FOREVER);
+	stop_pairing_locked();
+	k_mutex_unlock(&tracker_store_lock);
 }
 
 int esb_clear(void)
@@ -5646,8 +5649,7 @@ int esb_clear(void)
 		return err;
 	}
 	esb_clearing = true;
-	esb_pairing = false;
-	k_msgq_purge(&esb_pairing_msgq);
+	stop_pairing_locked();
 	for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
 		esb_ota_forget_tracker(i);
 		data_collect_forget_tracker(i);
@@ -7016,13 +7018,7 @@ static void esb_thread(void)
 
 	// Auto-enable pairing mode if no stored trackers
 	if (tracker_store_ready && tracker_count == 0) {
-		esb_pairing = true;
-		esb_auto_loss_invalidate();
-		pairing_start_time = k_uptime_get();
-		pairing_target_count = 0;
-		pairing_initial_count = 0;
-		LOG_INF("No stored trackers, pairing mode auto-enabled");
-		set_led(SYS_LED_PATTERN_SHORT, SYS_LED_PRIORITY_CONNECTION);
+		esb_start_pairing();
 	}
 	atomic_set(&radio_startup_state, ESB_RADIO_READY);
 	auto_channel_init(receiver_device_addr);
@@ -7043,37 +7039,6 @@ static void esb_thread(void)
 		// Process new device pairing requests (non-blocking)
 		if (esb_pairing) {
 			process_pairing_queue();
-
-			// Check for pairing timeout
-			if (PAIRING_TIMEOUT_SECONDS > 0 && pairing_start_time > 0) {
-				int64_t elapsed = k_uptime_get() - pairing_start_time;
-				if (elapsed >= (PAIRING_TIMEOUT_SECONDS * 1000)) {
-					LOG_INF("Pairing mode timeout (%d seconds), auto-exiting", PAIRING_TIMEOUT_SECONDS);
-					esb_finish_pair();
-				}
-			}
-
-			// Check for target count reached
-			if (pairing_target_count > 0) {
-				uint8_t new_devices = stored_trackers - pairing_initial_count;
-				if (new_devices >= pairing_target_count) {
-					// Mark when target was reached (only once)
-					if (pairing_target_reached_time == 0) {
-						pairing_target_reached_time = k_uptime_get();
-						atomic_set(&pairing_new_devices_blocked, 1); // Allow re-pairing only
-						LOG_INF(
-							"Pairing target count reached (%u new devices), exiting in %d seconds...",
-							new_devices,
-							PAIRING_EXIT_DELAY_MS / 1000
-						);
-					}
-					// Check if delay has passed
-					int64_t elapsed_since_target = k_uptime_get() - pairing_target_reached_time;
-					if (elapsed_since_target >= PAIRING_EXIT_DELAY_MS) {
-						esb_finish_pair();
-					}
-				}
-			}
 		}
 
 		channel_change_poll();

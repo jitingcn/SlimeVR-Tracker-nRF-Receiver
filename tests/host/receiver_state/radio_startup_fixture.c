@@ -12,11 +12,7 @@
 #define CONFIG_RADIO_RF_CHANNEL 18
 #define RADIO_RF_CHANNEL CONFIG_RADIO_RF_CHANNEL
 #define ESB_RF_CHANNEL_DEFAULT UINT8_MAX
-#define PAIRING_TIMEOUT_SECONDS 30
-#define PAIRING_EXIT_DELAY_MS 2000
 #define RF_CHANNEL 1
-#define SYS_LED_PATTERN_SHORT 1
-#define SYS_LED_PRIORITY_CONNECTION 1
 #define SYS_STATUS_CONNECTION_ERROR 1
 #define RADIO_STATE_STATE_Disabled 0
 #define LOG_INF(...) ((void)0)
@@ -157,11 +153,10 @@ static unsigned restores, inits, rx_starts, disables, visits, auto_starts, maint
 static unsigned submits, busy_messages, unavailable_messages;
 static int startup_error;
 static bool fail_init, fail_rx, fail_disable;
-static uint8_t stored_trackers, pairing_target_count, pairing_initial_count;
+static uint8_t stored_trackers;
 static uint8_t receiver_rf_channel, receiver_device_addr[6];
 static bool tracker_store_ready, esb_pairing;
-static int64_t pairing_start_time, pairing_target_reached_time;
-static atomic_t pairing_new_devices_blocked, rssi_scan_busy;
+static atomic_t rssi_scan_busy;
 static const struct { uint64_t DEVICEADDR[1]; } ficr = {{UINT64_C(0x112233445566)}};
 #define NRF_FICR (&ficr)
 
@@ -184,8 +179,6 @@ static void sys_read(int key, uint8_t *value, unsigned size)
 static uint8_t esb_rf_channel_decode(uint8_t channel) { return channel; }
 static uint8_t esb_get_receiver_channel(void) { return receiver_rf_channel; }
 static uint32_t k_uptime_get_32(void) { return 100; }
-static int64_t k_uptime_get(void) { return 100; }
-static void set_led(int pattern, int priority) { assert(pattern == priority); }
 static void set_status(int status, bool enabled)
 {
     assert(status == SYS_STATUS_CONNECTION_ERROR && enabled);
@@ -222,8 +215,11 @@ static void auto_channel_init(const uint8_t address[6])
     assert(address == receiver_device_addr && radio_startup_state == ESB_RADIO_READY);
     auto_starts++;
 }
-static void esb_start_pairing(void) { assert(!"unexpected roster retry"); }
-static void esb_finish_pair(void) { assert(!"unexpected pairing timeout"); }
+static void esb_start_pairing(void)
+{
+    assert(tracker_store_ready && !stored_trackers && rx_starts == 1 && !fail_rx);
+    esb_pairing = true;
+}
 static void process_pairing_queue(void) { assert(esb_pairing); }
 static void tracker_events_process(uint32_t now) { assert(now); maintenance++; }
 static void channel_change_poll(void) { assert(radio_startup_state == ESB_RADIO_READY); }

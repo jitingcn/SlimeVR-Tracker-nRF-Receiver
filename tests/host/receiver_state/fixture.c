@@ -59,7 +59,7 @@ static uint32_t k_ticks_to_ms_ceil32(uint32_t ticks)
     return (uint32_t)(((uint64_t)ticks * 1000 + 32767) / 32768);
 }
 static void k_msleep(unsigned ms) { assert(!irq_depth); now_ms += ms; }
-static void k_msgq_purge(int *q) { (void)q; assert(!irq_depth); }
+static void k_msgq_purge(int *q);
 static uint64_t mock_device_addr;
 struct mock_ficr { uint64_t DEVICEADDR[1]; };
 #define NRF_FICR ((struct mock_ficr *)&mock_device_addr)
@@ -81,10 +81,17 @@ static unsigned raw_arq, pairing_invalidations, pairing_invalidated_bits;
 static unsigned cleanup_calls, recalc_calls;
 static int collection_target = -1;
 static unsigned led_calls;
+static enum sys_led_pattern connection_led;
 void set_led(enum sys_led_pattern pattern, int priority)
 {
-	assert(pattern == SYS_LED_PATTERN_ONESHOT_PROGRESS && priority == SYS_LED_PRIORITY_HIGHEST);
-	led_calls++;
+	assert(!irq_depth && mutex_depth);
+	if (priority == SYS_LED_PRIORITY_CONNECTION) {
+		assert(pattern == SYS_LED_PATTERN_SHORT || pattern == SYS_LED_PATTERN_OFF);
+		connection_led = pattern;
+	} else {
+		assert(pattern == SYS_LED_PATTERN_ONESHOT_PROGRESS && priority == SYS_LED_PRIORITY_HIGHEST);
+		led_calls++;
+	}
 }
 static void hid_reset_rssi_smooth(uint8_t id) { assert(irq_depth); rssi[id] = 0; }
 static void esb_ota_forget_tracker(uint8_t id) { assert(!irq_depth && mutex_depth); ota[id] = 0; }
@@ -106,23 +113,29 @@ static void test_all_invalidate(void);
 
 #ifdef TEST_PAIRING
 /* Model the queue boundary while executing the actual worker and parser. */
-static struct pairing_event queued_pair;
-static bool queued_pair_valid;
+static struct pairing_event queued_pairs[2];
+static unsigned queued_pair_count;
 static int k_msgq_get(int *q, struct pairing_event *event, int timeout)
 {
-	assert(q == &esb_pairing_msgq && timeout == K_NO_WAIT);
-	if (!queued_pair_valid) return -ENOMSG;
-	*event = queued_pair;
-	queued_pair_valid = false;
+	assert(q == &esb_pairing_msgq && timeout == K_NO_WAIT && mutex_depth);
+	if (!queued_pair_count) return -ENOMSG;
+	*event = queued_pairs[0];
+	if (--queued_pair_count) queued_pairs[0] = queued_pairs[1];
 	return 0;
 }
 static void enqueue_pair(const uint8_t packet[8])
 {
-	assert(!queued_pair_valid);
-	memcpy(queued_pair.packet, packet, sizeof(queued_pair.packet));
-	queued_pair_valid = true;
+	assert(queued_pair_count < 2);
+	memcpy(queued_pairs[queued_pair_count++].packet, packet, sizeof(queued_pairs[0].packet));
 }
 #endif
+static void k_msgq_purge(int *q)
+{
+	assert(q == &esb_pairing_msgq && !irq_depth && mutex_depth);
+#ifdef TEST_PAIRING
+	queued_pair_count = 0;
+#endif
+}
 
 static void test_all_invalidate(void) { atomic_set(&test_all_state_valid, 0); }
 struct tuple { int16_t sens[3]; uint8_t axis, command, arg; uint16_t turns; };
@@ -419,6 +432,14 @@ static void pairing_packet(uint8_t packet[8], uint64_t addr)
 	if (!packet[0]) packet[0] = 8;
 }
 
+static bool parse_pair(const uint8_t packet[8])
+{
+	k_mutex_lock(&tracker_store_lock, K_FOREVER);
+	bool valid = esb_parse_pair(packet);
+	k_mutex_unlock(&tracker_store_lock);
+	return valid;
+}
+
 static void test_pairing(void)
 {
 	const uint64_t first_unknown = UINT64_C(0xabcdef123456);
@@ -435,49 +456,51 @@ static void test_pairing(void)
 
 	/* Invalid requests and a known tracker must not produce a capacity warning. */
 	now_ms = 0;
+	esb_start_pairing();
+	assert(esb_pairing && connection_led == SYS_LED_PATTERN_SHORT);
 	pairing_packet(packet, first_unknown);
 	packet[0] ^= 0x80;
-	assert(!esb_parse_pair(packet));
+	assert(!parse_pair(packet));
 	pairing_packet(packet, 0);
-	assert(!esb_parse_pair(packet));
+	assert(!parse_pair(packet));
 	pairing_packet(packet, UINT64_C(0xffffffffffff));
-	assert(!esb_parse_pair(packet));
+	assert(!parse_pair(packet));
 	pairing_packet(packet, original[MAX_TRACKERS - 1]);
-	assert(esb_parse_pair(packet));
+	assert(parse_pair(packet));
 	assert(warning_count == 0 && save_calls == 0 && led_calls == 0);
 	pairing_packet(packet, first_unknown);
 	packet[1] = 1;
 	enqueue_pair(packet);
 	process_pairing_queue();
-	assert(!queued_pair_valid && warning_count == 0);
+	assert(!queued_pair_count && warning_count == 0);
 
 	/* The first full rejection is immediate, even at zero uptime. */
 	pairing_packet(packet, first_unknown);
 	enqueue_pair(packet);
 	process_pairing_queue();
-	assert(!queued_pair_valid);
+	assert(!queued_pair_count);
 	assert(warning_count == 1);
 	now_ms = 1;
-	assert(!esb_parse_pair(packet));
+	assert(!parse_pair(packet));
 	pairing_packet(packet, second_unknown);
 	now_ms = 4999;
-	assert(!esb_parse_pair(packet));
+	assert(!parse_pair(packet));
 	assert(warning_count == 1);
 	now_ms = 5000;
-	assert(!esb_parse_pair(packet));
+	assert(!parse_pair(packet));
 	assert(warning_count == 2);
 	now_ms = 9999;
-	assert(!esb_parse_pair(packet));
+	assert(!parse_pair(packet));
 	assert(warning_count == 2);
 	now_ms = 10000;
-	assert(!esb_parse_pair(packet));
+	assert(!parse_pair(packet));
 	assert(warning_count == 3);
 	now_ms = 14999;
 	pairing_packet(packet, original[MAX_TRACKERS - 1]);
-	assert(esb_parse_pair(packet));
+	assert(parse_pair(packet));
 	pairing_packet(packet, first_unknown);
 	now_ms = 15000;
-	assert(!esb_parse_pair(packet));
+	assert(!parse_pair(packet));
 	assert(warning_count == 4);
 	assert(stored_trackers == MAX_TRACKERS);
 	assert(memcmp(stored_tracker_addr, original, sizeof(original)) == 0);
@@ -490,7 +513,7 @@ static void test_pairing(void)
 	pairing_packet(packet, first_unknown);
 	enqueue_pair(packet);
 	process_pairing_queue();
-	assert(!queued_pair_valid);
+	assert(!queued_pair_count && led_calls == 1);
 	assert(stored_trackers == MAX_TRACKERS);
 	assert(stored_tracker_addr[MAX_TRACKERS - 1] == first_unknown);
 	assert(memcmp(stored_tracker_addr, original, sizeof(original) - sizeof(original[0])) == 0);
@@ -500,6 +523,64 @@ static void test_pairing(void)
 	assert(tracker_roster_load(&recovered_count, recovered) == 0);
 	assert(recovered_count == MAX_TRACKERS);
 	assert(memcmp(recovered, stored_tracker_addr, sizeof(recovered)) == 0);
+
+	/* Clearing an active session retires even an already queued request. */
+	pairing_packet(packet, second_unknown);
+	enqueue_pair(packet);
+	assert(esb_clear() == 0);
+	assert(!esb_pairing && !queued_pair_count && connection_led == SYS_LED_PATTERN_OFF);
+
+	esb_start_pairing_with_count(1);
+	pairing_packet(packet, first_unknown);
+	enqueue_pair(packet);
+	pairing_packet(packet, second_unknown);
+	enqueue_pair(packet);
+	process_pairing_queue();
+	assert(esb_pairing && pairing_new_devices_blocked && !queued_pair_count);
+	assert(stored_trackers == 1 && stored_tracker_addr[0] == first_unknown && led_calls == 2);
+	uint64_t first_deadline = now_ms + PAIRING_EXIT_DELAY_MS;
+	now_ms = first_deadline - 1;
+	process_pairing_queue();
+	assert(esb_pairing && connection_led == SYS_LED_PATTERN_SHORT);
+
+	/* Restart during the grace period and cross its old deadline. */
+	esb_start_pairing();
+	assert(esb_pairing && !pairing_new_devices_blocked && !pairing_target_reached_time);
+	now_ms = first_deadline;
+	enqueue_pair(packet);
+	process_pairing_queue();
+	assert(esb_pairing && stored_trackers == 2 && led_calls == 3);
+	esb_finish_pair();
+	assert(!esb_pairing && connection_led == SYS_LED_PATTERN_OFF);
+
+	esb_start_pairing_with_count(1);
+	pairing_packet(packet, first_unknown + 2);
+	enqueue_pair(packet);
+	process_pairing_queue();
+	assert(esb_pairing && pairing_new_devices_blocked && stored_trackers == 3);
+	save_error = -EIO;
+	assert(esb_clear() == -EIO && stored_trackers == 3);
+	assert(esb_pairing && pairing_new_devices_blocked && connection_led == SYS_LED_PATTERN_SHORT);
+	save_error = 0;
+	assert(esb_clear() == 0 && stored_trackers == 0);
+	assert(!esb_pairing && !pairing_new_devices_blocked && !pairing_target_reached_time);
+	assert(!pairing_start_time && !pairing_target_count && !pairing_initial_count);
+	assert(connection_led == SYS_LED_PATTERN_OFF);
+
+	/* Zero uptime is a valid pairing start and target-reached timestamp. */
+	now_ms = 0;
+	esb_start_pairing_with_count(1);
+	enqueue_pair(packet);
+	process_pairing_queue();
+	assert(esb_pairing && pairing_new_devices_blocked);
+	now_ms = PAIRING_EXIT_DELAY_MS;
+	process_pairing_queue();
+	assert(!esb_pairing && !pairing_new_devices_blocked && connection_led == SYS_LED_PATTERN_OFF);
+	now_ms = 0;
+	esb_start_pairing();
+	now_ms = PAIRING_TIMEOUT_SECONDS * 1000;
+	process_pairing_queue();
+	assert(!esb_pairing && connection_led == SYS_LED_PATTERN_OFF);
 	assert(!irq_depth && !mutex_depth);
 }
 #endif
