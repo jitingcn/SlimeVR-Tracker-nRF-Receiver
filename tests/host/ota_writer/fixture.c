@@ -264,9 +264,11 @@ static void wait_slot_free(unsigned slot) {
 static void wait_writer_idle(void) { wait_msgq_idle(&page_write_msgq); }
 
 void rcv_ota_flash_copy_and_reset(uint32_t src_addr, uint32_t dst_addr, uint32_t size,
-                                  uint32_t settings_addr, const uint32_t *settings_data,
-                                  uint32_t settings_words) {
+                                  uint32_t settings_addr, const uint32_t *settings_page) {
 #if TEST_UF2
+    assert(settings_addr==RCV_OTA_BOOTLOADER_SETTINGS_ADDR);
+    assert(settings_page==page_write_reqs[0].words);
+    memcpy(flash_memory+settings_addr,settings_page,RCV_OTA_FLASH_PAGE_SIZE);
     copies++;
 #else
     assert(!"hardware RAM copier is outside this probe");

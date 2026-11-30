@@ -15,7 +15,8 @@ import tempfile
 CASES = [
     'begin_timeout', 'abort_timeout', 'verify_timeout', 'complete',
     'activation_error', 'abort', 'data_payload', 'crc_settings_first',
-    'crc_settings_later', 'crc_settings_ok', 'crc_settings_mismatch', 'verify_enqueue_error',
+    'crc_settings_later', 'crc_settings_ok', 'crc_settings_mismatch', 'crc_settings_read_error',
+    'verify_enqueue_error',
     'activate_enqueue_error', 'admission_complete', 'admission_error',
     'activation_eligibility', 'slot_boundary', 'slot_reuse_crc',
     'raw_stop_admission', 'acl_admission', 'wdt_reload',

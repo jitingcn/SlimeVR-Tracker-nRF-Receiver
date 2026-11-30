@@ -8,6 +8,6 @@
 
 __ramfunc FUNC_NORETURN void rcv_ota_flash_copy_and_reset(
 	uint32_t src_addr, uint32_t dst_addr, uint32_t size, uint32_t settings_addr,
-	const uint32_t *settings_data, uint32_t settings_words);
+	const uint32_t *settings_page);
 
 #endif

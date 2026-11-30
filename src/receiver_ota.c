@@ -97,7 +97,10 @@ static struct k_thread rcv_ota_writer_thread;
 
 /* Double-buffered page write request */
 struct page_write_req {
-	uint8_t data[RCV_OTA_FLASH_PAGE_SIZE];
+	union {
+		uint8_t data[RCV_OTA_FLASH_PAGE_SIZE];
+		uint32_t words[RCV_OTA_FLASH_PAGE_SIZE / sizeof(uint32_t)];
+	};
 	uint32_t addr;
 	uint16_t len;
 };
@@ -131,27 +134,18 @@ static bool writer_created;
 
 /* ── Bootloader settings (Adafruit UF2 bootloader) ───────────────── */
 
-#define RCV_OTA_NEEDS_BL_SETTINGS \
-	((CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER) && !CONFIG_BOOTLOADER_MCUBOOT)
+#if (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER) && !CONFIG_BOOTLOADER_MCUBOOT
+#define RCV_OTA_NEEDS_BL_SETTINGS 1
+#else
+#define RCV_OTA_NEEDS_BL_SETTINGS 0
+#endif
 
 #if !CONFIG_RECEIVER_OTA_RAM_ENGINE && RCV_OTA_NEEDS_BL_SETTINGS
 
 #define BANK_VALID_APP      0x01
 #define BANK_INVALID_APP    0xFF
 
-struct bootloader_settings {
-	uint16_t bank_0;
-	uint16_t bank_0_crc;
-	uint16_t bank_1;
-	uint16_t padding;
-	uint32_t bank_0_size;
-	uint32_t sd_image_size;
-	uint32_t bl_image_size;
-	uint32_t app_image_size;
-	uint32_t sd_image_start;
-} __attribute__((packed));
-
-static struct bootloader_settings prepared_bl_settings;
+static uint16_t prepared_app_crc16;
 #endif
 
 /* ── OTA State ───────────────────────────────────────────────────── */
@@ -1046,13 +1040,8 @@ static void rcv_ota_do_verify(void)
 	}
 
 #if RCV_OTA_NEEDS_BL_SETTINGS
-	prepared_bl_settings = (struct bootloader_settings){
-		.bank_0 = BANK_VALID_APP,
-		.bank_0_crc = crc16,
-		.bank_1 = BANK_INVALID_APP,
-		.bank_0_size = rcv_ota.image_size,
-	};
-	LOG_INF("RCV OTA: bootloader settings prepared (CRC16=0x%04X)", crc16);
+	prepared_app_crc16 = crc16;
+	LOG_INF("RCV OTA: bootloader app CRC16=0x%04X", crc16);
 #endif
 
 	LOG_INF("RCV OTA: CRC32 verified OK");
@@ -1066,6 +1055,24 @@ static void rcv_ota_do_verify(void)
  */
 static void rcv_ota_do_activate(void)
 {
+#if RCV_OTA_NEEDS_BL_SETTINGS
+	/* VERIFY drains all queued DATA writes before this slot is reused. */
+	uint32_t *settings_page = page_write_reqs[0].words;
+	int err = flash_read(flash_dev, RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
+			     settings_page, RCV_OTA_FLASH_PAGE_SIZE);
+	if (err) {
+		LOG_ERR("RCV OTA: failed to read bootloader settings page: %d", err);
+		rcv_ota.state = RCV_OTA_ERROR;
+		rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
+		rcv_ota_send_status();
+		return;
+	}
+
+	settings_page[0] = BANK_VALID_APP | ((uint32_t)prepared_app_crc16 << 16);
+	settings_page[1] = (settings_page[1] & 0xFFFF0000u) | BANK_INVALID_APP;
+	settings_page[2] = rcv_ota.image_size;
+#endif
+
 	LOG_WRN("RCV OTA: activating new firmware...");
 	rcv_ota.state = RCV_OTA_ACTIVATING;
 	rcv_ota_send_status();
@@ -1089,15 +1096,12 @@ static void rcv_ota_do_activate(void)
 	k_msleep(300); /* Let status + log flush. */
 
 #if RCV_OTA_NEEDS_BL_SETTINGS
-	uint32_t settings_data[sizeof(prepared_bl_settings) / sizeof(uint32_t)];
-
-	memcpy(settings_data, &prepared_bl_settings, sizeof(prepared_bl_settings));
 	rcv_ota_flash_copy_and_reset(rcv_ota.staging_base, rcv_ota.target_flash_base,
 				     rcv_ota.image_size, RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
-				     settings_data, ARRAY_SIZE(settings_data));
+				     settings_page);
 #else
 	rcv_ota_flash_copy_and_reset(rcv_ota.staging_base, rcv_ota.target_flash_base,
-				     rcv_ota.image_size, 0, NULL, 0);
+				     rcv_ota.image_size, 0, NULL);
 #endif
 #endif
 }

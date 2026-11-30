@@ -34,8 +34,11 @@ static __ramfunc void copy_page(uint32_t addr, const volatile uint32_t *src, uin
 	__DSB();
 	volatile uint32_t *dst = (volatile uint32_t *)addr;
 	for (uint32_t w = 0; w < words; w++) {
-		dst[w] = src[w];
-		wait_ready();
+		uint32_t word = src[w];
+		if (word != UINT32_MAX) {
+			dst[w] = word;
+			wait_ready();
+		}
 	}
 
 	NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren;
@@ -44,7 +47,7 @@ static __ramfunc void copy_page(uint32_t addr, const volatile uint32_t *src, uin
 
 __ramfunc FUNC_NORETURN void rcv_ota_flash_copy_and_reset(
 	uint32_t src_addr, uint32_t dst_addr, uint32_t size, uint32_t settings_addr,
-	const uint32_t *settings_data, uint32_t settings_words)
+	const uint32_t *settings_page)
 {
 	__disable_irq();
 	MPU->CTRL = 0;
@@ -66,7 +69,7 @@ __ramfunc FUNC_NORETURN void rcv_ota_flash_copy_and_reset(
 	}
 
 	if (settings_addr != 0) {
-		copy_page(settings_addr, settings_data, settings_words);
+		copy_page(settings_addr, settings_page, RCV_OTA_FLASH_PAGE_SIZE / sizeof(*settings_page));
 	}
 
 	SCB->AIRCR = (0x5FA << SCB_AIRCR_VECTKEY_Pos) | SCB_AIRCR_SYSRESETREQ_Msk;
