@@ -18,10 +18,15 @@ import shlex
 import subprocess
 import tempfile
 
+cases = ['hid-idle', 'hid-producer-completion', 'hid-retry', 'hid-ready', 'hid-reserved-head', 'hid-control-reserve', 'hid-registration', 'hid-frame-backlog',
+         'hid-event-stale-retry', 'hid-event-valid-retry', 'hid-event-classification', 'hid-drop-interval',
+         'cdc-idle', 'cdc-full-zero', 'cdc-disable-race', 'cdc-close-reopen', 'cdc-stop-start', 'cdc-wrap']
+
 parser = argparse.ArgumentParser()
 parser.add_argument('--source-root', type=Path, default=Path(os.environ.get('SOURCE_ROOT', Path(__file__).resolve().parents[3])))
 parser.add_argument('--case', action='append')
 args = parser.parse_args()
+selected = args.case or cases
 src = args.source_root / 'src'
 
 def function(text, name):
@@ -79,16 +84,10 @@ static int32_t atomic_set(atomic_t *a, int32_t v) { int32_t old=*a; *a=v; return
 static int32_t atomic_add(atomic_t *a, int32_t v) { int32_t old=*a; *a+=v; return old; }
 static int32_t atomic_get(const atomic_t *a) { return *a; }
 static unsigned irq_depth;
-static void (*irq_unlock_hook)(void);
 static unsigned int irq_lock(void) { return irq_depth++; }
 static void irq_unlock(unsigned int key) {
     assert(irq_depth == key + 1);
     irq_depth = key;
-    if (!irq_depth && irq_unlock_hook) {
-        void (*hook)(void) = irq_unlock_hook;
-        irq_unlock_hook = NULL;
-        hook();
-    }
 }
 static bool atomic_test_and_set_bit(atomic_t *a, int bit) { bool old=(*a & BIT(bit))!=0; *a |= BIT(bit); return old; }
 static bool atomic_test_and_clear_bit(atomic_t *a, int bit) { bool old=(*a & BIT(bit))!=0; *a &= ~BIT(bit); return old; }
@@ -193,6 +192,7 @@ static int64_t last_registration_sent;
 static jmp_buf drop_worker_exit;
 static unsigned drop_sleep_ms, drop_log_count;
 static char drop_logs[4][64];
+static bool publish(unsigned id, uint8_t type);
 static bool esb_get_stats_detailed_enabled(void) { return true; }
 static void k_msleep(unsigned int ms) {
     assert(!irq_depth && ms > 0);
@@ -208,6 +208,8 @@ static void hid_log(const char *fmt, ...) {
     va_start(args, fmt);
     vsnprintf(drop_logs[drop_log_count++], sizeof(drop_logs[0]), fmt, args);
     va_end(args);
+    /* An incoming report can be refused while the logger prints its snapshot. */
+    if (drop_log_count == 1) assert(!publish(1, 0));
 }
 #undef LOG_INF
 #define LOG_INF(...) hid_log(__VA_ARGS__)
@@ -223,14 +225,10 @@ static int hid_device_submit_report(const struct device *d, size_t n, const uint
     memcpy(submitted[submissions++], p, n); inflight=p; return 0;
 }
 ''' + hid_decls + hid_functions + r'''
-static void publish(unsigned id, uint8_t type) { uint8_t p[16]={0}; p[0]=type; p[1]=(uint8_t)id; p[2]=(uint8_t)(id+1); hid_write_packet_n(p, 0); }
+static bool publish(unsigned id, uint8_t type) { uint8_t p[16]={0}; p[0]=type; p[1]=(uint8_t)id; p[2]=(uint8_t)(id+1); return hid_write_packet_n(p, 0); }
 static void done(void) { assert(inflight); const uint8_t *p=inflight; inflight=NULL; input_report_done_cb(hdev, p); }
 static void setup(void) { assert(composite_pre_init()==0); iface_ready_cb(hdev, true); hid_usb_state_changed(true); advance(2); }
 static void publish_behind_reserved_head(void) { publish(1,240); advance(2); assert(submissions==0); }
-static void drop_tracker_report(void) {
-    const uint8_t packet[16] = {0, 1};
-    hid_note_dropped(packet);
-}
 static uint32_t event_record(uint8_t record[16]) {
     uint8_t args[]={1,1,255,31}, result[12];
     assert(tracker_events_control(args,4,tracker_events_usb_generation(),result)==0);
@@ -287,13 +285,12 @@ int main(int argc, char **argv) {
         assert(submitted[submissions-1][2*16]==RCV_HID_TYPE_CMD_ACK);
         assert(submitted[submissions-1][3*16]==240);
     } else if (!strcmp(argv[1], "hid-drop-interval")) {
-        const uint8_t cmd_ack[16] = {RCV_HID_TYPE_CMD_ACK, 1};
-        drop_tracker_report();
-        drop_tracker_report();
-        hid_note_dropped(cmd_ack);
-        irq_unlock_hook = drop_tracker_report;
+        for (unsigned i = 0; i < MAX_REPORTS; i++) assert(publish(i, RCV_HID_TYPE_CMD_ACK));
+        assert(!publish(1, 0));
+        assert(!publish(1, 0));
+        assert(!publish(1, RCV_HID_TYPE_CMD_ACK));
         if (!setjmp(drop_worker_exit)) hid_dropped_reports_logging();
-        assert(!irq_unlock_hook && drop_log_count == 4);
+        assert(drop_log_count == 4);
         assert(!strcmp(drop_logs[0], "Dropped reports: 3 (max: 3)"));
         assert(!strcmp(drop_logs[1], "HID drops trk 1: 2"));
         assert(!strcmp(drop_logs[2], "Dropped reports: 1 (max: 1)"));
@@ -346,21 +343,22 @@ int main(int argc, char **argv) {
 }
 '''
 
-cdc_source = (src / 'data_collect.c').read_text()
-cdc_body = cdc_source[cdc_source.index('LOG_MODULE_REGISTER'):]
-cdc_crc = ''
-try:
-    function(cdc_body, 'crc8_ccitt')
-except ValueError:
-    zephyr_base = Path(os.environ.get(
-        'ZEPHYR_BASE',
-        (Path(__file__).resolve().parents[4] / 'sdk-nrf').resolve().parent / 'zephyr',
-    ))
-    crc_source = (zephyr_base / 'subsys/crc/crc8_sw.c').read_text()
-    crc_table_start = crc_source.index('static const uint8_t crc8_ccitt_small_table')
-    crc_table_end = crc_source.index('};', crc_table_start) + 2
-    crc_function = function(crc_source, 'crc8_ccitt').replace('__weak ', '', 1)
-    cdc_crc = crc_source[crc_table_start:crc_table_end] + '\n' + crc_function
+cdc_body = cdc_crc = ''
+if any(case.startswith('cdc-') for case in selected):
+    cdc_source = (src / 'data_collect.c').read_text()
+    cdc_body = cdc_source[cdc_source.index('LOG_MODULE_REGISTER'):]
+    try:
+        function(cdc_body, 'crc8_ccitt')
+    except ValueError:
+        zephyr_base = Path(os.environ.get(
+            'ZEPHYR_BASE',
+            (Path(__file__).resolve().parents[4] / 'sdk-nrf').resolve().parent / 'zephyr',
+        ))
+        crc_source = (zephyr_base / 'subsys/crc/crc8_sw.c').read_text()
+        crc_table_start = crc_source.index('static const uint8_t crc8_ccitt_small_table')
+        crc_table_end = crc_source.index('};', crc_table_start) + 2
+        crc_function = function(crc_source, 'crc8_ccitt').replace('__weak ', '', 1)
+        cdc_crc = crc_source[crc_table_start:crc_table_end] + '\n' + crc_function
 cdc = common + r'''
 #define UART_LINE_CTRL_DTR 1
 #define ESB_PONG_FLAG_DATA_COLLECT_OFF 1
@@ -455,10 +453,6 @@ int main(int argc, char **argv) {
 }
 '''
 
-cases = ['hid-idle', 'hid-producer-completion', 'hid-retry', 'hid-ready', 'hid-reserved-head', 'hid-control-reserve', 'hid-registration', 'hid-frame-backlog',
-         'hid-event-stale-retry', 'hid-event-valid-retry', 'hid-event-classification', 'hid-drop-interval',
-         'cdc-idle', 'cdc-full-zero', 'cdc-disable-race', 'cdc-close-reopen', 'cdc-stop-start', 'cdc-wrap']
-selected = args.case or cases
 with tempfile.TemporaryDirectory(prefix='receiver-wake-smoke-') as directory:
     temp = Path(directory)
     spec=importlib.util.spec_from_file_location('event_host_runner',Path(__file__).resolve().parents[1]/'tracker_events/run.py')
