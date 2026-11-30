@@ -62,6 +62,7 @@ clock = instrument('account_ping_clock', (
     ('g_ping_isr_rx_ticks', 'checked_ping_ticks'),
 ))
 slot = instrument('tdma_check_slot', ())
+wake = next(line for line in source.splitlines() if line.startswith('static K_SEM_DEFINE(relay_learning_wake,'))
 deferred = source[source.index('struct tdma_diag_sample {'):source.index('static void tdma_check_slot(')]
 ack = extract_block(source, r'^static void esb_ack_handler_cb\s*\([^;{}]*\)\s*\{')
 ack = ack.split('\t/* Other packet types:', 1)[0] + '\n}\n'
@@ -89,7 +90,7 @@ auto_channel = extract_block(auto_source, r'^bool auto_channel_is_beacon\s*\([^;
 fixture = prelude + '\n' + auto_channel + '\n' + (HERE / 'snapshot_fixture.c').read_text()
 fixture = fixture.replace('/* PRODUCTION FUNCTIONS */',
                           relay_section(source) + relay_query_helpers(source) + staging_helpers(source) +
-                          '#if defined(CONFIG_TDMA_DIAGNOSTICS)\n' + clock + '\n' + deferred + '\n' + slot + '\n#endif\n' + ack)
+                          '#if defined(CONFIG_TDMA_DIAGNOSTICS)\n' + wake + '\n' + clock + '\n' + deferred + '\n' + slot + '\n#endif\n' + ack)
 with tempfile.TemporaryDirectory(prefix='receiver-timestamp-snapshot-') as directory:
     directory = Path(directory)
     generated = directory / 'fixture.c'

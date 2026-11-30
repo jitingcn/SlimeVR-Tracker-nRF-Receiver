@@ -2159,6 +2159,11 @@ static void tdma_loss_controller_tick(int64_t now)
 	k_sched_unlock();
 }
 
+#if defined(CONFIG_RELAY)
+/* The learning queue and diagnostic ring share a coalesced wakeup. */
+static K_SEM_DEFINE(relay_learning_wake, 0, 1);
+#endif
+
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
 /**
  * Check if a packet from a tracker arrived in its assigned TDMA slot.
@@ -2418,6 +2423,7 @@ static void tdma_check_slot(uint8_t tracker_id, uint32_t rx_ticks, int8_t rssi)
 		irq_unlock(key);
 		return;
 	}
+	bool wake = tdma_diag_head == tdma_diag_tail;
 	if (tdma_diag_head - tdma_diag_tail == TDMA_DIAG_QUEUE_SIZE) {
 		struct tdma_diag_sample oldest = tdma_diag_queue[tdma_diag_tail % TDMA_DIAG_QUEUE_SIZE];
 		tdma_process_slot(&oldest, tdma_diag_tail);
@@ -2434,6 +2440,9 @@ static void tdma_check_slot(uint8_t tracker_id, uint32_t rx_ticks, int8_t rssi)
 	};
 	tdma_diag_head++;
 	irq_unlock(key);
+	if (wake) {
+		k_sem_give(&relay_learning_wake);
+	}
 }
 
 #endif
@@ -4322,6 +4331,8 @@ static void relay_learning_submit(const struct relay_learning_record *r)
 		}
 		relay_learning_overflow++;
 		relay_learning_apply(r);
+	} else {
+		k_sem_give(&relay_learning_wake);
 	}
 }
 
@@ -4388,7 +4399,9 @@ static void relay_learning_thread(void)
 		int err = k_msgq_get(&relay_learning_queue, &r, K_NO_WAIT);
 		if (!err) relay_learning_apply(&r);
 		irq_unlock(key);
-		if (err) k_usleep(200);
+		if (err) {
+			k_sem_take(&relay_learning_wake, K_FOREVER);
+		}
 	}
 }
 K_THREAD_DEFINE(relay_learning_thread_id, 1536, relay_learning_thread, NULL, NULL, NULL, 3, 0, 0);
@@ -4422,11 +4435,10 @@ static void relay_hid_packet(const uint8_t *data, uint8_t rssi)
  * slot between attempts, but never between validation and HID admission. */
 static bool relay_hid_step(struct relay_hid_record *record, bool *pending)
 {
-	unsigned int key = irq_lock();
-	if (!*pending && k_msgq_get(&relay_hid_queue, record, K_NO_WAIT)) {
-		irq_unlock(key);
+	if (!*pending && k_msgq_get(&relay_hid_queue, record, K_FOREVER)) {
 		return false;
 	}
+	unsigned int key = irq_lock();
 	if (record->pairing_revision != relay_pairing_revision[record->data[1]]) {
 		relay_hid_dropped_output++;
 	} else if (!hid_packet_is_filtered(record->data)) {

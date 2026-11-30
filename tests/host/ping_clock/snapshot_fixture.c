@@ -15,6 +15,9 @@ static bool observed_valid;
 static uint32_t observed_ticks;
 static unsigned lock_depth;
 
+#define K_SEM_DEFINE(name, initial, limit) unsigned name = initial
+static void k_sem_give(unsigned *sem) { *sem = 1; }
+
 static void account_ping_clock(uint8_t id, uint32_t expected, uint32_t current);
 static void tdma_check_slot(uint8_t id, uint32_t ticks, int8_t rssi);
 static void esb_ack_handler_cb(const uint8_t *data, uint8_t length, uint32_t pipe,
@@ -226,22 +229,30 @@ static void test_writer_preemption(enum preemption_point point)
 static void test_deferred_diagnostics(void)
 {
     memset(&tracker_diags[2], 0, sizeof(tracker_diags[2]));
+    relay_learning_wake = 0;
+    tracker_slots[2].tdma_config_packed = 0;
+    tdma_check_slot(MAX_TRACKERS, 13, 40);
+    tdma_check_slot(2, 13, 40);
+    assert(!relay_learning_wake);
     tracker_slots[2].tdma_config_packed = (1u << 16) | (20u << 8);
     tdma_diag_head = tdma_diag_tail = UINT32_MAX - 10u;
     tdma_diag_overflow = 0;
     tracker_diags[2].g_last_isr_rx_valid = true;
     tracker_diags[2].g_last_isr_rx_ticks = 17; /* Later packet, same ID. */
     tdma_check_slot(2, 13, 40);
+    assert(relay_learning_wake);
     assert(tracker_diags[2].stats.count == 0);
     /* Changes after capture must not alter the queued packet's phase. */
     tracker_diags[2].g_last_ping_rx_time_diff_valid = true;
     tracker_diags[2].g_last_ping_rx_time_diff_ticks = 9;
     tracker_slots[2].tdma_config_packed = (1u << 16) | (40u << 8);
     tdma_deferred_process();
+    relay_learning_wake = 0;
     assert(tracker_diags[2].stats.count == 1);
     assert(tracker_diags[2].stats.min_offset == 3);
 
     tdma_check_slot(2, 13, 40);
+    assert(relay_learning_wake);
     tdma_stats_generation[2]++;
     tdma_deferred_process();
     assert(tracker_diags[2].stats.count == 1);

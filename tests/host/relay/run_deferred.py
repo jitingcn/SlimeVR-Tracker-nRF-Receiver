@@ -10,23 +10,43 @@ here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parent / 'harness'))
 from c_extract import extract_block
 source = select_relay((here.parents[2] / 'src/connection/esb.c').read_text())
-code = source[source.index('static bool esb_forward_tracker_packet('):
-              source.index('struct composite_result {')]
-# Thread loops are exercised through their queue operations below.
-for name in ('relay_learning_thread', 'relay_hid_thread'):
-    code = code.replace(extract_block(code, rf'^static void {name}\(void\)\s*\{{'), '')
+wake = next(line for line in source.splitlines() if line.startswith('static K_SEM_DEFINE(relay_learning_wake,'))
+code = wake + '\n' + source[source.index('static bool esb_forward_tracker_packet('):
+                             source.index('struct composite_result {')]
 prefix = r'''
 #include <assert.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
 #include "relay_coord.h"
 #include "hid.h"
+#include "thread_priority.h"
 #define ARG_UNUSED(x) (void)(x)
 #define BIT(n) (1U << (n))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define K_NO_WAIT 0
-#define K_THREAD_DEFINE(...)
+#define K_FOREVER (-1)
+#define K_SEM_DEFINE(name, initial, limit) unsigned name = initial
+#define K_THREAD_DEFINE(id, stack, entry, a, b, c, priority, options, delay) \
+ _Static_assert(priority == 3, "relay worker priority")
+static unsigned irq_depth;
+static jmp_buf worker_blocked;
+static void (*on_learning_wait)(void);
+static void (*after_hid_dequeue)(void);
+static void k_sem_give(unsigned *sem) { *sem = 1; }
+static int k_sem_take(unsigned *sem, int wait) {
+ assert(wait == K_FOREVER && !irq_depth);
+ if (!*sem && on_learning_wait) {
+  void (*isr)(void) = on_learning_wait;
+  on_learning_wait = NULL;
+  isr();
+  assert(*sem);
+ }
+ if (!*sem) longjmp(worker_blocked, 1);
+ *sem = 0;
+ return 0;
+}
 struct queue { unsigned size, capacity, head, count; unsigned char *data; };
 #define K_MSGQ_DEFINE(n,s,c,a) static unsigned char n##_data[(s)*(c)]; static struct queue n = {s,c,0,0,n##_data}
 static int k_msgq_put(struct queue *q, const void *p, int wait) {
@@ -34,10 +54,21 @@ static int k_msgq_put(struct queue *q, const void *p, int wait) {
  memcpy(q->data+((q->head+q->count)%q->capacity)*q->size,p,q->size);q->count++;return 0;
 }
 static int k_msgq_get(struct queue *q, void *p, int wait) {
- (void)wait;if(!q->count)return -1;memcpy(p,q->data+q->head*q->size,q->size);
- q->head=(q->head+1)%q->capacity;q->count--;return 0;
+ if (wait == K_FOREVER) {
+  assert(!irq_depth);
+  if (!q->count) longjmp(worker_blocked, 1);
+ } else {
+  assert(wait == K_NO_WAIT);
+  if (!q->count) return -1;
+ }
+ memcpy(p,q->data+q->head*q->size,q->size);
+ q->head=(q->head+1)%q->capacity;q->count--;
+ if (wait == K_FOREVER && after_hid_dequeue) {
+  after_hid_dequeue();
+  after_hid_dequeue = NULL;
+ }
+ return 0;
 }
-static unsigned irq_depth;
 static unsigned irq_lock(void){return irq_depth++;}
 static void irq_unlock(unsigned key){assert(irq_depth == key + 1);irq_depth = key;}
 #define MAX_TRACKERS RC_MAX
@@ -52,6 +83,12 @@ static bool check_status;
 static uint8_t status_counts[2];
 void hid_note_dropped(const uint8_t *data){(void)data;hid_drops++;}
 static bool stalled;
+static unsigned retry_sleeps;
+static void k_usleep(int us) {
+ assert(!irq_depth && us == 200 && stalled);
+ ++retry_sleeps;
+ stalled = false;
+}
 static bool hid_try_write_packet_n(const uint8_t *data, uint8_t rssi)
 {
  assert(irq_depth);
@@ -70,6 +107,16 @@ static bool hid_try_write_packet_n(const uint8_t *data, uint8_t rssi)
 '''
 prefix = prefix.replace('/* PACKET STATS */', extract_block(source, r'^struct packet_stats \{', True))
 cases = r'''
+static void run_until_blocked(void (*worker)(void)) {
+ if (!setjmp(worker_blocked)) worker();
+}
+static void submit_at_learning_wait(void) {
+ relay_defer_capture(&relay_coord, 2, 3, 50, 99);
+}
+static void replace_hid_slot(void) {
+ ++relay_pairing_revision[1];
+}
+
 int main(void) {
  relay_coord_init(&relay_coord);
  for(unsigned i=0;i<129;i++){uint8_t p[16]={i,0,1};relay_hid_packet(p,50);p[0]=0;}
@@ -81,7 +128,7 @@ int main(void) {
  stalled=false;
  for(unsigned i=0;i<129;i++)assert(relay_hid_step(&output,&pending));
  assert(hid_count==129 && relay_hid_enqueued==129 && relay_hid_refused==2 && hid_drops==1 && !pending);
- assert(!relay_hid_step(&output,&pending));
+ run_until_blocked(relay_hid_thread);
 
  uint8_t zero_quat[16] = {1};
  relay_hid_packet(zero_quat, 50);
@@ -102,7 +149,7 @@ int main(void) {
  stalled = false;
  assert(relay_hid_step(&output, &pending) && !pending);
  assert(status_counts[0] == 255 && status_counts[1] == 6);
- assert(!relay_hid_step(&output, &pending));
+ assert(!relay_hid_queue.count);
  relay_hid_packet(status, 50);
  assert(relay_hid_step(&output, &pending));
  assert(status_counts[0] == 2 && status_counts[1] == 0);
@@ -130,6 +177,20 @@ int main(void) {
  assert(relay_hid_step(&output, &pending) && !pending);
  assert(status_counts[0] == 12 && status_counts[1] == 3);
  assert(stats->status_reported_received == 12 && stats->status_reported_gaps == 3);
+ relay_hid_packet(status, 50);
+ after_hid_dequeue = replace_hid_slot;
+ stalled = true;
+ run_until_blocked(relay_hid_thread);
+ assert(!after_hid_dequeue && !retry_sleeps && relay_hid_dropped_output == 4);
+ relay_hid_packet(status, 50);
+ run_until_blocked(relay_hid_thread);
+ assert(retry_sleeps == 1 && !relay_hid_queue.count);
+
+ run_until_blocked(relay_learning_thread);
+ on_learning_wait = submit_at_learning_wait;
+ run_until_blocked(relay_learning_thread);
+ assert(!on_learning_wait && !relay_learning_queue.count);
+ assert(relay_coord.peer[2][3].evidence_ms == 99);
 
  relay_defer_capture(&relay_coord,1,3,50,100);
  for(unsigned i=1;i<17;i++)relay_defer_capture(&relay_coord,1,2,50,100+i);
@@ -243,4 +304,4 @@ with tempfile.TemporaryDirectory() as tmp:
     c=Path(tmp)/'deferred.c';exe=Path(tmp)/'deferred';c.write_text(prefix+code+cases)
     subprocess.run(shlex.split(os.environ.get('CC','cc'))+['-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(here.parents[2]/'src/connection'),'-I'+str(here.parents[2]/'src'),str(c),str(here.parents[2]/'src/connection/relay_coord.c'),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-print('Deferred HID and learning copies, overflow order, grant and pairing fences passed')
+print('Deferred HID and learning wakes, overflow order, grant and pairing fences passed')
