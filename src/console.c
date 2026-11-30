@@ -341,12 +341,14 @@ static void print_help(void)
 
 	printk(
 		"Other:\n"
+#ifdef CONFIG_DATA_COLLECT
 		"  collect <id>               Start raw sensor data collection from tracker\n"
 		"  collectall <rate_hz>       Start batch raw data collection from all paired trackers\n"
-		"  collectmeta <id> <mask> <chunk>  Request metadata sections (mask 0x01-0x3f, chunk 0-255)\n"
 		"  collect off                Stop data collection\n"
 		"  collectstop                Stop batch data collection\n"
 		"  collect                    Show data collection status\n"
+#endif
+		"  collectmeta <id> <mask> <chunk>  Request metadata sections (mask 0x01-0x3f, chunk 0-255)\n"
 		"  ota                        Show OTA update status\n"
 		"  ota info <id>              Query firmware info from tracker\n"
 		"  ota abort                  Abort active OTA session\n"
