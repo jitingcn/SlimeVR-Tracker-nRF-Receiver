@@ -348,6 +348,7 @@ static uint16_t remote_wom_minutes;
 enum remote_hid_job {
 	REMOTE_HID_JOB_NONE = 0,
 	REMOTE_HID_JOB_FLAG_ALL,
+	REMOTE_HID_JOB_SENS_SET_ALL,
 	REMOTE_HID_JOB_SENS_AUTO_ALL,
 	REMOTE_HID_JOB_TEST_ON_ALL,
 	REMOTE_HID_JOB_TEST_OFF_ALL,
@@ -356,6 +357,7 @@ enum remote_hid_job {
 
 static enum remote_hid_job remote_hid_job;
 static uint8_t remote_hid_job_flag;
+static int16_t remote_hid_job_sens[3];
 static uint8_t remote_hid_job_axis;
 static uint16_t remote_hid_job_rev;
 static uint16_t remote_hid_job_tps;
@@ -576,6 +578,10 @@ static void remote_hid_job_handler(struct k_work *work)
 	case REMOTE_HID_JOB_FLAG_ALL:
 		mask = esb_send_remote_command_all_tx(remote_hid_job_flag, token);
 		break;
+	case REMOTE_HID_JOB_SENS_SET_ALL:
+		mask = esb_send_remote_command_sens_all_tx(remote_hid_job_sens[0], remote_hid_job_sens[1],
+							  remote_hid_job_sens[2], token);
+		break;
 	case REMOTE_HID_JOB_SENS_AUTO_ALL:
 		mask = esb_send_remote_command_sens_auto_all_tx(remote_hid_job_axis, remote_hid_job_rev, token);
 		break;
@@ -723,16 +729,11 @@ static uint8_t rcv_cmd_remote_sens_set_hid(uint8_t seq, uint8_t opcode, uint8_t 
 	uint16_t token = remote_hid_cmd_token;
 
 	if (target_id == RCV_HID_TARGET_ALL) {
-		uint32_t mask = 0;
-		for (uint8_t i = 0; i < stored_trackers && i < MAX_TRACKERS; i++) {
-			mask |= (1u << i);
-		}
-		for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
-			if (mask & (1u << i)) {
-				esb_send_remote_command_sens_tx(i, x, y, z, token);
-			}
-		}
-		remote_hid_arm_expected(mask, token);
+		remote_hid_job = REMOTE_HID_JOB_SENS_SET_ALL;
+		remote_hid_job_sens[0] = x;
+		remote_hid_job_sens[1] = y;
+		remote_hid_job_sens[2] = z;
+		k_work_submit_to_queue(&rssi_wq, &remote_hid_job_work);
 		return RCV_HID_ST_STARTED;
 	}
 	if (target_id >= MAX_TRACKERS) {
@@ -939,10 +940,8 @@ uint8_t rcv_cmd_remote_flag(uint8_t target_id, uint8_t pong_flag)
 uint8_t rcv_cmd_remote_sens_set(uint8_t target_id, int16_t x, int16_t y, int16_t z)
 {
 	if (target_id == RCV_HID_TARGET_ALL) {
-		for (uint8_t i = 0; i < stored_trackers && i < MAX_TRACKERS; i++) {
-			esb_send_remote_command_sens(i, x, y, z);
-		}
-		return RCV_HID_ST_QUEUED;
+		uint32_t mask = esb_send_remote_command_sens_all_tx(x, y, z, 0);
+		return mask ? RCV_HID_ST_QUEUED : RCV_HID_ST_ENOENT;
 	}
 	if (target_id >= MAX_TRACKERS) {
 		return RCV_HID_ST_EINVAL;

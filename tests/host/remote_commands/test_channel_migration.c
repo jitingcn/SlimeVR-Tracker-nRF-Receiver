@@ -33,6 +33,7 @@ static void host_warning(const char *format, ...) { (void)format; }
 #define RCV_HID_ST_EINVAL 1
 #define RCV_HID_ST_ENOENT 2
 #define RCV_HID_ST_EBUSY 3
+#define RCV_HID_ST_QUEUED 6
 #define ESB_PONG_FLAG_DATA_COLLECT_OFF 35
 #define ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF 53
 typedef int atomic_t;
@@ -257,6 +258,7 @@ enum { REMOTE_HID_IDLE = 0, REMOTE_HID_ACTIVE, REMOTE_HID_FINISHING };
 enum {
     REMOTE_HID_JOB_NONE = 0,
     REMOTE_HID_JOB_FLAG_ALL,
+    REMOTE_HID_JOB_SENS_SET_ALL,
     REMOTE_HID_JOB_SENS_AUTO_ALL,
     REMOTE_HID_JOB_TEST_ON_ALL,
     REMOTE_HID_JOB_TEST_OFF_ALL,
@@ -265,6 +267,7 @@ enum {
 static int remote_hid_job, remote_hid_pending, remote_hid_expected, remote_hid_confirmed;
 static uint8_t remote_hid_seq, remote_hid_opcode, remote_hid_flag;
 static uint8_t remote_hid_job_flag, remote_hid_job_axis;
+static int16_t remote_hid_job_sens[3];
 static uint16_t remote_hid_job_rev, remote_hid_job_tps;
 static uint16_t remote_hid_next_token, remote_hid_cmd_token;
 static uint16_t remote_wom_token, remote_wom_minutes;
@@ -666,6 +669,42 @@ static void test_hid_sens_wire_values(void) {
     assert(hid_status == RCV_HID_ST_OK && hid_completions == 1);
 }
 
+static void test_sens_all_active_scan(void) {
+    reset(4);
+    remote_confirm_cb = on_remote_confirm;
+    stored_tracker_addr[3] = 0;
+    tracker_slots[0].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    tracker_slots[1].stats.last_packet_time = now - 1;
+    tracker_slots[2].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    tracker_slots[3].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    int64_t scan_start = now;
+    assert(rcv_cmd_remote_sens_set_hid(19, ESB_PONG_FLAG_SENS_SET, RCV_HID_TARGET_ALL,
+                                      100, 200, 300) == RCV_HID_ST_STARTED);
+    assert(now == scan_start && hid_timer_due == -1);
+    assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+    remote_hid_job_handler(NULL);
+    assert(now == scan_start + REMOTE_COMMAND_ACTIVE_SCAN_MS);
+    assert(remote_hid_expected == (BIT(0) | BIT(2)));
+    assert(tracker_slots[1].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+    assert(tracker_slots[3].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+    echo(0, ESB_PONG_FLAG_SENS_SET);
+    assert(hid_completions == 0);
+    echo(2, ESB_PONG_FLAG_SENS_SET);
+    assert(!remote_hid_pending && hid_status == RCV_HID_ST_OK && hid_completions == 1);
+
+    ++now;
+    assert(rcv_cmd_remote_sens_set_hid(20, ESB_PONG_FLAG_SENS_SET, RCV_HID_TARGET_ALL,
+                                      100, 200, 300) == RCV_HID_ST_STARTED);
+    remote_hid_job_handler(NULL);
+    assert(!remote_hid_pending && hid_status == RCV_HID_ST_ENOENT && hid_completions == 2);
+    assert(hid_timer_due == -1);
+    assert(rcv_cmd_remote_sens_set(RCV_HID_TARGET_ALL, 100, 200, 300) == RCV_HID_ST_ENOENT);
+    tracker_slots[2].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    assert(rcv_cmd_remote_sens_set(RCV_HID_TARGET_ALL, 100, 200, 300) == RCV_HID_ST_QUEUED);
+    assert(tracker_slots[2].tracker_remote_command == ESB_PONG_FLAG_SENS_SET);
+    assert(tracker_slots[0].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+}
+
 static void test_hid_timeout_cancellation(void) {
     reset(3);
     remote_hid_pending = remote_hid_expected = remote_hid_confirmed = 0;
@@ -758,7 +797,11 @@ static void test_hid_timeout_cancellation(void) {
 
     /* 5. Multi-target timeout clears unconfirmed slots without touching a confirmed slot's new command. */
     hid_status = -1;
+    for (uint8_t id = 0; id < 3; ++id) {
+        tracker_slots[id].stats.last_packet_time = now + REMOTE_COMMAND_ACTIVE_SCAN_MS;
+    }
     assert(rcv_cmd_remote_sens_set_hid(6, ESB_PONG_FLAG_SENS_SET, RCV_HID_TARGET_ALL, 100, 200, 300) == RCV_HID_ST_STARTED);
+    remote_hid_job_handler(NULL);
     echo(0, ESB_PONG_FLAG_SENS_SET);
     assert(remote_hid_pending && hid_status == -1);
     esb_send_remote_command_sens(0, 900, 900, 900);
@@ -2075,6 +2118,7 @@ int main(void) {
     test_hid_then_console_coalescing();
     test_broadcast_publication_confirmations();
     test_hid_sens_wire_values();
+    test_sens_all_active_scan();
     test_sticky_early_confirmations();
     test_sticky_armed_confirmations();
     test_empty_unicast_preserves_sticky_policy();

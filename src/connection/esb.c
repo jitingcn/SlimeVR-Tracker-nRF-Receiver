@@ -5943,6 +5943,20 @@ static uint32_t esb_scan_active_mask(int64_t scan_start_time)
 	return mask;
 }
 
+uint32_t esb_send_remote_command_sens_all_tx(int16_t x, int16_t y, int16_t z, uint16_t token)
+{
+	int64_t scan_start_time = k_uptime_get();
+	k_msleep(REMOTE_COMMAND_ACTIVE_SCAN_MS);
+
+	uint32_t mask = esb_scan_active_mask(scan_start_time);
+	for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
+		if ((mask & BIT(i)) && !esb_send_remote_command_sens_tx(i, x, y, z, token)) {
+			mask &= ~BIT(i);
+		}
+	}
+	return mask;
+}
+
 static void esb_publish_flag_mask(uint8_t command_flag, uint32_t mask, uint16_t token)
 {
 	for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
