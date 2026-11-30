@@ -63,8 +63,7 @@
 #define RCV_HID_OTA_TYPE_MIN 0xF0
 #define RCV_HID_OTA_TYPE_MAX 0xF7
 
-/* Request flags (byte [3]) */
-#define RCV_HID_FLAG_MORE 0x01
+/* Request byte [3] is reserved; send zero. */
 
 /* Target id 0xFF = all active trackers (console "all") */
 #define RCV_HID_TARGET_ALL 0xFF
@@ -100,22 +99,6 @@
  */
 #define RCV_HID_WOM_RESULT 1
 #define RCV_HID_WOM_SUMMARY 2
-
-static inline bool rcv_hid_opcode_is_tracker(uint8_t op)
-{
-	return op >= RCV_HID_OP_TRACKER_MIN && op <= RCV_HID_OP_TRACKER_MAX;
-}
-
-static inline bool rcv_hid_opcode_is_dongle(uint8_t op)
-{
-	if (op < RCV_HID_OP_DONGLE_MIN || op > RCV_HID_OP_DONGLE_MAX) {
-		return false;
-	}
-	if (op >= RCV_HID_OTA_TYPE_MIN && op <= RCV_HID_OTA_TYPE_MAX) {
-		return false;
-	}
-	return true;
-}
 
 static inline bool rcv_hid_opcode_is_pong_flag(uint8_t op)
 {
