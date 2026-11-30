@@ -18,7 +18,7 @@ CASES = [
     'crc_settings_later', 'crc_settings_ok', 'crc_settings_mismatch', 'verify_enqueue_error',
     'activate_enqueue_error', 'admission_complete', 'admission_error',
     'activation_eligibility', 'slot_boundary', 'slot_reuse_crc',
-    'raw_stop_admission',
+    'raw_stop_admission', 'acl_admission',
     'slot_tail_short', 'slot_tail_padded', 'slot_exact_page', 'slot_blocked',
     'slot_queue_failure', 'slot_erase_failure', 'slot_write_failure',
     'slot_abort_partial', 'slot_join_timeout', 'slot_immediate',

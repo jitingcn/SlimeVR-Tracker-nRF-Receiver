@@ -18,6 +18,12 @@
 #define __ASSERT_NO_MSG(x) assert(x)
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define MAX(a,b) ((a)>(b)?(a):(b))
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define ROUND_UP(n,a) (((n)+(a)-1)/(a)*(a))
+#define ACL_ACL_PERM_WRITE_Msk (1u<<1)
+#define ACL_ACL_PERM_READ_Msk (1u<<2)
+static struct { struct { uint32_t ADDR, SIZE, PERM; } ACL[8]; } acl;
+#define NRF_ACL (&acl)
 #define CONFIG_SOC_NRF52840 1
 #if TEST_MCUBOOT
 #define CONFIG_BOOTLOADER_MCUBOOT 1
@@ -436,6 +442,31 @@ static void raw_stop_admission(void) {
     assert(raw_stop_calls == 2 && creates == 1 && rcv_ota.state == RCV_OTA_READY);
     command(HID_OTA_ABORT);
 }
+static void acl_admission(void) {
+    const uint32_t size=4097;
+    const uint32_t page=RCV_OTA_FLASH_PAGE_SIZE;
+    const struct { uint32_t addr, perm; bool rejected; } regions[]={
+        {RCV_OTA_FLASH_BASE,ACL_ACL_PERM_WRITE_Msk,!TEST_MCUBOOT},
+        {RCV_OTA_FLASH_BASE+page,ACL_ACL_PERM_WRITE_Msk,!TEST_MCUBOOT},
+        {RCV_OTA_FLASH_END-page,ACL_ACL_PERM_READ_Msk,!TEST_MCUBOOT},
+        {RCV_OTA_BOOTLOADER_SETTINGS_ADDR,ACL_ACL_PERM_WRITE_Msk,TEST_UF2},
+        {RCV_OTA_FLASH_BASE+2*page,ACL_ACL_PERM_WRITE_Msk,false},
+        {RCV_OTA_FLASH_BASE,0,false},
+    };
+    for(size_t i=0;i<ARRAY_SIZE(regions);i++) {
+        acl.ACL[7]=(typeof(acl.ACL[7])){regions[i].addr,page,regions[i].perm};
+        unsigned old_creates=creates,old_erases=erases,old_raw_stop_calls=raw_stop_calls;
+        begin(size);
+        if(regions[i].rejected) {
+            assert(!receiver_ota_is_active() && last_status[2]==OTA_STATUS_FLASH_ERROR);
+            assert(creates==old_creates && erases==old_erases && raw_stop_calls==old_raw_stop_calls);
+        } else {
+            assert(rcv_ota.state==RCV_OTA_READY && last_status[2]==OTA_STATUS_READY);
+            assert(creates==old_creates+1);
+        }
+        command(HID_OTA_ABORT);
+    }
+}
 /* CRC_SETTINGS_CASES */
 int main(int argc,char **argv) {
     assert(argc==2);
@@ -456,6 +487,7 @@ int main(int argc,char **argv) {
     else if(!strcmp(argv[1],"admission_error")) admission_race(true);
     else if(!strcmp(argv[1],"activation_eligibility")) activation_eligibility();
     else if(!strcmp(argv[1],"raw_stop_admission")) raw_stop_admission();
+    else if(!strcmp(argv[1],"acl_admission")) acl_admission();
     else if(!strcmp(argv[1],"data_payload")) data_payload_cases();
     else if(!strcmp(argv[1],"abort")) { command(HID_OTA_ABORT); assert(joins==0); begin(256); command(HID_OTA_ABORT); assert(joins==1 && rcv_ota.state==RCV_OTA_IDLE); begin(512); command(HID_OTA_ABORT); assert(joins==2 && creates==2); }
     else abort();

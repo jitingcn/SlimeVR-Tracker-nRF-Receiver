@@ -415,6 +415,34 @@ static void rcv_ota_send_status_code(uint8_t status_code)
 
 /* ── BEGIN ────────────────────────────────────────────────────────── */
 
+#if !RCV_OTA_USE_MCUBOOT
+static bool rcv_ota_range_acl_protected(uint32_t start, uint32_t size, uint32_t access)
+{
+	uint32_t end = start + size;
+
+	for (uint32_t i = 0; i < ARRAY_SIZE(NRF_ACL->ACL); i++) {
+		uint32_t r_start = NRF_ACL->ACL[i].ADDR;
+		uint32_t r_size = NRF_ACL->ACL[i].SIZE;
+		uint32_t r_perm = NRF_ACL->ACL[i].PERM;
+
+		if (r_size == 0u || !(r_perm & access)) {
+			continue;
+		}
+		uint32_t r_end = r_start + r_size;
+
+		if (r_end < r_start) {
+			r_end = UINT32_MAX;
+		}
+		if (start < r_end && r_start < end) {
+			LOG_ERR("RCV OTA: ACL[%u] blocks required access to 0x%08X..0x%08X",
+				i, r_start, r_end);
+			return true;
+		}
+	}
+	return false;
+}
+#endif
+
 static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 {
 	if (len < 64) {
@@ -576,14 +604,15 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	return;
 #else
 	/* Calculate staging area (page-aligned, at end of app partition) */
+	uint32_t target_flash_base = RCV_OTA_USE_MCUBOOT ? 0 :
+		(flash_base != 0 ? flash_base : RCV_OTA_FLASH_BASE);
 #if RCV_OTA_USE_MCUBOOT
 	uint32_t staging_base = secondary->fa_off + image_offset;
 	uint32_t secondary_size = secondary->fa_size;
 	flash_area_close(secondary);
 #else
-	uint32_t image_pages = (image_size + RCV_OTA_FLASH_PAGE_SIZE - 1) / RCV_OTA_FLASH_PAGE_SIZE;
-	uint32_t staging_base = RCV_OTA_FLASH_END - (image_pages * RCV_OTA_FLASH_PAGE_SIZE);
-	staging_base &= ~(RCV_OTA_FLASH_PAGE_SIZE - 1);
+	uint32_t aligned_size = ROUND_UP(image_size, RCV_OTA_FLASH_PAGE_SIZE);
+	uint32_t staging_base = RCV_OTA_FLASH_END - aligned_size;
 
 	/* Verify staging doesn't overlap running firmware (or final image region) */
 	extern char _flash_used[];
@@ -594,6 +623,18 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota.error_code = OTA_STATUS_SIZE_ERROR;
 		rcv_ota_send_status();
+		return;
+	}
+
+	/* The copier compares both ranges; the writer and copier also erase whole pages. */
+	const uint32_t access = ACL_ACL_PERM_READ_Msk | ACL_ACL_PERM_WRITE_Msk;
+	if (rcv_ota_range_acl_protected(target_flash_base, aligned_size, access) ||
+	    rcv_ota_range_acl_protected(staging_base, aligned_size, access) ||
+	    (RCV_OTA_NEEDS_BL_SETTINGS &&
+	     rcv_ota_range_acl_protected(RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
+					RCV_OTA_FLASH_PAGE_SIZE, access))) {
+		rcv_ota.state = RCV_OTA_IDLE;
+		rcv_ota_send_status_code(OTA_STATUS_FLASH_ERROR);
 		return;
 	}
 #endif
@@ -610,8 +651,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	rcv_ota.total_packets = total_packets;
 	rcv_ota.staging_base = staging_base;
 	rcv_ota.page_buf_flash_addr = staging_base;
-	rcv_ota.target_flash_base = RCV_OTA_USE_MCUBOOT ? 0 :
-		((flash_base != 0) ? flash_base : RCV_OTA_FLASH_BASE);
+	rcv_ota.target_flash_base = target_flash_base;
 	rcv_ota.state = RCV_OTA_READY;
 
 #if !RCV_OTA_USE_MCUBOOT
@@ -632,7 +672,8 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	}
 	LOG_INF("RCV OTA: MCUboot update image at 0x%05X", staging_base);
 #else
-	LOG_INF("RCV OTA: staging at 0x%05X (%u pages)", staging_base, image_pages);
+	LOG_INF("RCV OTA: staging at 0x%05X (%u pages)",
+		staging_base, aligned_size / RCV_OTA_FLASH_PAGE_SIZE);
 #endif
 
 	/* Start background flash writer thread */
@@ -1190,17 +1231,6 @@ static void rcv_ota_activate_and_reset(void)
 	LOG_WRN("RCV OTA: Copying %u bytes from staging 0x%05X to final 0x%05X",
 		rcv_ota.image_size, rcv_ota.staging_base, rcv_ota.target_flash_base);
 
-	/* Diagnostic: dump ACL regions to identify write-protected areas */
-	volatile uint32_t *acl_base = (volatile uint32_t *)0x4001E800;
-	for (int i = 0; i < 8; i++) {
-		uint32_t addr = acl_base[i * 4];
-		uint32_t size = acl_base[i * 4 + 1];
-		uint32_t perm = acl_base[i * 4 + 2];
-		if (size > 0) {
-			LOG_WRN("ACL[%d]: addr=0x%08X size=0x%X perm=0x%X", i, addr, size, perm);
-		}
-	}
-
 	k_msleep(200);
 
 	/* Copy flash copier function to RAM */
@@ -1247,32 +1277,6 @@ static void rcv_ota_refuse(uint8_t code)
 	rcv_ota.error_code = code;
 	rcv_ota_send_status();
 	rcv_ota.state = RCV_OTA_IDLE;
-}
-
-static bool rcv_ota_range_acl_protected(uint32_t start, uint32_t size)
-{
-	uint32_t end = start + size;
-
-	for (uint32_t i = 0; i < 8u; i++) {
-		uint32_t r_start = NRF_ACL->ACL[i].ADDR;
-		uint32_t r_size = NRF_ACL->ACL[i].SIZE;
-		uint32_t r_perm = NRF_ACL->ACL[i].PERM;
-
-		if (r_size == 0u || !(r_perm & ACL_ACL_PERM_WRITE_Msk)) {
-			continue;
-		}
-		uint32_t r_end = r_start + r_size;
-
-		if (r_end < r_start) {
-			r_end = UINT32_MAX;
-		}
-		if (start < r_end && r_start < end) {
-			LOG_ERR("RCV OTA: ACL[%u] write-protects 0x%08X..0x%08X",
-				i, r_start, r_end);
-			return true;
-		}
-	}
-	return false;
 }
 
 static bool rcv_ota_find_hid_endpoints(uint8_t *in_ep_out, uint8_t *out_ep_out)
@@ -1383,7 +1387,7 @@ static void rcv_ota_enter_ram_engine(uint32_t image_size, uint32_t image_crc32,
 		rcv_ota_refuse(OTA_STATUS_SIZE_ERROR);
 		return;
 	}
-	if (rcv_ota_range_acl_protected(RCV_OTA_FLASH_BASE, aligned_size)) {
+	if (rcv_ota_range_acl_protected(RCV_OTA_FLASH_BASE, aligned_size, ACL_ACL_PERM_WRITE_Msk)) {
 		rcv_ota_refuse(OTA_STATUS_FLASH_ERROR);
 		return;
 	}
