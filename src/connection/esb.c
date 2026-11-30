@@ -179,6 +179,12 @@ struct tracker_slot {
 	uint8_t wom_first_ping_counter;
 	uint16_t last_raw_seq;
 	bool last_raw_valid;
+#ifdef CONFIG_DATA_COLLECT
+	uint8_t raw_off; /* OFF for the START already advertised on air */
+	uint8_t raw_off_first_ping;
+	bool raw_off_advertised;
+	bool raw_off_pending;
+#endif
 #if defined(CONFIG_RELAY)
 	bool query_advertised;
 	uint8_t relay_unclocked_pings;
@@ -208,6 +214,9 @@ struct tracker_slot {
 	uint16_t remote_cmd_token;
 #if defined(CONFIG_RELAY)
 	uint16_t wom_stage_budget_ms;
+#endif
+#ifdef CONFIG_DATA_COLLECT
+	uint32_t raw_off_activity_ms;
 #endif
 	struct packet_stats stats;
 	uint32_t decision_received;
@@ -1662,12 +1671,51 @@ int esb_radio_operation_begin(void)
 	return radio_operation_begin(false, true);
 }
 
+int esb_radio_tracker_ota_begin(void)
+{
+	return radio_operation_begin(true, true);
+}
+
 int esb_radio_self_ota_begin(void)
 {
-	return radio_operation_begin(false, false);
+	return radio_operation_begin(true, false);
 }
 
 #ifdef CONFIG_DATA_COLLECT
+int esb_ota_stop_collection(void)
+{
+	/* The OTA owner already holds the radio gate; RX still runs during the wait. */
+	if (data_collect_batch_is_active()) {
+		data_collect_batch_stop();
+	} else {
+		data_collect_stop();
+	}
+
+	/* A pending OFF only holds other updates while its START or raw data is recent. */
+	const uint32_t wait_ms = 4000;
+	uint32_t started = k_uptime_get_32();
+	for (;;) {
+		uint32_t pending = 0;
+		unsigned int key = irq_lock();
+		uint32_t now = k_uptime_get_32();
+		for (uint8_t id = 0; id < MAX_TRACKERS; id++) {
+			const struct tracker_slot *slot = &tracker_slots[id];
+			if (slot->raw_off_pending && now - slot->raw_off_activity_ms < wait_ms) {
+				pending |= BIT(id);
+			}
+		}
+		irq_unlock(key);
+		if (!pending) {
+			return 0;
+		}
+		if (now - started >= wait_ms) {
+			LOG_WRN("OTA: active trackers have not confirmed raw OFF: mask=0x%x", pending);
+			return -ETIMEDOUT;
+		}
+		k_msleep(25);
+	}
+}
+
 static int esb_radio_collection_begin(void)
 {
 	int err = radio_operation_begin(true, true);
@@ -3435,6 +3483,17 @@ static void esb_ack_handler_cb(
 		bool relay_ota_wait = esb_relay_profile_active_locked();
 		staged_pong = relay_capable && (tdma_staged_pong_mask(rx_ticks) & BIT(tracker_id));
 #endif
+#ifdef CONFIG_DATA_COLLECT
+		struct tracker_slot *slot = &tracker_slots[tracker_id];
+		bool raw_peer = tracker_id < stored_trackers && pipe_id == 1U + tracker_id % 7U;
+		bool raw_off = raw_peer && slot->raw_off_pending;
+		if (raw_off && slot->raw_off_advertised && counter != slot->raw_off_first_ping &&
+		    ping_ack_flag == slot->raw_off) {
+			slot->raw_off = 0;
+			slot->raw_off_pending = false;
+			raw_off = false;
+		}
+#endif
 		if (!channel_confirm && !staged_pong) {
 			cmd = tracker_slots[tracker_id].tracker_remote_command;
 #if defined(CONFIG_RELAY)
@@ -3480,6 +3539,22 @@ static void esb_ack_handler_cb(
 				   !esb_ota_relay_is_active()) {
 				cmd = ESB_PONG_FLAG_OTA_UNSUPPRESS;
 			}
+#ifdef CONFIG_DATA_COLLECT
+			/* OFF must survive independent commands, even for a non-OTA target. */
+			if (raw_off && !ota_aborting) {
+				cmd = slot->raw_off;
+				if (!slot->raw_off_advertised) {
+					slot->raw_off_first_ping = counter;
+					slot->raw_off_advertised = true;
+				}
+			} else if (raw_peer && !slot->raw_off &&
+				   (cmd == ESB_PONG_FLAG_DATA_COLLECT_ON || cmd == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) &&
+				   (ping_ack_flag == ESB_PONG_FLAG_DATA_COLLECT_OFF ||
+				    ping_ack_flag == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF)) {
+				/* Drain the old OFF echo before starting another capture. */
+				cmd = ESB_PONG_FLAG_NORMAL;
+			}
+#endif
 			/* Drain a previous tracker outcome before issuing a new WOM
 			 * transaction. In particular, receiver reboot must not reuse a
 			 * token against a still-cached success or error on the tracker. */
@@ -3662,6 +3737,9 @@ static void esb_ack_handler_cb(
 		/* Only a direct normal PING may start OTA, once native TDMA is active. */
 		if (!channel_confirm && !staged_pong && tracker_id < stored_trackers
 		    && pipe_id == 1U + tracker_id % 7U
+#ifdef CONFIG_DATA_COLLECT
+		    && !raw_off
+#endif
 #if defined(CONFIG_RELAY)
 		    && !relay_ota_wait
 #endif
@@ -3672,6 +3750,14 @@ static void esb_ack_handler_cb(
 				*has_ack_payload = true;
 			}
 		}
+#ifdef CONFIG_DATA_COLLECT
+		if (raw_peer && ack_payload->data[0] == ESB_PONG_TYPE &&
+		    (cmd == ESB_PONG_FLAG_DATA_COLLECT_ON || cmd == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON)) {
+			slot->raw_off = cmd == ESB_PONG_FLAG_DATA_COLLECT_ON ?
+				ESB_PONG_FLAG_DATA_COLLECT_OFF : ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF;
+			slot->raw_off_activity_ms = k_uptime_get_32();
+		}
+#endif
 #if defined(CONFIG_RELAY)
 		if (cmd == ESB_PONG_FLAG_OTA_QUERY_INFO && *has_ack_payload &&
 		    ack_payload->data[0] == ESB_PONG_TYPE && ack_payload->data[7] == cmd &&
@@ -3718,6 +3804,22 @@ static void esb_ack_handler_cb(
 		}
 		return;
 	}
+
+#ifdef CONFIG_DATA_COLLECT
+	if (data_length > ESB_PING_LEN && pdu_data[0] >= ESB_RAW_IMU_TYPE && pdu_data[0] <= ESB_RAW_CAL_TYPE) {
+		uint8_t id = pdu_data[1];
+		if (id < stored_trackers && id < MAX_TRACKERS && pipe_id == 1U + id % 7U) {
+			struct tracker_slot *slot = &tracker_slots[id];
+			if (!slot->raw_off) {
+				bool batch = data_collect_batch_is_target(id);
+				slot->raw_off = batch ? ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF : ESB_PONG_FLAG_DATA_COLLECT_OFF;
+				slot->raw_off_pending = !batch && !data_collect_is_target(id);
+				slot->raw_off_advertised = false;
+			}
+			slot->raw_off_activity_ms = k_uptime_get_32();
+		}
+	}
+#endif
 
 	/* ---- Raw data ARQ (type 0x10/0x13, single-target collection only) ---- */
 	if (data_length >= 4 && (pdu_data[0] == ESB_RAW_IMU_TYPE || pdu_data[0] == ESB_RAW_IMU_QUAT_TYPE)) {
@@ -4991,13 +5093,16 @@ static void event_handler(struct esb_evt const *event)
 							tracker_slots[tracker_id].last_raw_valid = true;
 						}
 						data_collect_write(rx_payload.data, rx_payload.length, rx_payload.rssi);
-					} else if (!data_collect_is_active() && !data_collect_batch_is_active()) {
+					}
+#ifndef CONFIG_DATA_COLLECT
+					else if (!data_collect_is_active() && !data_collect_batch_is_active()) {
 						uint8_t pending = tracker_slots[tracker_id].tracker_remote_command;
 						if (pending != ESB_PONG_FLAG_DATA_COLLECT_OFF &&
 						    pending != ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF) {
 							esb_send_remote_command(tracker_id, ESB_PONG_FLAG_DATA_COLLECT_OFF);
 						}
 					}
+#endif
 					break;
 				}
 				LOG_ERR("Wrong packet length: %d", rx_payload.length);
@@ -6195,6 +6300,21 @@ void esb_send_remote_command(uint8_t tracker_id, uint8_t command_flag)
 
 void esb_publish_remote_command_locked(uint8_t tracker_id, uint8_t command_flag, uint8_t arg)
 {
+#ifdef CONFIG_DATA_COLLECT
+	if (command_flag == ESB_PONG_FLAG_DATA_COLLECT_OFF ||
+	    command_flag == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF) {
+		if (tracker_slots[tracker_id].raw_off && !tracker_slots[tracker_id].raw_off_pending) {
+			tracker_slots[tracker_id].raw_off_pending = true;
+			tracker_slots[tracker_id].raw_off_advertised = false;
+		}
+		if (tracker_slots[tracker_id].tracker_remote_command == ESB_PONG_FLAG_DATA_COLLECT_ON ||
+		    tracker_slots[tracker_id].tracker_remote_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
+			tracker_slots[tracker_id].tracker_remote_command = ESB_PONG_FLAG_NORMAL;
+			tracker_slots[tracker_id].remote_cmd_token = 0;
+		}
+		return;
+	}
+#endif
 	if (command_flag == ESB_PONG_FLAG_DATA_COLLECT_ON ||
 	    command_flag == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
 		tracker_slots[tracker_id].last_raw_valid = false;

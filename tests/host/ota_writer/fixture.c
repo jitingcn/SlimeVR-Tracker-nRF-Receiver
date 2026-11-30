@@ -55,6 +55,12 @@ static int esb_radio_self_ota_begin(void) {
 }
 static void esb_radio_operation_end(void) { assert(radio_owned); radio_owned = false; }
 static void esb_auto_loss_invalidate(void) {}
+static bool raw_off_timeout;
+static unsigned raw_stop_calls;
+static int esb_ota_stop_collection(void) {
+    raw_stop_calls++;
+    return raw_off_timeout ? -ETIMEDOUT : 0;
+}
 struct device { int unused; } device;
 #define DEVICE_DT_GET(x) (&device)
 static bool device_is_ready(const struct device *d) { return true; }
@@ -418,6 +424,18 @@ static void activation_eligibility(void) {
     assert(rcv_ota.state==RCV_OTA_VERIFYING && command_puts[WRITER_CMD_ACTIVATE]==0);
     command(HID_OTA_ABORT);
 }
+static void raw_stop_admission(void) {
+    command(HID_OTA_QUERY_INFO);
+    assert(raw_stop_calls == 0);
+    raw_off_timeout = true;
+    begin(2048);
+    assert(raw_stop_calls == 1 && last_status[2] == OTA_STATUS_TIMEOUT);
+    assert(!radio_owned && rcv_ota.state == RCV_OTA_IDLE && creates == 0 && erases == 0);
+    raw_off_timeout = false;
+    begin(2048);
+    assert(raw_stop_calls == 2 && creates == 1 && rcv_ota.state == RCV_OTA_READY);
+    command(HID_OTA_ABORT);
+}
 /* CRC_SETTINGS_CASES */
 int main(int argc,char **argv) {
     assert(argc==2);
@@ -437,6 +455,7 @@ int main(int argc,char **argv) {
     else if(!strcmp(argv[1],"admission_complete")) admission_race(false);
     else if(!strcmp(argv[1],"admission_error")) admission_race(true);
     else if(!strcmp(argv[1],"activation_eligibility")) activation_eligibility();
+    else if(!strcmp(argv[1],"raw_stop_admission")) raw_stop_admission();
     else if(!strcmp(argv[1],"data_payload")) data_payload_cases();
     else if(!strcmp(argv[1],"abort")) { command(HID_OTA_ABORT); assert(joins==0); begin(256); command(HID_OTA_ABORT); assert(joins==1 && rcv_ota.state==RCV_OTA_IDLE); begin(512); command(HID_OTA_ABORT); assert(joins==2 && creates==2); }
     else abort();

@@ -26,12 +26,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
 from c_extract import extract_block
 
 radio_source = select_relay((source_root / 'src/connection/esb.c').read_text())
+begin_name = ('esb_radio_tracker_ota_begin' if 'int esb_radio_tracker_ota_begin(' in radio_source
+              else 'esb_radio_operation_begin')
 radio_functions = '\n\n'.join(
     extract_block(radio_source, r'^[\w \t*]+\b' + re.escape(name) +
                   r'\s*\([^;{}]*\)\s*\{')
-    for name in ('radio_operation_begin', 'esb_radio_operation_begin',
+    for name in ('radio_operation_begin', begin_name,
                  'esb_radio_operation_end')
 )
+radio_functions = radio_functions.replace(f'int {begin_name}(', 'int esb_radio_tracker_ota_begin(')
 radio_startup = extract_block(radio_source, r"^enum esb_radio_startup \{", semicolon=True)
 radio_functions = (radio_startup + "\nstatic atomic_t radio_startup_state = ESB_RADIO_READY;\n\n"
                    + radio_functions)
@@ -41,7 +44,7 @@ radio_functions = (radio_startup + "\nstatic atomic_t radio_startup_state = ESB_
 assignment = re.compile(
     r'(?m)^(?P<indent>[ \t]*)'
     r'(?P<lhs>[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*|\[[^\]\n]+\])*'
-    r'(?:->|\.)pending_cmd_(?:type|len|set_ticks|send_count))'
+    r'(?:->|\.)pending_cmd_(?:type|begin_crc|set_ticks|send_count))'
     r'[ \t]*(?P<op>(?:=(?!=)|\+=|-=)[^;\n]*|\+\+|--);'
 )
 
@@ -73,7 +76,8 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
     for name, source, enabled, relay in builds:
         executable = root / name
         subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
-            *(['-DCONFIG_RELAY=1'] if relay else []), '-std=c11', '-O0', '-g', '-Wall', '-Wextra',
+            *(['-DCONFIG_RELAY=1', '-DCONFIG_DATA_COLLECT=1'] if relay else []),
+            '-std=c11', '-O0', '-g', '-Wall', '-Wextra',
             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
             '-I', str(root), '-I', str(source_root / 'src'),
             f'-DRELAY_SOURCE="{source}"', f'-DINSTRUMENTED={enabled}',

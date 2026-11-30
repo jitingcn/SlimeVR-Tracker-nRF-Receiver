@@ -561,19 +561,27 @@ static void begin_target(const uint8_t *data, size_t len)
 				break;
 			}
 			acquired_radio = true;
+			if (esb_ota_stop_collection()) {
+				status = OTA_STATUS_TIMEOUT;
+				break;
+			}
 			continue;
 		}
 
 		if (first) {
 			reset_session_locked();
 			memcpy(ota_relay.begin_body, &pkt[2], sizeof(ota_relay.begin_body));
+			for (size_t i = 0; i < OTA_TX_RING_SIZE; i++) {
+				ota_relay.ring[i].length = 0;
+			}
 		}
 		ota_relay.target_ids[ota_relay.num_targets++] = tracker_id;
 		t->participating = true;
 		t->status = OTA_STATUS_IDLE;
 		t->next_seq = 0;
 		t->last_hid_forward_time = 0;
-		set_pending_command_locked(t, pkt, sizeof(pkt), now);
+		t->pending_cmd_begin_crc = begin_crc;
+		set_pending_command_locked(t, ESB_OTA_BEGIN_TYPE, now);
 		ota_relay.active = true;
 		ota_abort_expiry_ticks[tracker_id] = 0;
 		ota_abort_valid[tracker_id] = false;

@@ -195,6 +195,8 @@ uint8_t stored_trackers = 4;
 typedef int atomic_t;
 static atomic_t radio_operation_busy;
 static bool esb_radio_fault, receiver_ota_active, collect_active, collect_batch_active;
+static bool raw_stop_timeout;
+static unsigned raw_stops;
 #define radio_owned (radio_operation_busy != 0)
 static unsigned radio_begins, radio_ends, loss_invalidations, abort_clears;
 static unsigned radio_claims, radio_releases;
@@ -231,6 +233,17 @@ void esb_relay_ota_end(void)
 static bool receiver_ota_is_active(void) { return receiver_ota_active; }
 static bool data_collect_is_active(void) { return collect_active; }
 static bool data_collect_batch_is_active(void) { return collect_batch_active; }
+#ifdef CONFIG_DATA_COLLECT
+int esb_ota_stop_collection(void)
+{
+    assert(radio_owned && !irq_mask);
+    if (collect_active || collect_batch_active) {
+        raw_stops++;
+        collect_active = collect_batch_active = false;
+    }
+    return raw_stop_timeout ? -ETIMEDOUT : 0;
+}
+#endif
 static int atomic_get(const atomic_t *value) { return *value; }
 static bool atomic_cas(atomic_t *value, int old, int next)
 {
@@ -264,13 +277,13 @@ void esb_clear_remote_ota_abort(uint8_t id)
     assert(!esb_ota_relay_abort_pending(id));
     abort_clears++;
 }
-#define esb_radio_operation_begin production_esb_radio_operation_begin
+#define esb_radio_tracker_ota_begin production_esb_radio_tracker_ota_begin
 #define esb_radio_operation_end production_esb_radio_operation_end
 #include RADIO_SOURCE
 #undef esb_radio_operation_end
-#undef esb_radio_operation_begin
+#undef esb_radio_tracker_ota_begin
 
-int esb_radio_operation_begin(void)
+int esb_radio_tracker_ota_begin(void)
 {
     external_call();
     radio_begins++;
@@ -279,8 +292,11 @@ int esb_radio_operation_begin(void)
         radio_begin_hook = NULL;
         fn();
     }
-    return production_esb_radio_operation_begin();
+    return production_esb_radio_tracker_ota_begin();
 }
+#if EXPECT_UNSAFE
+int esb_radio_operation_begin(void) { return esb_radio_tracker_ota_begin(); }
+#endif
 void esb_radio_operation_end(void)
 {
     external_call();
@@ -415,6 +431,8 @@ static void reset_world(void)
     now_ticks = 100;
     stored_trackers = 4;
     esb_radio_fault = receiver_ota_active = collect_active = collect_batch_active = false;
+    raw_stop_timeout = false;
+    raw_stops = 0;
     radio_begins = radio_ends = loss_invalidations = abort_clears = 0;
     radio_claims = radio_releases = 0;
     command_count = report_count = 0;
@@ -532,9 +550,9 @@ static void confirm_verify(void) { status(0, 0x03, 0, 0); }
 
 static void test_publication_copy(void)
 {
-    for (size_t byte = 1; byte <= 64; byte++) {
+    for (size_t byte = 1; byte <= sizeof(ota_relay.begin_body); byte++) {
         reset_world();
-        watched_copy = ota_relay.tracker[0].pending_cmd_data;
+        watched_copy = ota_relay.begin_body;
         watched_byte = byte;
         copy_irq = take_ping_ack;
         begin(0, begin_b);
@@ -542,65 +560,53 @@ static void test_publication_copy(void)
         expect_ack(preempt_ack, begin_ack_b, 64);
         expect_ack(ack(0, 0), begin_ack_b, 64);
         assert(radio_begins == 1 && radio_ends == 1);
-
-        reset_world();
-        setup_ready(0);
-        simple(0xf5, 0);
-        watched_copy = ota_relay.tracker[1].pending_cmd_data;
-        watched_byte = byte;
-        copy_irq = take_ping_ack_one;
-        begin(1, begin_a);
-        assert(copy_fired && deferred_irqs == 1 && delivered_irqs == 1);
-        expect_ack(preempt_ack, begin_ack_a_one, 64);
-        expect_ack(ack(0, 0), verify_ack, 4);
     }
-    for (size_t byte = 1; byte <= 4; byte++) {
-        reset_world();
-        setup_ready(0);
-        simple(0xf5, 0);
-        expect_ack(ack_with_rx(0, NULL, 0), verify_ack, 4);
-        watched_copy = ota_relay.tracker[0].pending_cmd_data;
-        watched_byte = byte;
-        copy_irq = take_ack;
-        simple(0xf6, 0);
-        assert(copy_fired && deferred_irqs == 1 && delivered_irqs == 1);
-        expect_ack(preempt_ack, activate_ack, 4);
 
-        reset_world();
-        setup_ready(0);
-        simple(0xf5, 0);
-        watched_copy = ota_relay.tracker[0].pending_cmd_data;
-        watched_byte = byte;
-        copy_irq = confirm_verify;
-        simple(0xf6, 0);
-        assert(copy_fired && deferred_irqs == 1 && delivered_irqs == 1);
-        expect_ack(ack_with_rx(0, NULL, 0), activate_ack, 4);
-    }
+    reset_world();
+    setup_ready(0);
+    simple(0xf5, 0);
+    next_spin_unlock_irq = take_ping_ack_one;
+    begin(1, begin_a);
+    assert(deferred_irqs == 1 && delivered_irqs == 1);
+    expect_ack(preempt_ack, begin_ack_a_one, 64);
+    expect_ack(ack(0, 0), verify_ack, 4);
+
+    reset_world();
+    setup_ready(0);
+    simple(0xf5, 0);
+    next_spin_unlock_irq = confirm_verify;
+    simple(0xf6, 0);
+    assert(deferred_irqs == 1 && delivered_irqs == 1);
+    expect_ack(ack_with_rx(0, NULL, 0), activate_ack, 4);
 }
 
 static void test_publication_stores(void)
 {
 #if INSTRUMENTED
-    unsigned seen_fields = 0, points = 0;
-    for (unsigned point = 1; point < 32; point++) {
-        reset_world();
-        setup_ready(0);
-        simple(0xf5, 0);
-        watched_fields[0] = &ota_relay.tracker[0].pending_cmd_type;
-        watched_fields[1] = &ota_relay.tracker[0].pending_cmd_len;
-        watched_fields[2] = &ota_relay.tracker[0].pending_cmd_set_ticks;
-        watched_fields[3] = &ota_relay.tracker[0].pending_cmd_send_count;
-        store_target = point;
-        store_irq = take_ack;
-        simple(0xf6, 0);
-        seen_fields |= store_fields;
-        if (!store_fired) break;
-        points++;
-        assert(deferred_irqs == 1 && delivered_irqs == 1);
-        expect_ack(preempt_ack, activate_ack, 4);
-        expect_ack(ack_with_rx(0, NULL, 0), activate_ack, 4);
+    for (uint8_t id = 0; id < 2; id++) {
+        unsigned seen_fields = 0, points = 0;
+        for (unsigned point = 1; point < 32; point++) {
+            reset_world();
+            setup_ready(0);
+            simple(0xf5, 0);
+            struct ota_per_tracker *t = &ota_relay.tracker[id];
+            watched_fields[0] = &t->pending_cmd_type;
+            watched_fields[1] = id ? &t->pending_cmd_begin_crc : NULL;
+            watched_fields[2] = &t->pending_cmd_set_ticks;
+            watched_fields[3] = &t->pending_cmd_send_count;
+            store_target = point;
+            store_irq = id ? take_ping_ack_one : take_ack;
+            if (id) begin(id, begin_a);
+            else simple(0xf6, 0);
+            seen_fields |= store_fields;
+            if (!store_fired) break;
+            points++;
+            assert(deferred_irqs == 1 && delivered_irqs == 1);
+            expect_ack(preempt_ack, id ? begin_ack_a_one : activate_ack, id ? 64 : 4);
+            expect_ack(ack(id, 0), id ? begin_ack_a_one : activate_ack, id ? 64 : 4);
+        }
+        assert(points >= (id ? 4u : 3u) && seen_fields == (id ? 0x0f : 0x0d));
     }
-    assert(points >= 4 && seen_fields == 0x0f);
 #endif
 }
 
@@ -729,7 +735,7 @@ static void test_ring(void)
         setup_ready(0);
         data(0, 0xa1, 0xb2, 0xc3);
         expect_ack(ack(0, 0), data_a, 7);
-        watched_copy = &ota_relay.ring[0].data[4];
+        watched_copy = ota_relay.ring[0].data;
         watched_byte = byte;
         copy_irq = take_ack;
         data(0, 0xd4, 0xe5, 0xf6);
@@ -751,7 +757,7 @@ static void test_ring(void)
     expect_ack(ack(1, 0), first, 7);
     simple(0xf7, 1);
     assert(esb_ota_relay_is_active() && !esb_ota_relay_is_target(1));
-    watched_copy = &ota_relay.ring[0].data[4];
+    watched_copy = ota_relay.ring[0].data;
     watched_byte = 1;
     copy_irq = take_ack;
     data(128, 0xaa, 0xbb, 0xcc);
@@ -764,7 +770,7 @@ static void test_ring(void)
 
     reset_world();
     setup_ready(0);
-    watched_copy = &ota_relay.ring[0].data[4];
+    watched_copy = ota_relay.ring[0].data;
     watched_byte = 2;
     copy_irq = cancel_zero;
     data(0, 0xa1, 0xb2, 0xc3);
@@ -778,6 +784,23 @@ static void test_ring(void)
     expect_ack(ping_ack(0), begin_ack_a, 64);
     status(0, 0x01, 0, 0);
     assert(!ack(0, 0).has);
+    const uint8_t short_hid[] = {HID_OTA_DATA, 0xff, 0, 1, 0x42};
+    const uint8_t short_ack[] = {ESB_OTA_DATA_TYPE, 0, 0, 1, 0x42};
+    esb_ota_relay_process_hid(short_hid, sizeof(short_hid));
+    assert(!ack(0, 0).has);
+    simple(HID_OTA_VERIFY, 0);
+    expect_ack(ack(0, 0), verify_ack, sizeof(verify_ack));
+    expect_ack(ack(0, 1), short_ack, sizeof(short_ack));
+
+    reset_world();
+    setup_ready(1);
+    uint8_t full[65] = {HID_OTA_DATA, 0xff, 0xff, 0xff};
+    for (size_t i = 4; i < sizeof(full); i++) full[i] = (uint8_t)i;
+    esb_ota_relay_process_hid(full, sizeof(full));
+    full[0] = ESB_OTA_DATA_TYPE;
+    full[1] = 1;
+    expect_ack(ack(1, UINT16_MAX), full, 64);
+    assert(!ack(1, OTA_TX_RING_MASK).has);
 }
 
 static void fill_capacity(void)
@@ -791,10 +814,12 @@ static void test_reservation(void)
 {
     /* QUERY_INFO uses the query suspension path without disabling relay_coord. */
     reset_world();
+    collect_batch_active = true;
     simple(HID_OTA_QUERY_INFO, 2);
     assert(relay_queries == 1 && relay_suspends == 0);
     esb_ota_relay_console_cmd(2, "info");
     assert(relay_queries == 2 && relay_suspends == 0);
+    assert(collect_batch_active && raw_stops == 0);
 
     reset_world();
     radio_operation_busy = 1;
@@ -830,24 +855,39 @@ static void test_reservation(void)
     assert(radio_begins == 2 && radio_ends == 1 && !radio_owned);
     expect_ack(ping_ack(0), begin_ack_a, 64);
 
-    for (unsigned gate = 0; gate < 4; gate++) {
+    for (unsigned gate = 0; gate < 2; gate++) {
         reset_world();
         esb_radio_fault = gate == 0;
         receiver_ota_active = gate == 1;
-        collect_active = gate == 2;
-        collect_batch_active = gate == 3;
+        collect_active = true;
         begin(0, begin_a);
         assert(!esb_ota_relay_is_active() && !ack(0, 0).has);
         assert(radio_begins == 1 && radio_ends == 0 && !radio_owned);
-        assert(loss_invalidations == 0 && abort_clears == 0);
+        assert(loss_invalidations == 0 && abort_clears == 0 && collect_active && raw_stops == 0);
         expect_begin_status(0, 0, gate ? OTA_STATUS_IDLE : OTA_STATUS_ERROR,
                             gate ? OTA_BEGIN_DETAIL_BUSY : 0);
-        esb_radio_fault = receiver_ota_active = collect_active = collect_batch_active = false;
-        begin(0, begin_a);
-        assert(esb_ota_relay_is_target(0));
-        assert(radio_begins == 2 && radio_ends == 1 && !radio_owned);
-        expect_ack(ping_ack(0), begin_ack_a, 64);
     }
+    for (unsigned batch = 0; batch < 2; batch++) {
+        reset_world();
+        collect_active = !batch;
+        collect_batch_active = batch;
+        begin(0, begin_a);
+        assert(esb_ota_relay_is_target(0) && raw_stops == 1);
+        assert(!collect_active && !collect_batch_active);
+        begin(1, begin_a);
+        assert(esb_ota_relay_is_target(1) && raw_stops == 1);
+        assert(radio_begins == 1 && radio_ends == 1 && !radio_owned);
+        expect_ack(ping_ack(0), begin_ack_a, 64);
+        expect_ack(ping_ack(1), begin_ack_a_one, 64);
+        simple(HID_OTA_ABORT, 0xff);
+        assert(!collect_active && !collect_batch_active);
+    }
+    reset_world();
+    collect_active = raw_stop_timeout = true;
+    begin(0, begin_a);
+    expect_begin_status(0, 0, OTA_STATUS_TIMEOUT, 0);
+    assert(!esb_ota_relay_is_active() && !collect_active && !radio_owned);
+    assert(raw_stops == 1 && !ack(0, 0).has);
 
 #if defined(CONFIG_RELAY)
     /* Admitting a first target suspends relay; finishing the last target arms
@@ -937,6 +977,34 @@ static void test_reservation(void)
         assert(esb_ota_relay_is_target(1));
         assert(radio_begins == 1 && radio_ends == 1 && abort_clears == 2);
         expect_ack(ping_ack(1), begin_ack_a_one, 64);
+    }
+}
+
+static void test_batch_begin(void)
+{
+    for (uint8_t first = 0; first < MAX_TRACKERS; first += OTA_MAX_PARALLEL) {
+        reset_world();
+        uint8_t end = MIN(first + OTA_MAX_PARALLEL, MAX_TRACKERS);
+        for (uint8_t id = first; id < end; id++) {
+            begin(id, begin_a);
+        }
+        uint8_t expected[sizeof(begin_ack_a)];
+        memcpy(expected, begin_ack_a, sizeof(expected));
+        for (uint8_t id = first; id < end; id++) {
+            expected[1] = id;
+            expected[63] = crc8_ccitt(0, expected, 63);
+            expect_ack(ping_ack(id), expected, sizeof(expected));
+        }
+        for (uint8_t id = end; id > first;) {
+            --id;
+            expected[1] = id;
+            expected[63] = crc8_ccitt(0, expected, 63);
+            expect_ack(ack(id, 0), expected, sizeof(expected));
+            status(id, OTA_STATUS_COMPLETE, 0, 0);
+            assert(confirmed_type == ESB_OTA_BEGIN_TYPE && confirmed_sends == 2);
+            assert(!esb_ota_relay_is_target(id));
+        }
+        assert(!esb_ota_relay_is_active());
     }
 }
 
@@ -1286,6 +1354,7 @@ int main(int argc, char **argv)
     test_confirmations();
     test_timeout_and_deferral();
     test_ring();
+    test_batch_begin();
     test_reservation();
     test_begin_duplicate_and_late();
     test_cancellation();

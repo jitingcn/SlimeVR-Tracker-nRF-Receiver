@@ -284,9 +284,15 @@ int esb_clear_receiver_channel(void);         // Restore default local home
  * after their admission owner releases this gate. */
 bool esb_channel_is_busy(void);
 int esb_radio_operation_begin(void);
+/* OTA claims the gate even while collection is active. */
+int esb_radio_tracker_ota_begin(void);
 #ifdef CONFIG_DATA_COLLECT
 /* Start on the native layout for a paired slot, or all paired slots with UINT8_MAX. */
 int esb_start_collection(uint8_t tracker_id, uint8_t rate_hz);
+/* Owner-held after validating BEGIN; offline members keep their pending OFF. */
+int esb_ota_stop_collection(void);
+#else
+static inline int esb_ota_stop_collection(void) { return 0; }
 #endif
 /* USB flash-only recovery may reserve the gate after a safe startup failure. */
 int esb_radio_self_ota_begin(void);

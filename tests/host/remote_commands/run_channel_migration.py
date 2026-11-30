@@ -57,6 +57,7 @@ functions = [
     "test_all_capacity_tps", "test_all_requested_value", "test_all_wire_tps",
     "test_all_invalidate", "test_all_reconcile",
     "esb_channel_is_busy", "radio_operation_begin", "esb_radio_operation_begin",
+    "esb_radio_tracker_ota_begin", "esb_radio_self_ota_begin", "esb_ota_stop_collection",
     "esb_radio_operation_end",
     "channel_command_for_tracker", "esb_publish_remote_command_locked",
     "esb_send_remote_command_arg_tx", "esb_send_remote_command_arg", "esb_send_remote_command",

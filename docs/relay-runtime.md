@@ -29,6 +29,15 @@ TDMA keeps its 3.15 s lead.
 
 Start single-target or batch raw collection in native TDMA. A private layout, including one already announced for activation, returns busy without starting collection or shutting down the other trackers. Use `relay off` and wait for `engaged=0` before retrying. An exact-rate test below the private frame rate also requests a return to native; a test at the private cap can stay engaged.
 
+Starting a tracker or receiver firmware update ends the receiver's entire raw
+recording, including batch members that are not being updated. Trackers that
+never started recording or already acknowledged the stop add no delay. For
+an unconfirmed stop, the receiver waits at most 4 s and can proceed as soon
+as 4 s have elapsed since the last raw frame or over-the-air recording start
+for that tracker. Normal PINGs do not extend the wait. The stop remains
+pending for reconnection. A firmware-info query leaves recording running;
+start a new recording manually after the update.
+
 Tracker OTA runs on native direct TDMA. Firmware-info queries
 (`HID_OTA_QUERY_INFO` or `ota info`) request a native layout and preserve the
 current relay roster. `HID_OTA_BEGIN` also requests a native layout, but does

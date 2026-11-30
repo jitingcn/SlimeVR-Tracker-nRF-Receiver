@@ -56,7 +56,8 @@ static int64_t k_uptime_get(void) { return now; }
 static uint32_t k_uptime_get_32(void) { return (uint32_t)now; }
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
-static void k_msleep(int32_t ms) { now += ms; }
+static void (*sleep_hook)(void);
+static void k_msleep(int32_t ms) { now += ms; if (sleep_hook) sleep_hook(); }
 #define REMOTE_COMMAND_ACTIVE_SCAN_MS 1000
 static bool ota, self_ota, collecting, batch, abort_pending[MAX_TRACKERS];
 static bool esb_ota_relay_is_active(void) { return ota; }
@@ -66,12 +67,26 @@ static bool data_collect_batch_is_active(void) { return batch; }
 static bool esb_ota_relay_abort_pending(uint8_t id) { return abort_pending[id]; }
 static uint8_t collecting_id;
 static uint32_t collecting_mask;
+static void esb_publish_remote_command_locked(uint8_t id, uint8_t flag, uint8_t arg);
+static void publish_raw_off(uint8_t id, uint8_t flag);
 static void data_collect_start(uint8_t id) { batch = false; collecting = true; collecting_id = id; }
-static void data_collect_stop(void) { collecting = false; }
+static void data_collect_stop(void) {
+    if (collecting) {
+        collecting = false;
+        publish_raw_off(collecting_id, ESB_PONG_FLAG_DATA_COLLECT_OFF);
+    }
+}
 static uint8_t data_collect_get_target_id(void) { return collecting_id; }
 static void data_collect_batch_start(uint32_t mask, uint16_t rate) { collecting = false; batch = true; collecting_mask = mask; }
-static void data_collect_batch_stop(void) { batch = false; }
-static bool data_collect_batch_is_target(uint8_t id) { return (collecting_mask & BIT(id)) != 0; }
+static void data_collect_batch_stop(void) {
+    if (batch) {
+        batch = false;
+        for (uint8_t id = 0; id < MAX_TRACKERS; id++) {
+            if (collecting_mask & BIT(id)) publish_raw_off(id, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
+        }
+    }
+}
+static bool data_collect_batch_is_target(uint8_t id) { return batch && (collecting_mask & BIT(id)) != 0; }
 static uint8_t stored_trackers, receiver_rf_channel, physical_channel, durable_channel;
 static uint64_t stored_tracker_addr[MAX_TRACKERS];
 /* SLOT DECLARATIONS */
@@ -213,7 +228,7 @@ static int esb_get_rf_channel(uint32_t *channel) {
     return channel_get_error;
 }
 static bool auto_channel_is_beacon(const uint8_t *p, uint8_t len) { return false; }
-static bool data_collect_is_target(uint8_t id) { return id == collecting_id; }
+static bool data_collect_is_target(uint8_t id) { return collecting && id == collecting_id; }
 static bool esb_ota_relay_is_target(uint8_t id) { return ota_target; }
 static int esb_find_tracker(uint64_t addr) {
     for (unsigned i = 0; i < stored_trackers; ++i)
@@ -290,6 +305,12 @@ static uint8_t rcv_cmd_remote_flag(uint8_t target_id, uint8_t pong_flag) {
     return RCV_HID_ST_EINVAL;
 }
 /* PRODUCTION BODIES */
+static void publish_raw_off(uint8_t id, uint8_t flag) {
+    unsigned key = irq_lock();
+    esb_publish_remote_command_locked(id, flag, 0);
+    irq_unlock(key);
+}
+
 static unsigned completed;
 static bool succeeded;
 static void done(bool success) {
@@ -320,6 +341,8 @@ static void reset(unsigned count) {
     memset(stored_tracker_addr, 0, sizeof(stored_tracker_addr));
     for (unsigned i = 0; i < MAX_TRACKERS; ++i) {
         tracker_slots[i].tracker_remote_command = 0;
+        tracker_slots[i].raw_off = 0;
+        tracker_slots[i].raw_off_pending = false;
         tracker_slots[i].query_advertised = false;
         tracker_slots[i].remote_cmd_token = 0;
         tracker_slots[i].metadata_active_mask = 0;
@@ -359,6 +382,7 @@ static void reset(unsigned count) {
     now_ticks = 0x12345678;
     completed = 0;
     auto_completed = 0;
+    sleep_hook = NULL;
     esb_radio_fault = esb_pairing = false;
     succeeded = false;
     channel_change_done_cb = done;
@@ -389,6 +413,100 @@ static struct esb_payload test_tracker_pong(uint8_t tracker_id, uint8_t flags) {
     return ack;
 }
 static struct esb_payload test_pong(uint8_t flags) { return test_tracker_pong(0, flags); }
+
+static void raw_off_air(void) {
+    sleep_hook = NULL;
+    assert(!collecting && !batch && esb_channel_is_busy());
+    assert(esb_start_collection(0, 0) == -EBUSY);
+    esb_send_remote_command(0, ESB_PONG_FLAG_OTA_SUPPRESS);
+    esb_send_remote_command(1, ESB_PONG_FLAG_OTA_QUERY_INFO);
+    assert(ping_ack(0, 7, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
+    assert(ping_ack(0, 7, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
+    assert(ping_ack(1, 3, 0, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
+    assert(ping_ack(1, 4, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] == ESB_PONG_FLAG_OTA_QUERY_INFO);
+    assert(ping_ack(0, 8, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] == ESB_PONG_FLAG_OTA_SUPPRESS);
+}
+
+static void raw_off_missing_echo(void) {
+    if (now % 100 == 0) {
+        assert(ping_ack(0, (uint8_t)(now / 100), 0, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_OFF);
+    }
+}
+
+static void raw_without_ping(void) {
+    uint8_t raw[52] = {ESB_RAW_IMU_QUAT_TYPE, 0};
+    struct esb_payload ack = {0};
+    bool has = false, suppress = false;
+    esb_ack_handler_cb(raw, sizeof(raw), 1, &ack, &has, &suppress);
+}
+
+static void test_ota_raw_handoff(void) {
+    reset(4);
+    assert(esb_start_collection(UINT8_MAX, 50) == 0);
+    for (uint8_t id = 0; id < 4; id++) {
+        esb_send_remote_command_arg(id, ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON, 50);
+        if (id != 3) {
+            assert(ping_ack(id, 0, 0, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON);
+        }
+    }
+    assert(esb_radio_operation_begin() == -EBUSY && batch);
+    assert(esb_radio_tracker_ota_begin() == 0);
+    sleep_hook = raw_off_air;
+    assert(esb_ota_stop_collection() == 0);
+    assert(!batch && tracker_slots[2].raw_off_pending && !tracker_slots[3].raw_off_pending);
+    assert(tracker_slots[3].tracker_remote_command == ESB_PONG_FLAG_NORMAL);
+    esb_radio_operation_end();
+    int64_t next_batch = now;
+    assert(esb_radio_tracker_ota_begin() == 0);
+    assert(esb_ota_stop_collection() == 0 && now == next_batch);
+    esb_radio_operation_end();
+    ota = true;
+    assert(!collecting && !batch && esb_start_collection(2, 0) == -EBUSY);
+    assert(ping_ack(2, 1, 0, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
+    assert(ping_ack(2, 2, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] == ESB_PONG_FLAG_OTA_SUPPRESS);
+    assert(!tracker_slots[2].raw_off_pending);
+
+    reset(1);
+    assert(esb_start_collection(0, 0) == 0);
+    raw_without_ping();
+    assert(tracker_slots[0].raw_off == ESB_PONG_FLAG_DATA_COLLECT_OFF);
+    assert(esb_radio_self_ota_begin() == 0);
+    now += 3800;
+    int64_t before = now;
+    sleep_hook = raw_off_missing_echo;
+    assert(esb_ota_stop_collection() == 0 && now - before == 200 && !collecting);
+    raw_without_ping();
+    sleep_hook = raw_without_ping;
+    assert(esb_ota_stop_collection() == -ETIMEDOUT);
+    sleep_hook = NULL;
+    esb_radio_operation_end();
+    assert(ping_ack(0, 3, ESB_PONG_FLAG_DATA_COLLECT_OFF, 0).data[7] == ESB_PONG_FLAG_NORMAL);
+    assert(!collecting && !batch);
+
+    reset(2);
+    assert(ping_ack(0, 1, 0, 0).data[7] == ESB_PONG_FLAG_NORMAL);
+    assert(esb_start_collection(UINT8_MAX, 50) == 0);
+    for (uint8_t id = 0; id < 2; ++id)
+        esb_send_remote_command_arg(id, ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON, 50);
+    assert(ping_ack(1, 1, 0, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON);
+    now += 10000;
+    before = now;
+    assert(esb_radio_tracker_ota_begin() == 0);
+    assert(esb_ota_stop_collection() == 0 && now == before);
+    assert(ping_ack(0, 2, 0, 0).data[7] == ESB_PONG_FLAG_NORMAL);
+    assert(ping_ack(1, 2, 0, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
+    esb_radio_operation_end();
+
+    reset(1);
+    esb_send_remote_command_arg(0, ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON, 50);
+    assert(ping_ack(0, 7, 0, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON);
+    publish_raw_off(0, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
+    esb_send_remote_command(0, ESB_PONG_FLAG_DATA_COLLECT_ON);
+    publish_raw_off(0, ESB_PONG_FLAG_DATA_COLLECT_OFF);
+    assert(ping_ack(0, 8, 0, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
+    assert(ping_ack(0, 9, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] == ESB_PONG_FLAG_NORMAL);
+}
+
 static void echo_ack(uint8_t tracker_id, const struct esb_payload *ack) {
     struct esb_payload ping = {.length = ESB_PING_LEN, .pipe = 1 + tracker_id % 7};
     ping.data[0] = ESB_PING_TYPE;
@@ -1618,9 +1736,9 @@ static void test_ota_relay_exit_gating(void)
      * abort tombstones so a tracker can still cancel during the wait). */
     ota = ota_target = ota_payload = true;
     tracker_slots[1].tracker_remote_command = ESB_PONG_FLAG_OTA_SUPPRESS;
-    for (unsigned state = 0; state < 2; state++) {
-        relay_profile = (state == 0);
-        tdma_staged.valid = (state == 1);
+    for (unsigned state = 0; state < 3; state++) {
+        relay_profile = (state != 1);
+        tdma_staged.valid = (state != 0);
         tdma_staged.p.profile = (state == 1);
         tdma_staged.activation_ticks = now_ticks + 1000;
         memset(&ack, 0, sizeof(ack));
@@ -1919,6 +2037,7 @@ int main(void) {
     test_sticky_armed_confirmations();
     test_empty_scan_finish_isolation();
     test_ota_relay_exit_gating();
+    test_ota_raw_handoff();
     puts("PASS receiver channel migration: offline/partial/all, fixed deadline, pending command isolation, snapshot, repeat/clear/zero, RF/storage rollback and exclusion");
     return 0;
 }

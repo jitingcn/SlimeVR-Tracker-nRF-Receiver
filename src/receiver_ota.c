@@ -195,6 +195,7 @@ static const struct device *flash_dev;
 
 /* ── Forward declarations ────────────────────────────────────────── */
 
+static void rcv_ota_send_status_code(uint8_t status_code);
 static void rcv_ota_send_status(void);
 static void rcv_ota_send_fw_info(void);
 static void rcv_ota_handle_begin(const uint8_t *data, size_t len);
@@ -391,7 +392,11 @@ static void rcv_ota_send_status(void)
 		status_code = OTA_STATUS_TIMEOUT;
 	}
 #endif
+	rcv_ota_send_status_code(status_code);
+}
 
+static void rcv_ota_send_status_code(uint8_t status_code)
+{
 	uint8_t hid_report[16] = {0};
 	hid_report[0] = HID_OTA_STATUS;
 	hid_report[1] = RECEIVER_OTA_ID;
@@ -592,6 +597,11 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 		return;
 	}
 #endif
+
+	if (esb_ota_stop_collection()) {
+		rcv_ota_send_status_code(OTA_STATUS_TIMEOUT);
+		return;
+	}
 
 	/* Initialize state */
 	memset(&rcv_ota, 0, sizeof(rcv_ota));
@@ -1384,6 +1394,10 @@ static void rcv_ota_enter_ram_engine(uint32_t image_size, uint32_t image_crc32,
 	if (!rcv_ota_find_hid_endpoints(&in_ep, &out_ep)) {
 		LOG_ERR("RCV OTA: HID endpoints not active or not recognized");
 		rcv_ota_refuse(OTA_STATUS_ERROR);
+		return;
+	}
+	if (esb_ota_stop_collection()) {
+		rcv_ota_send_status_code(OTA_STATUS_TIMEOUT);
 		return;
 	}
 
