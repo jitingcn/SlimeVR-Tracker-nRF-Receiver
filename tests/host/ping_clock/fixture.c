@@ -496,6 +496,22 @@ static void test_maintenance(void)
 	tracker_slots[id].tracker_remote_command = ESB_PONG_FLAG_CALIBRATE;
 	ack = ack_for(&p, &has_ack);
 	assert(has_ack && ack.data[7] == ESB_PONG_FLAG_CALIBRATE);
+	tracker_slots[id].tracker_remote_command = ESB_PONG_FLAG_NORMAL;
+
+	/* Stale/negative frame lead must not wrap into a bogus pending trailer. */
+	uint32_t saved_origin = relay_origin;
+	uint32_t saved_frame_anchor = relay_frame_anchor;
+	uint32_t saved_start_anchor = relay_start_anchor;
+	relay_origin = now_ticks - 100000U;
+	relay_frame_anchor = 0;
+	relay_start_anchor = now_ticks;
+	ack = ack_for(&p, &has_ack);
+	assert(has_ack && relay_trailer_decode_len(&ack.data[ESB_PONG_LEN], ack.length - ESB_PONG_LEN, &trailer));
+	assert(!trailer.pending);
+	relay_origin = saved_origin;
+	relay_frame_anchor = saved_frame_anchor;
+	relay_start_anchor = saved_start_anchor;
+	tracker_slots[id].tracker_remote_command = ESB_PONG_FLAG_CALIBRATE;
 
 	tdma_staged.valid = true;
 	tdma_staged.p = (struct tdma_publication){.new_mask = 7, .active_count = 3, .slot_ticks = 48, .epoch = 4};

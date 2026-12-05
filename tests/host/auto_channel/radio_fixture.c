@@ -466,6 +466,9 @@ static void test_init_logging(void)
     assert(info_logs == 2 && error_logs == 0);
     assert(esb_radio_quiesce() == 0);
     relay_profile = RELAY_PROFILE_120HZ;
+    assert(esb_initialize_quiet(true) == 0);
+    assert(!relay_control_wake);
+    assert(esb_radio_quiesce() == 0);
     unsigned before = info_logs;
     assert(esb_initialize_quiet(false) == 0);
     assert(relay_control_wake == 1);

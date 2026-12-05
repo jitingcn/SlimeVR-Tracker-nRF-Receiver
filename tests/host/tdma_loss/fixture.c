@@ -94,6 +94,7 @@ static void test_all_invalidate_tracker(uint8_t id, int64_t at)
 #define CONFIG_RADIO_RF_CHANNEL 22
 #define RADIO_RF_CHANNEL CONFIG_RADIO_RF_CHANNEL
 static bool self_ota, esb_pairing, esb_clearing, esb_radio_fault, busy;
+static atomic_t radio_operation_busy;
 static bool abort_pending[MAX_TRACKERS];
 static uint8_t receiver_rf_channel = ESB_RF_CHANNEL_DEFAULT;
 static uint32_t auto_loss_reset_epoch;
@@ -744,6 +745,19 @@ static void auto_outage_pending(void)
 	relay_coord_init(&relay_coord);
 	relay_coord.enabled = true;
 	relay_coord_note_caps(&relay_coord, 3, RELAY_INFO_CAPS);
+	/* Own relay control TX (busy == 2) excludes native auto-channel but keeps relay Auto eligible. */
+	{
+		struct esb_auto_loss_snapshot s;
+		busy = true;
+		radio_operation_busy = 2;
+		esb_get_auto_loss_snapshot(&s);
+		assert(!s.eligible && s.relay_eligible);
+		radio_operation_busy = 1;
+		esb_get_auto_loss_snapshot(&s);
+		assert(!s.eligible && !s.relay_eligible);
+		busy = false;
+		radio_operation_busy = 0;
+	}
 	/* Learn 10 Hz from four pooled windows, then go entirely silent. */
 	for (unsigned tick = 0; tick < 30; tick++) {
 		now += 500;

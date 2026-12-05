@@ -1270,16 +1270,26 @@ static bool tdma_apply_locked(const struct tdma_publication *p, int64_t now)
 		 * that does not advance it, so a re-entry continues the count. */
 		uint32_t seed = relay_profile || relay_timeline_active.valid
 			? relay_timeline_active.frame + 1U : 0U;
+		uint32_t start = tdma_staged.activation_ticks;
 		relay_receiver_geometry = p->geometry;
-		relay_origin = tdma_staged.activation_ticks;
+		relay_origin = start - relay_frame_start_grid(0, seed, RELAY_GRID_TICKS, RELAY_GRID_FRAMES);
 		relay_frame_anchor = seed;
-		relay_start_anchor = relay_origin;
+		relay_start_anchor = start;
 		relay_timeline_clear(&relay_timeline_active);
 		relay_demand_reset(&relay_demand_state, seed, relay_applied_settings.repair_floor);
-		relay_frame_announce(seed, relay_origin);
+		relay_frame_announce(seed, start);
 	}
 	if (relay_profile && !p->profile) {
-		relay_coord_auto_native(&relay_coord, (uint32_t)now);
+		if (!relay_query_suspending && !relay_ota_protecting && !relay_coord.auto_exit_pending) {
+			/* A roster/mode-forced exit (e.g. returning incapable member) invalidates
+			 * the prior Auto engagement instead of bouncing back into profile 1 once
+			 * capability returns. QUERY/OTA holds intentionally preserve resumption. */
+			relay_coord.auto_engaged = false;
+			relay_coord.auto_poor_members = 0;
+			relay_coord_fence_native(&relay_coord, (uint32_t)now);
+		} else {
+			relay_coord_auto_native(&relay_coord, (uint32_t)now);
+		}
 		/* Profile 1 bypassed the native sequence check while trackers kept
 		 * counting; re-anchor it instead of judging against the old base. */
 		for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
@@ -1860,7 +1870,10 @@ void esb_rx_discontinuity(void)
 /* Caller holds irq_lock. This is shared by loss policy and forced entry. */
 static bool esb_loss_operations_idle(void)
 {
-	if (esb_radio_fault || esb_channel_is_busy() || esb_pairing || esb_clearing
+	/* Value 2 is our own relay control TX; only external radio ops (1) or
+	 * unfinished startup/fault block loss/relay policy. */
+	bool radio_busy = esb_channel_is_busy() && atomic_get(&radio_operation_busy) != 2;
+	if (esb_radio_fault || radio_busy || esb_pairing || esb_clearing
 	    || esb_ota_relay_is_active() || receiver_ota_is_active()
 	    || data_collect_is_active() || data_collect_batch_is_active()
 	    || (atomic_get(&test_all_state_valid) && atomic_get(&test_all_enabled))) {
@@ -1907,6 +1920,7 @@ void esb_get_auto_loss_snapshot(struct esb_auto_loss_snapshot *out)
 #endif
 		&& !atomic_get(&tdma_shadow_pending_join_mask);
 	out->eligible = out->eligible
+		&& !esb_channel_is_busy()
 		&& out->active_mask == desired
 		&& !atomic_get(&tdma_shadow_pending_join_mask)
 		&& !atomic_get(&tdma_shadow_pending_leave_mask);
@@ -3721,15 +3735,19 @@ static void esb_ack_handler_cb(
 				 * running profile learns it as a layout activating on the next
 				 * actual frame boundary; control frame then anchors its cap and future R. */
 				uint32_t frame = relay_frame_near(relay_frame_anchor, relay_start_anchor, rx_ticks);
-				uint32_t lead = relay_frame_start(relay_origin, frame + 1U) - rx_ticks;
-				trailer.pending = true;
-				trailer.pending_epoch = epoch;
-				trailer.pending_total
-					= relay_geometry_code(relay_mask_count(members), relay_receiver_geometry.repairs);
-				trailer.pending_slot_ticks = RELAY_SLOT_TICKS;
-				trailer.pending_member_mask = members;
-				trailer.activation_units = (uint16_t)((lead + RELAY_ACTIVATION_UNIT_TICKS - 1U)
-					/ RELAY_ACTIVATION_UNIT_TICKS);
+				int32_t lead_signed = (int32_t)(relay_frame_start(relay_origin, frame + 1U) - rx_ticks);
+				if (lead_signed > 0 && (uint32_t)lead_signed <= RC_LAYOUT_MAX_ACTIVATION_TICKS) {
+					uint32_t lead = (uint32_t)lead_signed;
+					trailer.pending = true;
+					trailer.pending_epoch = epoch;
+					trailer.pending_total
+						= relay_geometry_code(relay_mask_count(members), relay_receiver_geometry.repairs);
+					trailer.pending_slot_ticks = RELAY_SLOT_TICKS;
+					trailer.pending_member_mask = members;
+					trailer.activation_units = (uint16_t)MIN(
+						(lead + RELAY_ACTIVATION_UNIT_TICKS - 1U) / RELAY_ACTIVATION_UNIT_TICKS,
+						UINT16_MAX);
+				}
 			}
 			ack_payload->length = (uint8_t)(ESB_PONG_LEN
 				+ relay_trailer_encode(&ack_payload->data[ESB_PONG_LEN], &trailer));
@@ -5219,7 +5237,7 @@ static int esb_initialize_internal(bool tx, bool quiet)
 #endif
 	esb_initialized = true;
 #if defined(CONFIG_RELAY)
-	if (relay_profile) {
+	if (!tx && relay_profile) {
 		/* Don't reschedule here; the caller still has to start RX. */
 		k_sem_give(&relay_control_wake);
 	}

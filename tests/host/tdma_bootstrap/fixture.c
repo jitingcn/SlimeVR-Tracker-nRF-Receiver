@@ -976,9 +976,17 @@ static void automatic_reentry_continues_frames(void)
 	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
 	assert(relay_profile == 1 && relay_session == session);
 	/* The first control frame of the new engagement advances past the tracker's last. */
-	assert((int32_t)(relay_timeline_active.frame - last_b) > 0);
-	assert(relay_timeline_start(&relay_timeline_active, relay_timeline_active.frame, &start));
+	uint32_t seed = relay_timeline_active.frame;
+	assert((int32_t)(seed - last_b) > 0);
+	assert(relay_timeline_start(&relay_timeline_active, seed, &start));
 	assert(start == tdma_staged.activation_ticks);
+	assert(relay_start_anchor == tdma_staged.activation_ticks);
+	assert(relay_frame_start_grid(relay_origin, seed, RELAY_GRID_TICKS, RELAY_GRID_FRAMES)
+	       == tdma_staged.activation_ticks);
+	assert(relay_frame_start(relay_origin, seed + 4U)
+	       == tdma_staged.activation_ticks
+	          + relay_frame_start_grid(0, seed + 4U, RELAY_GRID_TICKS, RELAY_GRID_FRAMES)
+	          - relay_frame_start_grid(0, seed, RELAY_GRID_TICKS, RELAY_GRID_FRAMES));
 	relay_coord.auto_engaged = false;
 	relay_coord.enabled = false;
 	puts("PASS auto re-entry: control frames continue past the previous engagement");
@@ -2419,6 +2427,43 @@ static void immediate_relay_activation(void)
     assert(relay_control_wake.count == 1);
 }
 
+static void forced_native_exit_fences_auto(void)
+{
+	two_member_layout(2, true);
+	now_ms = 6000;
+	service();
+	relay_coord.enabled = true;
+	relay_coord.auto_engaged = true;
+	relay_coord.auto_poor_members = BIT(0);
+	now_ms += TDMA_RECONFIG_MIN_MS;
+	service();
+	assert(tdma_staged.valid && tdma_staged.p.profile == 1);
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
+	service();
+	assert(relay_profile == 1 && !tdma_staged.valid && relay_coord.auto_engaged);
+
+	/* An incapable tracker joining forces 1->0 and must clear stale auto_engaged
+	 * and start the native cooldown fence so capability arrival cannot bounce back. */
+	stored_trackers = 3;
+	now_ms += TDMA_RECONFIG_MIN_MS;
+	assert(ping(0, true) && ping(1, true) && ping(2, true));
+	service();
+	now_ms += 101;
+	service();
+	assert(tdma_staged.valid && !tdma_staged.p.profile);
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
+	service();
+	assert(!relay_profile && !tdma_staged.valid);
+	assert(!relay_coord.auto_engaged && relay_coord.auto_poor_members == 0);
+	assert(relay_coord.auto_native_since != 0);
+
+	relay_coord_note_caps(&relay_coord, 2, RELAY_INFO_CAPS);
+	now_ms += TDMA_RECONFIG_MIN_MS;
+	assert(ping(0, true) && ping(1, true) && ping(2, true));
+	service();
+	assert(!relay_profile && !(tdma_staged.valid && tdma_staged.p.profile));
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2) {
@@ -2463,6 +2508,7 @@ int main(int argc, char **argv)
     native_work_excludes_private_layout();
 	relay_entry_fences();
 	immediate_relay_activation();
+	forced_native_exit_fences_auto();
 	automatic_profile_publication(false);
 	automatic_profile_publication(true);
 	automatic_reentry_continues_frames();

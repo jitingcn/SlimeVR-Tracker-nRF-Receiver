@@ -29,6 +29,7 @@ struct fixture_sem { unsigned count; };
 #if defined(CONFIG_RELAY)
 static struct fixture_sem relay_control_wake;
 static bool esb_initialized = true;
+static atomic_t radio_operation_busy;
 #endif
 static int atomic_get(int *v) { return *v; }
 static void atomic_and(int *v, int mask) { *v &= mask; }
