@@ -53,6 +53,13 @@
 /* Helpers must themselves meet the unchanged qualification threshold. */
 #define RC_HEAD_MIN_PERMILLE 950U
 _Static_assert(RC_HEAD_MIN_PERMILLE == 950U, "relay qualification threshold");
+/* Reactive surveys target genuinely degraded links rather than healthy 900-949 links. */
+#define RC_REACTIVE_SURVEY_PERMILLE 900U
+/* Adaptive periodic survey budget: keep per-child revisit near ~4 s (well below
+ * 10 s peer evidence expiry) while cutting idle broadcast surveys from 12 Hz to 2-4 Hz. */
+#define RC_SURVEY_TARGET_REVISIT_FRAMES 480U
+#define RC_SURVEY_MIN_PERIOD_FRAMES 10U
+#define RC_SURVEY_MAX_PERIOD_FRAMES 60U
 
 enum relay_mode { RELAY_MODE_AUTO, RELAY_MODE_FORCE, RELAY_MODE_OFF };
 enum rc_path { RC_DIRECT, RC_RELAYED };

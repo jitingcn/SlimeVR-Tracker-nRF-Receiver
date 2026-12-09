@@ -19,6 +19,44 @@ with tempfile.TemporaryDirectory() as d:
      b'rc_peer_expire(&rc->peer[h][c], now)', b'rc_peer_expire(&rc->peer[h][c], &rc->peer_evidence_ms[h][c], now)').replace(
      b'rc_peer_expire(p, now)', b'rc_peer_expire(p, &rc->peer_evidence_ms[h][child], now)').replace(
      b'p->evidence_ms = now', b'rc->peer_evidence_ms[h][child] = now')
+ # Adapt the retained planner's survey cadence/threshold to the adaptive survey policy.
+ old=old.replace(
+     b'\t\tif (rc->t[id].direct_permille < RC_HEAD_MIN_PERMILLE) {\n\t\t\tp->fresh_survey |= RC_BIT(id);\n\t\t}',
+     b'\t\tif (rc->t[id].direct_permille < RC_REACTIVE_SURVEY_PERMILLE) {\n\t\t\tp->fresh_survey |= RC_BIT(id);\n\t\t}')
+ old=old.replace(
+     b'\tp->fresh_survey |= ~(c->primary_valid | c->backup_valid);\n\tp->fresh_survey &= c->members;',
+     b'\tuint16_t hearable = 0;\n'
+     b'\tunsigned mc = (unsigned)__builtin_popcount((unsigned)c->members);\n'
+     b'\tfor (unsigned hid = 0; hid < RC_MAX; hid++) {\n'
+     b'\t\tint s = relay_member_slot(c->members, (uint8_t)hid);\n'
+     b'\t\tif (s >= 0 && (s >= 2 || (unsigned)s + 2U < mc)) hearable |= RC_BIT(hid);\n'
+     b'\t}\n'
+     b'\tp->fresh_survey |= ~(c->primary_valid | c->backup_valid);\n'
+     b'\tp->fresh_survey &= hearable;')
+ old=old.replace(
+     b'\tif (c->frame % 10U == 0) {\n'
+     b'\t\tfor (unsigned n = 0; n < RC_MAX; n++) {\n'
+     b'\t\t\tunsigned child = (rc->survey_next + n) % RC_MAX;\n'
+     b'\t\t\tif (c->members & RC_BIT(child)) {',
+     b'\tunsigned hc = (unsigned)__builtin_popcount((unsigned)hearable);\n'
+     b'\tunsigned sp = hc ? RC_SURVEY_TARGET_REVISIT_FRAMES / hc : RC_SURVEY_MAX_PERIOD_FRAMES;\n'
+     b'\tif (sp > RC_SURVEY_MAX_PERIOD_FRAMES) sp = RC_SURVEY_MAX_PERIOD_FRAMES;\n'
+     b'\tif (sp < RC_SURVEY_MIN_PERIOD_FRAMES) sp = RC_SURVEY_MIN_PERIOD_FRAMES;\n'
+     b'\tif (hearable && c->frame % sp == 0) {\n'
+     b'\t\tfor (unsigned n = 0; n < RC_MAX; n++) {\n'
+     b'\t\t\tunsigned child = (rc->survey_next + n) % RC_MAX;\n'
+     b'\t\t\tif (hearable & RC_BIT(child)) {')
+ old=old.replace(
+     b'\t\tunsigned weakest = RC_HEAD_MIN_PERMILLE;\n'
+     b'\t\tfor (unsigned n = 0; n < RC_MAX; n++) {\n'
+     b'\t\t\tunsigned child = (rc->survey_next + n) % RC_MAX;\n'
+     b'\t\t\tunsigned direct = rc->t[child].direct_permille;\n'
+     b'\t\t\tif ((c->members & RC_BIT(child)) && (direct || (c->expected & RC_BIT(child))) && direct < weakest) {',
+     b'\t\tunsigned weakest = RC_REACTIVE_SURVEY_PERMILLE;\n'
+     b'\t\tfor (unsigned n = 0; n < RC_MAX; n++) {\n'
+     b'\t\t\tunsigned child = (rc->survey_next + n) % RC_MAX;\n'
+     b'\t\t\tunsigned direct = rc->t[child].direct_permille;\n'
+     b'\t\t\tif ((hearable & RC_BIT(child)) && (direct || (c->expected & RC_BIT(child))) && direct < weakest) {')
  (p/'old.c').write_bytes(old)
  names=sorted(set(re.findall(rb'\brelay_coord_\w+\b',source)))
  (p/'rename.h').write_text('\n'.join('#define '+n.decode()+' cedeea0_'+n.decode() for n in names)+'\n')

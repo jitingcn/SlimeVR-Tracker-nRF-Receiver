@@ -995,7 +995,7 @@ static bool relay_roster_eligible(uint32_t desired)
 {
 	uint8_t count = relay_mask_count((uint16_t)desired);
 	if (relay_user_mode == RELAY_MODE_AUTO) {
-		return count <= relay_settings.max_trackers
+		return count >= 3U && count <= relay_settings.max_trackers
 			&& relay_coord_capable(&relay_coord, (uint16_t)desired)
 			&& relay_layout_stageable(count);
 	}
@@ -1076,7 +1076,8 @@ static void relay_query_capture_locked(int64_t now)
 		relay_query_protected_mask &= roster;
 		/* Capture the roster only at the start of a suspension. In particular,
 		 * a forgotten/reused slot cannot inherit an old published active bit. */
-		if (!relay_query_suspending && esb_relay_profile_active_locked()) {
+		if (!relay_query_suspending && now >= relay_query_until
+		    && esb_relay_profile_active_locked()) {
 			relay_query_suspending = true;
 			for (uint8_t i = 0; i < count; i++) {
 				uint32_t bit = BIT(i);

@@ -206,12 +206,28 @@ static void surveys_and_grants(void)
 {
 	struct relay_coord rc;
 	relay_coord_init(&rc);
+	/* 3-member roster: middle slot 1 has no non-adjacent listener, so only slots 0 and 2 survey
+	 * on the capped 60-frame (2 Hz) cadence. */
 	struct relay_control c={.members=7,.repair_count=5};
-	for (unsigned child=0; child<3; child++) {
-		c.frame=child*10;
+	c.frame=0; relay_coord_build_grants(&rc,&c,0); assert(c.survey==1U);
+	c.frame=60; relay_coord_build_grants(&rc,&c,0); assert(c.survey==(1U<<2));
+	c.frame=120; relay_coord_build_grants(&rc,&c,0); assert(c.survey==1U);
+	/* 4-member roster: every member has a non-adjacent listener, rotating at 60-frame cadence. */
+	relay_coord_init(&rc);
+	c=(struct relay_control){.members=0xf,.repair_count=5};
+	for (unsigned child=0; child<4; child++) {
+		c.frame=child*RC_SURVEY_MAX_PERIOD_FRAMES;
 		relay_coord_build_grants(&rc,&c,0);
 		assert(c.survey==(1U<<child));
 	}
+	/* 16-member roster adapts period to 30 frames (~4 s per-child revisit << 10 s peer expiry). */
+	relay_coord_init(&rc);
+	c=(struct relay_control){.members=0xffff,.repair_count=5};
+	c.frame=30; relay_coord_build_grants(&rc,&c,0); assert(c.survey==1U);
+	c.frame=60; relay_coord_build_grants(&rc,&c,0); assert(c.survey==2U);
+	/* Reactive survey and miss fallback. */
+	relay_coord_init(&rc);
+	c=(struct relay_control){.members=7,.repair_count=5};
 	c.frame=31; c.missing[0]=1;
 	relay_coord_build_grants(&rc,&c,0);
 	assert(c.survey==1); /* no helper */

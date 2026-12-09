@@ -110,10 +110,22 @@ void reference_build_grants(struct relay_coord *rc, struct relay_control *c, uin
 	}
 	reference_maintenance(rc, c, now_ms, RC_MAINTENANCE_MS);
 	c->survey = 0;
-	if (c->frame % 10U == 0) {
+	uint16_t hearable = 0;
+	unsigned member_count = (unsigned)__builtin_popcount((unsigned)c->members);
+	for (unsigned id = 0; id < RC_MAX; id++) {
+		int slot = relay_member_slot(c->members, (uint8_t)id);
+		if (slot >= 0 && (slot >= 2 || (unsigned)slot + 2U < member_count)) {
+			hearable |= RC_BIT(id);
+		}
+	}
+	unsigned hcount = (unsigned)__builtin_popcount((unsigned)hearable);
+	unsigned survey_period = hcount ? RC_SURVEY_TARGET_REVISIT_FRAMES / hcount : RC_SURVEY_MAX_PERIOD_FRAMES;
+	if (survey_period > RC_SURVEY_MAX_PERIOD_FRAMES) survey_period = RC_SURVEY_MAX_PERIOD_FRAMES;
+	if (survey_period < RC_SURVEY_MIN_PERIOD_FRAMES) survey_period = RC_SURVEY_MIN_PERIOD_FRAMES;
+	if (hearable && c->frame % survey_period == 0) {
 		for (unsigned n = 0; n < RC_MAX; n++) {
 			uint8_t child = (rc->survey_next + n) % RC_MAX;
-			if (c->members & RC_BIT(child)) {
+			if (hearable & RC_BIT(child)) {
 				c->survey |= RC_BIT(child);
 				rc->survey_next = (child + 1U) % RC_MAX;
 				break;
@@ -123,8 +135,8 @@ void reference_build_grants(struct relay_coord *rc, struct relay_control *c, uin
 		int best = -1;
 		for (unsigned offset = 0; offset < RC_MAX; offset++) {
 			unsigned child = (rc->survey_next + offset) % RC_MAX;
-			if (!(c->members & RC_BIT(child)) || (!rc->t[child].direct_permille && !(c->expected & RC_BIT(child)))
-				|| rc->t[child].direct_permille >= RC_HEAD_MIN_PERMILLE) {
+			if (!(hearable & RC_BIT(child)) || (!rc->t[child].direct_permille && !(c->expected & RC_BIT(child)))
+				|| rc->t[child].direct_permille >= RC_REACTIVE_SURVEY_PERMILLE) {
 				continue;
 			}
 			if (best < 0 || rc->t[child].direct_permille < rc->t[best].direct_permille)

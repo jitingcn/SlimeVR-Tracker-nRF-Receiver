@@ -10,7 +10,7 @@ static struct rc_grant_plan p;
 static void setup(void)
 {
  relay_coord_init(&rc);
- c=(struct relay_control){.members=0x7ff,.expected=1U<<9,.frame=100,
+ c=(struct relay_control){.members=0x7ff,.expected=1U<<9,.frame=86,
   .session=42,.epoch=3,.repair_count=5,.profile=1};
  rc.learn_members=c.members;
  for(unsigned h=0;h<RC_MAX;h++)rc.maintenance_ms[h]=rc.report_ms[h]=5000;
@@ -99,12 +99,12 @@ int main(void)
  plan();rc.receipt[c.frame%3].received=1U<<9;
  relay_coord_finish_grants(&rc,&c,&p);assert(!rescue_slots());
  /* A working pair must not suppress survey copies for a persistently weak
-  * direct uplink. Keep the 950 threshold and the two-survey bound. */
- for(unsigned proof=949;proof<=950;proof++){
+  * direct uplink. Keep the reactive threshold and the two-survey bound. */
+ for(unsigned proof=RC_REACTIVE_SURVEY_PERMILLE-1;proof<=RC_REACTIVE_SURVEY_PERMILLE;proof++){
   setup();c.primary_valid=c.backup_valid=1U<<9;
   rc.t[9].direct_permille=proof;c.missing[1]=c.missing[2]=0;
   plan();relay_coord_finish_grants(&rc,&c,&p);
-  assert(!!(c.survey&(1U<<9))==(proof<950));
+  assert(!!(c.survey&(1U<<9))==(proof<RC_REACTIVE_SURVEY_PERMILLE));
   assert(relay_mask_count(c.survey)<=2);
  }
  setup();c.primary_valid=c.backup_valid=1U<<9;c.missing[0]=c.missing[1]=c.missing[2]=0;
@@ -166,32 +166,32 @@ int main(void)
   if(eligible)assert(p.rescue_helper==4 && p.rescue_age==1);
  }
  /* Intermittent weak paths need listeners before their next isolated miss.
-  * Keep the existing threshold, periodic exploration and two-survey cap. */
+  * Keep the reactive threshold, periodic exploration and two-survey cap. */
  setup();
  rc.t[9].direct_permille = 1000;
  c.frame = 101;
  memset(c.missing, 0, sizeof(c.missing));
  rc.survey_next = 7;
- rc.t[0].direct_permille=949;rc.t[1].direct_permille=950;
+ rc.t[0].direct_permille=899;rc.t[1].direct_permille=900;
  plan();assert(p.survey==1U && p.survey_next==7);
  relay_coord_finish_grants(&rc,&c,&p);assert(c.survey==1U);
  setup();
  rc.t[9].direct_permille = 1000;
  c.frame = 101;
  memset(c.missing, 0, sizeof(c.missing));
- rc.t[0].direct_permille=950;plan();assert(!p.survey);
+ rc.t[0].direct_permille=900;plan();assert(!p.survey);
  rc.t[0].direct_permille=0;plan();assert(!p.survey);
- rc.t[0].direct_permille=949;rc.t[1].direct_permille=900;
+ rc.t[0].direct_permille=899;rc.t[1].direct_permille=850;
  plan();assert(p.survey==2U);
  setup();
  rc.t[9].direct_permille = 1000;
  rc.survey_next = 7;
- rc.t[0].direct_permille = 949;
+ rc.t[0].direct_permille = 899;
  plan();assert(p.survey==(1U<<7) && p.survey_next==8);
  setup();
  rc.t[9].direct_permille = 1000;
  c.frame = 101;
- rc.t[0].direct_permille = 949;
+ rc.t[0].direct_permille = 899;
  plan();relay_coord_finish_grants(&rc,&c,&p);
  assert(c.survey==(1U|(1U<<9)) && relay_mask_count(c.survey)==2);
  /* Aged paired repairs lead with backup, leaving primary a later slot.

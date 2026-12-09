@@ -1021,6 +1021,26 @@ rc_rescue_diagnose(const struct rc_plan_snapshot *rc, const struct relay_control
 }
 #endif
 
+static inline bool rc_has_overhear_candidate(uint16_t members, unsigned child)
+{
+	int slot = relay_member_slot(members, (uint8_t)child);
+	unsigned count = (unsigned)__builtin_popcount((unsigned)members);
+	return slot >= 0 && (slot >= 2 || (unsigned)slot + 2U < count);
+}
+
+static inline unsigned rc_survey_period_frames(uint16_t hearable)
+{
+	unsigned count = (unsigned)__builtin_popcount((unsigned)hearable);
+	if (count == 0U) {
+		return RC_SURVEY_MAX_PERIOD_FRAMES;
+	}
+	unsigned period = RC_SURVEY_TARGET_REVISIT_FRAMES / count;
+	if (period > RC_SURVEY_MAX_PERIOD_FRAMES) {
+		return RC_SURVEY_MAX_PERIOD_FRAMES;
+	}
+	return period < RC_SURVEY_MIN_PERIOD_FRAMES ? RC_SURVEY_MIN_PERIOD_FRAMES : period;
+}
+
 static void rc_finish_demand(struct relay_control *c, const struct rc_grant_plan *p, uint8_t *wire);
 /* Selection scans run before the mask freeze. Ties retain rotation order. */
 void relay_plan_snapshot_grants(struct rc_plan_snapshot *rc, struct relay_control *c,
@@ -1034,9 +1054,13 @@ void relay_plan_snapshot_grants(struct rc_plan_snapshot *rc, struct relay_contro
 	*p = (struct rc_grant_plan){.now_ms = now_ms, .maintenance = -1, .reporter = -1};
 	uint32_t oldest_m = 0, oldest_r = 0;
 	uint16_t blocked = 0;
+	uint16_t hearable = 0;
 	for (unsigned n = 0; n < RC_MAX; n++) {
 		unsigned id = (rc->maintenance_next + n) % RC_MAX;
-		if (rc->learn.t[id].direct_permille < RC_HEAD_MIN_PERMILLE) p->fresh_survey |= RC_BIT(id);
+		if ((c->members & RC_BIT(id)) && rc_has_overhear_candidate(c->members, id)) {
+			hearable |= RC_BIT(id);
+		}
+		if (rc->learn.t[id].direct_permille < RC_REACTIVE_SURVEY_PERMILLE) p->fresh_survey |= RC_BIT(id);
 		if (!rc->learn.t[id].direct_permille && (c->expected & RC_BIT(id))) blocked |= RC_BIT(id);
 		uint32_t age = now_ms - rc->maintenance_ms[id];
 		if ((c->members & RC_BIT(id)) && (stage_maintenance || age >= RC_MAINTENANCE_MS) &&
@@ -1069,9 +1093,9 @@ void relay_plan_snapshot_grants(struct rc_plan_snapshot *rc, struct relay_contro
 			p->next_listeners[child] |= rc_watch_helpers(w, child);
 	}
 	/* A repaired weak uplink still needs alternate copies on the next frame.
-	 * Keep the existing two-survey cap; precompute the fresh mask before freeze. */
+	 * Keep the existing two-survey cap; exclude members with no non-adjacent listener. */
 	p->fresh_survey |= ~(c->primary_valid | c->backup_valid);
-	p->fresh_survey &= c->members;
+	p->fresh_survey &= hearable;
 	rc_plan_rescue(rc, c, p);
 	if (rc_narrow_pool(c)) {
 		rc_plan_emergency(rc, c, p);
@@ -1085,10 +1109,11 @@ void relay_plan_snapshot_grants(struct rc_plan_snapshot *rc, struct relay_contro
 	p->urgent = p->maintenance >= 0
 			 && (stage_maintenance || oldest_m >= RC_MAINTENANCE_URGENT_MS
 				 || (c->on_demand && c->frame % RELAY_MAINTENANCE_PAIR_PERIOD == 0));
-	if (c->frame % 10U == 0) {
+	unsigned survey_period = rc_survey_period_frames(hearable);
+	if (hearable && c->frame % survey_period == 0) {
 		for (unsigned n = 0; n < RC_MAX; n++) {
 			unsigned child = (rc->survey_next + n) % RC_MAX;
-			if (c->members & RC_BIT(child)) {
+			if (hearable & RC_BIT(child)) {
 				p->survey = RC_BIT(child);
 				p->survey_next = (child + 1U) % RC_MAX;
 				break;
@@ -1099,11 +1124,11 @@ void relay_plan_snapshot_grants(struct rc_plan_snapshot *rc, struct relay_contro
 		 * for the next isolated miss on an intermittent weak direct path.
 		 * One preplanned survey leaves the existing second survey available
 		 * for missing records. Periodic exploration keeps its own cursor. */
-		unsigned weakest = RC_HEAD_MIN_PERMILLE;
+		unsigned weakest = RC_REACTIVE_SURVEY_PERMILLE;
 		for (unsigned n = 0; n < RC_MAX; n++) {
 			unsigned child = (rc->survey_next + n) % RC_MAX;
 			unsigned direct = rc->learn.t[child].direct_permille;
-			if ((c->members & RC_BIT(child)) && (direct || (c->expected & RC_BIT(child))) && direct < weakest) {
+			if ((hearable & RC_BIT(child)) && (direct || (c->expected & RC_BIT(child))) && direct < weakest) {
 				weakest = direct;
 				p->survey = RC_BIT(child);
 			}

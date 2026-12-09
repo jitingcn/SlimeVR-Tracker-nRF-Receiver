@@ -4,7 +4,7 @@
 #include <stdio.h>
 
 #define MASK(id) (1U << (id))
-enum { CHILD = 9, FIRST_HELPER = 5, NEXT_HELPER = 7, LAST_SENT = 209, NOW = 5000 };
+enum { CHILD = 9, FIRST_HELPER = 5, NEXT_HELPER = 7, LAST_SENT = 214, NOW = 5000 };
 static bool on_demand;
 static uint8_t repairs;
 static struct relay_coord rc;

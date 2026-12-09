@@ -648,9 +648,23 @@ static void expired_capability_and_readmission(void)
     assert(tdma_active_mask == BIT(0) && !relay_profile && !relay_coord_is_capable(&relay_coord, 0));
 }
 
+static void three_member_layout(void)
+{
+    two_member_layout(3, true);
+    now_ms = 2101 + RELAY_LAYOUT_ACTIVATION_MS + 1;
+    assert(ping(0, true) && ping(1, true) && ping(2, true));
+    service();
+    assert(!tdma_staged.valid && tdma_active_mask == 7 && !relay_profile);
+}
+
+static void live3(void)
+{
+    assert(ping(0, true) && ping(1, true) && ping(2, true));
+}
+
 static void native_work_excludes_private_layout(void)
 {
-    two_member_layout(2, true);
+    three_member_layout();
     relay_coord.enabled = relay_coord.auto_engaged = true;
     uint32_t session = relay_session;
     radio_operation_busy = 1; /* collection claims radio before publishing active state */
@@ -669,21 +683,22 @@ static void native_work_excludes_private_layout(void)
     force_layout();
     assert(!relay_profile && tdma_staged.valid && tdma_staged.p.profile);
     now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
+    live3();
     service();
-    assert(relay_profile && !tdma_staged.valid && tdma_active_mask == 3);
+    assert(relay_profile && !tdma_staged.valid && tdma_active_mask == 7);
 
     esb_relay_set_mode(RELAY_MODE_FORCE);
     relay_coord_note_caps(&relay_coord, 0, RELAY_INFO_CAPS | RELAY_CAP_NATIVE_TEST);
     force_layout();
-    assert(relay_profile && tdma_staged.valid && !tdma_staged.p.profile && tdma_staged.p.new_mask == 3);
+    assert(relay_profile && tdma_staged.valid && !tdma_staged.p.profile && tdma_staged.p.new_mask == 7);
     assert(relay_coord_is_capable(&relay_coord, 0));
     now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
-    assert(ping(0, true) && ping(1, true));
+    live3();
     service();
-    assert(!relay_profile && !tdma_staged.valid && tdma_active_mask == 3 && relay_session == session);
+    assert(!relay_profile && !tdma_staged.valid && tdma_active_mask == 7 && relay_session == session);
     relay_coord_note_caps(&relay_coord, 0, RELAY_INFO_CAPS);
     force_layout();
-    assert(tdma_staged.valid && tdma_staged.p.profile && tdma_staged.p.new_mask == 3);
+    assert(tdma_staged.valid && tdma_staged.p.profile && tdma_staged.p.new_mask == 7);
     tdma_staged.valid = false;
     relay_coord_init(&relay_coord);
 }
@@ -880,7 +895,7 @@ static void relay_entry_fences(void)
 {
  for (unsigned fence=0; fence<3; fence++) {
   tdma_staged.valid=false;relay_profile=0;
-  two_member_layout(2, true);now_ms=6000;service();
+  three_member_layout();now_ms=6000;live3();service();
   relay_coord.enabled=true;relay_coord.auto_engaged=true;
   relay_control_ready=fence!=0;radio_operation_busy=fence==1;self_ota=fence==2;
   force_layout();assert(!relay_profile && !(tdma_staged.valid && tdma_staged.p.profile));
@@ -892,8 +907,9 @@ static void relay_entry_fences(void)
 
 static void automatic_profile_publication(bool initialized)
 {
-	two_member_layout(2, true);
+	three_member_layout();
 	now_ms = 6000;
+	live3();
 	service();
 	relay_coord.enabled = true;
 	force_layout();
@@ -904,23 +920,25 @@ static void automatic_profile_publication(bool initialized)
 	tdma_last_reconfig_time = now_ms;
 	relay_coord.auto_engaged = true;
 	now_ms += TDMA_RECONFIG_MIN_MS;
+	live3();
 	service();
 	assert(tdma_staged.valid && tdma_staged.p.profile == 1 && !relay_profile);
 	assert(!relay_control_wake.count);
 	esb_initialized = initialized;
 	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
+	live3();
 	service();
 	assert(relay_profile == 1 && !tdma_staged.valid);
 	assert(relay_control_wake.count == (unsigned)initialized);
 	relay_control_wake.count = 0;
 	esb_initialized = true;
 	/* Admit a relay join while engaged. Its staged publication retains cap 3. */
-	stored_trackers = 3;
-	relay_coord_note_caps(&relay_coord, 2, RELAY_INFO_CAPS);
+	stored_trackers = 4;
+	relay_coord_note_caps(&relay_coord, 3, RELAY_INFO_CAPS);
 	now_ms += TDMA_RECONFIG_MIN_MS;
-	assert(ping(0, true) && ping(1, true) && ping(2, true)); service();
+	assert(ping(0, true) && ping(1, true) && ping(2, true) && ping(3, true)); service();
 	now_ms += 101; service();
-	assert(tdma_staged.valid && tdma_staged.p.new_mask == 7);
+	assert(tdma_staged.valid && tdma_staged.p.new_mask == 0x0f);
 	assert(tdma_cap_level == 3 && tdma_staged.p.cap_level == 3);
 	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; service();
 	assert(tdma_published_cap_level == 3);
@@ -950,14 +968,15 @@ static void live(void)
  * expired, no repairs flowed, and a direct-blocked member was evicted. */
 static void automatic_reentry_continues_frames(void)
 {
-	two_member_layout(2, true);
+	three_member_layout();
 	now_ms = 6000;
+	live3();
 	service();
 	relay_coord.enabled = true;
 	relay_timeline_clear(&relay_timeline_active); /* first engagement since boot */
 	relay_coord.auto_engaged = true;
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(relay_profile == 1 && relay_timeline_active.frame == 0);
 	uint32_t session = relay_session, start;
 	/* The control frame thread announces each frame before it sends that frame's control frame. */
@@ -967,13 +986,13 @@ static void automatic_reentry_continues_frames(void)
 	}
 	uint32_t last_b = relay_timeline_active.frame;
 	relay_coord.auto_engaged = false;
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(!relay_profile && !tdma_staged.valid);
 	relay_coord.auto_engaged = true;
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
 	assert(tdma_staged.valid && tdma_staged.p.profile == 1);
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(relay_profile == 1 && relay_session == session);
 	/* The first control frame of the new engagement advances past the tracker's last. */
 	uint32_t seed = relay_timeline_active.frame;
@@ -998,20 +1017,21 @@ static void automatic_reentry_continues_frames(void)
  * fleet lost TX admission (Total TPS 0) until the exit activated. */
 static void permission_off_keeps_control_through_exit(void)
 {
-	two_member_layout(2, true);
+	three_member_layout();
 	now_ms = 6000;
+	live3();
 	service();
 	esb_relay_set_mode(RELAY_MODE_AUTO);
 	relay_coord.auto_engaged = true;
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(relay_profile == 1 && relay_control_eligible());
 	for (unsigned reenable = 0; reenable < 2; reenable++) {
 		esb_relay_set_mode(RELAY_MODE_OFF);
 		assert(!relay_coord.enabled && !relay_coord.auto_engaged);
 		assert(!relay_coord_ready(&relay_coord, (uint16_t)tdma_active_mask)); /* future entry stays gated */
 		assert(relay_control_eligible());
-		now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
+		now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
 		assert(tdma_staged.valid && !tdma_staged.p.profile && relay_profile == 1);
 		uint64_t activation = now_ms + RELAY_LAYOUT_ACTIVATION_MS;
 		for (unsigned step = 0; now_ms + 10 < activation; step++) {
@@ -1019,18 +1039,18 @@ static void permission_off_keeps_control_through_exit(void)
 			if (reenable && step == 100) {
 				esb_relay_set_mode(RELAY_MODE_AUTO);
 			}
-			now_ms += 10; live(); service();
+			now_ms += 10; live3(); service();
 			assert(tdma_staged.valid && relay_profile == 1 && relay_control_eligible());
 		}
-		now_ms = activation + 1; live(); service();
+		now_ms = activation + 1; live3(); service();
 		assert(!tdma_staged.valid && !relay_profile && !relay_control_eligible());
 		assert(relay_coord.enabled == (reenable != 0));
 		if (!reenable) {
 			esb_relay_set_mode(RELAY_MODE_AUTO);
 			relay_coord.auto_engaged = true;
-			now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
+			now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
 			assert(tdma_staged.valid && tdma_staged.p.profile == 1 && !relay_control_eligible());
-			now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+			now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 			assert(relay_profile == 1 && relay_control_eligible());
 		}
 	}
@@ -1043,18 +1063,19 @@ static void permission_off_keeps_control_through_exit(void)
  * staged exit activates; the exit re-anchors the native sequence. */
 static void relay_off_and_pairing_keep_b(void)
 {
-	two_member_layout(2, true);
+	three_member_layout();
 	now_ms = 6000;
+	live3();
 	service();
 	esb_relay_set_mode(RELAY_MODE_AUTO);
 	relay_coord.auto_engaged = true;
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(relay_profile == 1 && relay_control_eligible());
 	/* Pairing pauses automatic decisions only; the private layout keeps its control frame. */
 	esb_pairing = true;
 	for (unsigned step = 0; step < 50; step++) {
-		now_ms += 100; live(); service();
+		now_ms += 100; live3(); service();
 		assert(relay_profile == 1 && !tdma_staged.valid && relay_control_eligible());
 	}
 	esb_pairing = false;
@@ -1064,14 +1085,14 @@ static void relay_off_and_pairing_keep_b(void)
 	esb_relay_set_mode(RELAY_MODE_OFF);
 	assert(!relay_coord_ready(&relay_coord, (uint16_t)tdma_active_mask));
 	assert(relay_control_eligible());
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
 	assert(tdma_staged.valid && !tdma_staged.p.profile && relay_profile == 1);
 	uint64_t activation = now_ms + RELAY_LAYOUT_ACTIVATION_MS;
 	while (now_ms + 10 < activation) {
-		now_ms += 10; live(); service();
+		now_ms += 10; live3(); service();
 		assert(tdma_staged.valid && relay_profile == 1 && relay_control_eligible());
 	}
-	now_ms = activation + 1; live(); service();
+	now_ms = activation + 1; live3(); service();
 	assert(!tdma_staged.valid && !relay_profile && !relay_control_eligible());
 	/* 4091 packets later the sequence sits 5 behind the old base; without a
 	 * re-anchor this and the next 58 packets would be dropped as old. */
@@ -1088,13 +1109,14 @@ static void relay_off_and_pairing_keep_b(void)
  * hold, then automatic entry resumes. */
 static void query_info_holds_profile0(void)
 {
-	two_member_layout(2, true);
+	three_member_layout();
 	now_ms = 6000;
+	live3();
 	service();
 	esb_relay_set_mode(RELAY_MODE_AUTO);
 	relay_coord.auto_engaged = true;
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(relay_profile == 1);
 	/* The tracker's PING echoes QUERY_INFO, here delivered while profile 1 runs. */
 	memset(&rx_payload, 0, sizeof(rx_payload));
@@ -1108,17 +1130,17 @@ static void query_info_holds_profile0(void)
 	rx_payload.data[ESB_PING_LEN - 1] = crc8_ccitt(0x07, rx_payload.data, ESB_PING_LEN - 1);
 	assert(host_validated_ping());
 	assert(relay_query_until == (int64_t)now_ms + 15000);
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
 	assert(tdma_staged.valid && !tdma_staged.p.profile && relay_control_eligible());
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(!relay_profile && !tdma_staged.valid);
 	while (now_ms + 500 < (uint64_t)relay_query_until) {
-		now_ms += 500; live(); service();
+		now_ms += 500; live3(); service();
 		assert(!relay_profile && !(tdma_staged.valid && tdma_staged.p.profile));
 	}
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
 	assert(tdma_staged.valid && tdma_staged.p.profile == 1);
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(relay_profile == 1);
 	relay_coord.auto_engaged = false;
 	relay_coord.enabled = false;
@@ -1364,19 +1386,21 @@ static void relay_admission_requires_a_representable_exit(void)
 
 static void legacy_join_waits_for_relay_exit(void)
 {
-	for (unsigned cap = 2; cap <= 3; cap++) {
-		reset_fixture(3, 0);
+	for (unsigned cap = 3; cap <= 4; cap++) {
+		reset_fixture(4, 0);
 		assert(tracker_store_restore() == 0);
 		relay_coord_init(&relay_coord);
+		esb_relay_set_mode(RELAY_MODE_AUTO);
 		relay_settings = (struct relay_runtime_settings){cap, 1, 16, 100, 120, 0};
 		relay_settings_generation++;
 		relay_coord_note_caps(&relay_coord, 0, RELAY_INFO_CAPS);
 		relay_coord_note_caps(&relay_coord, 2, RELAY_INFO_CAPS);
-		assert(ping(0, true) && ping(2, true));
+		relay_coord_note_caps(&relay_coord, 3, RELAY_INFO_CAPS);
+		assert(ping(0, true) && ping(2, true) && ping(3, true));
 		service();
 		now_ms = 101;
 		service();
-		const uint32_t v5_mask = BIT(0) | BIT(2);
+		const uint32_t v5_mask = BIT(0) | BIT(2) | BIT(3);
 		assert(tdma_active_mask == v5_mask && !tdma_staged.valid);
 		relay_coord.enabled = true;
 		relay_coord.auto_engaged = true;
@@ -1388,11 +1412,11 @@ static void legacy_join_waits_for_relay_exit(void)
 		assert(relay_profile && tdma_active_mask == v5_mask);
 
 		now_ms += TDMA_RECONFIG_MIN_MS;
-		assert(ping(0, true) && ping(1, true) && ping(2, true));
+		assert(ping(0, true) && ping(1, true) && ping(2, true) && ping(3, true));
 		service();
 		now_ms += TDMA_MEMBERSHIP_COHORT_MS;
 		service();
-		assert(tdma_staged.valid && !tdma_staged.p.profile && tdma_staged.p.new_mask == 7);
+		assert(tdma_staged.valid && !tdma_staged.p.profile && tdma_staged.p.new_mask == 0x0f);
 		assert(relay_profile && relay_control_eligible() && tdma_active_mask == v5_mask);
 		uint32_t activation = tdma_staged.activation_ticks;
 		assert(slot(tdma_advertised_config(1, activation - 1)) == 0xff);
@@ -1400,12 +1424,12 @@ static void legacy_join_waits_for_relay_exit(void)
 		uint32_t v5_config = tdma_advertised_config(2, activation);
 		uint32_t legacy_config = tdma_advertised_config(1, activation);
 		assert(slot(v5_config) == 2 && slot(legacy_config) == 1);
-		assert(total(v5_config) == 3 && total(legacy_config) == 3);
+		assert(total(v5_config) == 4 && total(legacy_config) == 4);
 		assert(epoch_of(v5_config) == epoch_of(legacy_config));
 		now_ms += k_ticks_to_ms_ceil32(activation - ticks_at(now_ms));
 		service();
 		assert(!tdma_staged.valid && !relay_profile && !relay_control_eligible());
-		assert(tdma_active_mask == 7 && tdma_config_epoch == epoch_of(v5_config));
+		assert(tdma_active_mask == 0x0f && tdma_config_epoch == epoch_of(v5_config));
 		assert(tracker_slots[1].tdma_config_packed == legacy_config);
 		assert(tracker_slots[2].tdma_config_packed == v5_config);
 	}
@@ -1428,7 +1452,7 @@ static void legacy_join_during_relay_exit_lead(void)
 	service();
 	const uint32_t v5_mask = BIT(0) | BIT(2);
 	assert(tdma_active_mask == v5_mask && !tdma_staged.valid);
-	relay_coord.auto_engaged = true;
+	esb_relay_set_mode(RELAY_MODE_FORCE);
 	now_ms += TDMA_RECONFIG_MIN_MS;
 	service();
 	assert(tdma_staged.valid && tdma_staged.p.profile);
@@ -1501,7 +1525,7 @@ static void relay_exit_setup(bool off)
 	reset_fixture(4, 0);
 	assert(tracker_store_restore() == 0);
 	relay_coord_init(&relay_coord);
-	esb_relay_set_mode(RELAY_MODE_AUTO);
+	esb_relay_set_mode(RELAY_MODE_FORCE);
 	relay_settings = (struct relay_runtime_settings){4, 1, 16, 100, 120, 0};
 	relay_settings_generation++;
 	relay_coord_note_caps(&relay_coord, 2, RELAY_INFO_CAPS);
@@ -1511,7 +1535,6 @@ static void relay_exit_setup(bool off)
 	now_ms += TDMA_MEMBERSHIP_COHORT_MS;
 	service();
 	assert(tdma_active_mask == v5 && !tdma_staged.valid);
-	relay_coord.auto_engaged = true;
 	now_ms += TDMA_RECONFIG_MIN_MS;
 	service();
 	assert(tdma_staged.valid && tdma_staged.p.profile);
@@ -1522,6 +1545,7 @@ static void relay_exit_setup(bool off)
 		esb_relay_set_mode(RELAY_MODE_OFF);
 	} else {
 		/* State after the coordinator decides to exit on recovery. */
+		esb_relay_set_mode(RELAY_MODE_AUTO);
 		relay_coord.auto_engaged = false;
 		relay_coord.auto_exit_pending = true;
 	}
@@ -1743,14 +1767,31 @@ static void native_pairing_reset_again(void)
 
 static void applied_relay_pop(bool force)
 {
-	const uint32_t before = BIT(2) | BIT(3);
-	const uint32_t survivors = BIT(2);
-	relay_exit_setup(false);
+	const uint32_t before = BIT(0) | BIT(1) | BIT(2) | BIT(3);
+	const uint32_t survivors = BIT(0) | BIT(1) | BIT(2);
+	reset_fixture(4, 0);
+	assert(tracker_store_restore() == 0);
+	relay_coord_init(&relay_coord);
+	esb_relay_set_mode(RELAY_MODE_AUTO);
+	relay_settings = (struct relay_runtime_settings){4, 1, 16, 100, 120, 0};
+	relay_settings_generation++;
+	for (uint8_t id = 0; id < 4; id++) {
+		relay_coord_note_caps(&relay_coord, id, RELAY_INFO_CAPS);
+		assert(ping(id, true));
+	}
+	service();
+	now_ms += TDMA_MEMBERSHIP_COHORT_MS;
+	service();
+	assert(tdma_active_mask == before && !tdma_staged.valid);
 	if (force) {
-		relay_user_mode = RELAY_MODE_FORCE;
+		esb_relay_set_mode(RELAY_MODE_FORCE);
 	}
 	relay_coord.auto_engaged = true;
 	relay_coord.auto_exit_pending = false;
+	now_ms += TDMA_RECONFIG_MIN_MS;
+	service();
+	assert(tdma_staged.valid && tdma_staged.p.profile);
+	service_at_tick(tdma_staged.activation_ticks);
 	assert(relay_control_eligible() && !tdma_staged.valid && tdma_active_mask == before);
 	uint32_t generation = relay_layout_generation;
 	uint32_t start = (uint32_t)k_uptime_ticks();
@@ -1758,7 +1799,7 @@ static void applied_relay_pop(bool force)
 	assert(esb_pop_pair() == 0 && stored_trackers == 3);
 	assert(tdma_staged.valid && tdma_staged.p.profile && tdma_staged.p.new_mask == survivors);
 	uint32_t due = tdma_staged.activation_ticks;
-	assert(slot(tdma_advertised_config(2, due - 1U)) == 0);
+	assert(slot(tdma_advertised_config(2, due - 1U)) == 2);
 
 	/* The applied context stays valid through the lead, including the
 	 * last tick before the clean private layout takes over. */
@@ -1775,23 +1816,23 @@ static void applied_relay_pop(bool force)
 	service();
 	exact_ticks = 0;
 	assert(!tdma_staged.valid && relay_control_eligible() && tdma_active_mask == survivors);
-	assert(relay_layout_generation != generation && slot(tracker_slots[2].tdma_config_packed) == 0);
+	assert(relay_layout_generation != generation && slot(tracker_slots[2].tdma_config_packed) == 2);
 	printf("PASS %s applied relay pop: control eligible through %u ms lead and activation\n",
 	       force ? "force" : "auto", k_ticks_to_ms_ceil32(due - start));
 
 	assert(esb_add_pair(987654, false) == 3);
 	relay_coord_note_caps(&relay_coord, 3, RELAY_INFO_CAPS);
-	assert(ping(3, true));
+	assert(ping(0, true) && ping(1, true) && ping(2, true) && ping(3, true));
 	now_ms += TDMA_RECONFIG_MIN_MS;
 	service();
 	assert(tdma_staged.valid && tdma_staged.p.profile && tdma_staged.p.new_mask == before);
 	assert(tdma_staged.readmit_mask == BIT(3) && tdma_active_mask == survivors && relay_control_eligible());
 	uint32_t readmit = tdma_staged.activation_ticks;
 	assert(slot(tdma_advertised_config(3, readmit - 1U)) == 0xff);
-	assert(slot(tdma_advertised_config(3, readmit)) == 1);
+	assert(slot(tdma_advertised_config(3, readmit)) == 3);
 	service_at_tick(readmit);
 	assert(!tdma_staged.valid && !tdma_staged.revoked_mask && relay_profile && tdma_active_mask == before);
-	assert(relay_control_eligible() && slot(tracker_slots[3].tdma_config_packed) == 1);
+	assert(relay_control_eligible() && slot(tracker_slots[3].tdma_config_packed) == 3);
 	printf("PASS %s private readmission: replacement assigned at fresh activation\n", force ? "force" : "auto");
 }
 
@@ -2031,7 +2072,7 @@ static void query_single_setup(uint64_t base)
 	now_ms = base + 101;
 	service();
 	assert(tdma_active_mask == BIT(6) && !relay_profile);
-	esb_relay_set_mode(RELAY_MODE_AUTO);
+	esb_relay_set_mode(RELAY_MODE_FORCE);
 	relay_coord.auto_engaged = true;
 	now_ms = base + 2000;
 	query_case_ping(6, ESB_PONG_FLAG_NORMAL);
@@ -2249,14 +2290,15 @@ static void ota_auto_disables_and_restores_relay(void)
 	/* Auto mode: engaged profile 1 exits when OTA suspends relay, stays off
 	 * through active OTA + 20 s cooldown, clears polluted weak_windows, and
 	 * restores auto once cooldown expires. */
-	two_member_layout(2, true);
+	three_member_layout();
 	now_ms = 6000;
+	live3();
 	service();
 	esb_relay_set_mode(RELAY_MODE_AUTO);
 	relay_coord.auto_engaged = true;
 	relay_coord.t[0].weak_windows = RC_WEAK_WINDOWS;
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(relay_profile == 1 && !tdma_staged.valid);
 
 	uint32_t wakes_before = wake_signals;
@@ -2264,7 +2306,7 @@ static void ota_auto_disables_and_restores_relay(void)
 	esb_relay_ota_query();
 	assert(wake_signals == wakes_before + 1);
 	assert(relay_coord.enabled && relay_coord.auto_engaged);
-	assert(relay_query_suspending && relay_query_protected_mask == 0x3U);
+	assert(relay_query_suspending && relay_query_protected_mask == 0x7U);
 	assert(relay_query_until == (int64_t)(now_ms + 15000));
 
 	wakes_before = wake_signals;
@@ -2273,16 +2315,16 @@ static void ota_auto_disables_and_restores_relay(void)
 	assert(!relay_coord.enabled && !relay_coord.auto_engaged);
 	assert(relay_coord.t[0].weak_windows == 0);
 	assert(relay_ota_hold_until == (int64_t)(now_ms + ESB_RELAY_OTA_BEGIN_HOLD_MS));
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
 	assert(relay_profile == 1 && tdma_staged.valid && !tdma_staged.p.profile);
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(!relay_profile && !tdma_staged.valid);
 
 	/* Active OTA keeps relay off past the initial hold; ending arms cooldown. */
 	tracker_ota = true;
 	esb_relay_ota_suspend(ESB_RELAY_OTA_BEGIN_HOLD_MS);
 	now_ms += ESB_RELAY_OTA_BEGIN_HOLD_MS + 5000;
-	live(); service();
+	live3(); service();
 	assert(!relay_profile && !tdma_staged.valid);
 	tracker_ota = false;
 	esb_relay_ota_end();
@@ -2292,13 +2334,13 @@ static void ota_auto_disables_and_restores_relay(void)
 	relay_coord.enabled = true;
 	relay_coord.auto_engaged = true;
 	now_ms += ESB_RELAY_OTA_COOLDOWN_MS - 1000;
-	live(); service();
+	live3(); service();
 	assert(!relay_profile && !(tdma_staged.valid && tdma_staged.p.profile));
 	/* Once cooldown expires, auto resumes cleanly. */
 	now_ms += 1000 + TDMA_RECONFIG_MIN_MS;
-	live(); service();
+	live3(); service();
 	assert(tdma_staged.valid && tdma_staged.p.profile == 1);
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(relay_profile == 1);
 
 	/* Explicit user mode change during cooldown clears the OTA hold immediately. */
@@ -2306,29 +2348,29 @@ static void ota_auto_disables_and_restores_relay(void)
 	assert(relay_ota_hold_until > (int64_t)now_ms);
 	esb_relay_set_mode(RELAY_MODE_OFF);
 	assert(relay_ota_hold_until == 0 && relay_user_mode == RELAY_MODE_OFF);
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(!relay_profile);
 	/* Ending OTA while user mode is OFF must not re-enable relay. */
 	esb_relay_ota_end();
 	now_ms += ESB_RELAY_OTA_COOLDOWN_MS + TDMA_RECONFIG_MIN_MS;
-	live(); service();
+	live3(); service();
 	assert(!relay_profile && relay_user_mode == RELAY_MODE_OFF && !relay_coord.enabled);
 
 	/* Explicit FORCE mode also exits during OTA and returns after cooldown. */
 	esb_relay_set_mode(RELAY_MODE_FORCE);
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(relay_profile == 1);
 	esb_relay_ota_suspend(ESB_RELAY_OTA_BEGIN_HOLD_MS);
-	now_ms += TDMA_RECONFIG_MIN_MS; live(); service();
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += TDMA_RECONFIG_MIN_MS; live3(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(!relay_profile && relay_user_mode == RELAY_MODE_FORCE);
 	now_ms += ESB_RELAY_OTA_BEGIN_HOLD_MS + TDMA_RECONFIG_MIN_MS;
 	relay_coord.enabled = true;
-	live(); service();
+	live3(); service();
 	assert(tdma_staged.valid && tdma_staged.p.profile == 1);
-	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live(); service();
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1; live3(); service();
 	assert(relay_profile == 1);
 	esb_relay_set_mode(RELAY_MODE_AUTO);
 	puts("PASS ota relay auto-disable: exits profile 1, holds across cooldown, and restores prior mode");
@@ -2410,7 +2452,7 @@ static void ota_membership_cases(void)
 
 static void immediate_relay_activation(void)
 {
-    reset_fixture(2, 0);
+    reset_fixture(3, 0);
     relay_profile = 0;
     assert(tracker_store_restore() == 0);
     relay_coord_init(&relay_coord);
@@ -2418,50 +2460,135 @@ static void immediate_relay_activation(void)
     relay_coord.auto_engaged = true;
     relay_coord_note_caps(&relay_coord, 0, RELAY_INFO_CAPS);
     relay_coord_note_caps(&relay_coord, 1, RELAY_INFO_CAPS);
-    assert(ping(0, true) && ping(1, true));
+    relay_coord_note_caps(&relay_coord, 2, RELAY_INFO_CAPS);
+    assert(ping(0, true) && ping(1, true) && ping(2, true));
     service();
     assert(!relay_control_wake.count);
     now_ms = 101;
     service();
-    assert(tdma_active_mask == 3 && relay_profile && !tdma_staged.valid);
+    assert(tdma_active_mask == 7 && relay_profile && !tdma_staged.valid);
     assert(relay_control_wake.count == 1);
 }
 
 static void forced_native_exit_fences_auto(void)
 {
-	two_member_layout(2, true);
+	three_member_layout();
 	now_ms = 6000;
+	live3();
 	service();
 	relay_coord.enabled = true;
 	relay_coord.auto_engaged = true;
 	relay_coord.auto_poor_members = BIT(0);
 	now_ms += TDMA_RECONFIG_MIN_MS;
+	live3();
 	service();
 	assert(tdma_staged.valid && tdma_staged.p.profile == 1);
 	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
+	live3();
 	service();
 	assert(relay_profile == 1 && !tdma_staged.valid && relay_coord.auto_engaged);
 
 	/* An incapable tracker joining forces 1->0 and must clear stale auto_engaged
 	 * and start the native cooldown fence so capability arrival cannot bounce back. */
-	stored_trackers = 3;
+	stored_trackers = 4;
 	now_ms += TDMA_RECONFIG_MIN_MS;
-	assert(ping(0, true) && ping(1, true) && ping(2, true));
+	assert(ping(0, true) && ping(1, true) && ping(2, true) && ping(3, true));
 	service();
 	now_ms += 101;
 	service();
 	assert(tdma_staged.valid && !tdma_staged.p.profile);
 	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
+	assert(ping(0, true) && ping(1, true) && ping(2, true) && ping(3, true));
 	service();
 	assert(!relay_profile && !tdma_staged.valid);
 	assert(!relay_coord.auto_engaged && relay_coord.auto_poor_members == 0);
 	assert(relay_coord.auto_native_since != 0);
 
-	relay_coord_note_caps(&relay_coord, 2, RELAY_INFO_CAPS);
+	relay_coord_note_caps(&relay_coord, 3, RELAY_INFO_CAPS);
 	now_ms += TDMA_RECONFIG_MIN_MS;
-	assert(ping(0, true) && ping(1, true) && ping(2, true));
+	assert(ping(0, true) && ping(1, true) && ping(2, true) && ping(3, true));
 	service();
 	assert(!relay_profile && !(tdma_staged.valid && tdma_staged.p.profile));
+}
+
+static void auto_requires_three_members_and_exits_on_drop(void)
+{
+	/* 1- and 2-member rosters cannot form any non-adjacent relay pair, so AUTO stays native. */
+	reset_fixture(3, 0);
+	relay_profile = 0;
+	tdma_staged.valid = false;
+	assert(tracker_store_restore() == 0);
+	relay_coord_init(&relay_coord);
+	esb_relay_set_mode(RELAY_MODE_AUTO);
+	for (uint8_t id = 0; id < 3; id++) {
+		relay_coord_note_caps(&relay_coord, id, RELAY_INFO_CAPS);
+	}
+	assert(ping(0, true));
+	service();
+	now_ms = 101;
+	service();
+	assert(tdma_active_mask == BIT(0) && !relay_roster_eligible(BIT(0)));
+	relay_coord.auto_engaged = true;
+	now_ms += TDMA_RECONFIG_MIN_MS;
+	assert(ping(0, true));
+	service();
+	assert(!relay_profile && !tdma_staged.valid && !relay_auto_ladder_paused());
+
+	assert(ping(0, true) && ping(1, true));
+	service();
+	now_ms += TDMA_MEMBERSHIP_COHORT_MS;
+	service();
+	assert(tdma_staged.valid && !tdma_staged.p.profile && tdma_staged.p.new_mask == 3);
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
+	assert(ping(0, true) && ping(1, true));
+	service();
+	assert(tdma_active_mask == 3 && !relay_profile && !relay_roster_eligible(3));
+	now_ms += TDMA_RECONFIG_MIN_MS;
+	assert(ping(0, true) && ping(1, true));
+	service();
+	assert(!relay_profile && !tdma_staged.valid && !relay_auto_ladder_paused());
+
+	/* Admitting the 3rd capable member allows AUTO Profile 1. */
+	assert(ping(0, true) && ping(1, true) && ping(2, true));
+	service();
+	now_ms += TDMA_MEMBERSHIP_COHORT_MS;
+	service();
+	assert(tdma_staged.valid && tdma_staged.p.profile == 1 && tdma_staged.p.new_mask == 7);
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
+	live3();
+	service();
+	assert(relay_profile == 1 && tdma_active_mask == 7 && relay_roster_eligible(7));
+	relay_coord.auto_poor_members = BIT(2);
+
+	/* Dropping from 3 -> 2 members forces staged exit to Profile 0, clears stale AUTO state,
+	 * establishes the native fence, and unpauses the loss ladder. */
+	uint64_t silent_start = now_ms;
+	while (now_ms < silent_start + TDMA_SHADOW_LEAVE_GRACE_MS) {
+		now_ms += 1000;
+		live();
+		service();
+	}
+	assert(tdma_staged.valid && !tdma_staged.p.profile && tdma_staged.p.new_mask == 3);
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
+	live();
+	service();
+	assert(!relay_profile && !tdma_staged.valid && tdma_active_mask == 3);
+	assert(!relay_coord.auto_engaged && relay_coord.auto_poor_members == 0);
+	assert(relay_coord.auto_native_since != 0 && !relay_auto_ladder_paused());
+
+	/* 3rd member rejoining during the native fence stays in Profile 0 until re-engaged. */
+	relay_coord_note_caps(&relay_coord, 2, RELAY_INFO_CAPS);
+	now_ms += TDMA_RECONFIG_MIN_MS;
+	live3();
+	service();
+	now_ms += TDMA_MEMBERSHIP_COHORT_MS;
+	service();
+	assert(tdma_staged.valid && !tdma_staged.p.profile && tdma_staged.p.new_mask == 7);
+	now_ms += RELAY_LAYOUT_ACTIVATION_MS + 1;
+	live3();
+	service();
+	assert(!relay_profile && tdma_active_mask == 7 && !relay_coord.auto_engaged);
+	puts("PASS auto minimum roster: rejects 1-2 members, enters at 3, and exits cleanly on 3->2 drop");
 }
 
 int main(int argc, char **argv)
@@ -2509,6 +2636,7 @@ int main(int argc, char **argv)
 	relay_entry_fences();
 	immediate_relay_activation();
 	forced_native_exit_fences_auto();
+	auto_requires_three_members_and_exits_on_drop();
 	automatic_profile_publication(false);
 	automatic_profile_publication(true);
 	automatic_reentry_continues_frames();

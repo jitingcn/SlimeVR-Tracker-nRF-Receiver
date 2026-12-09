@@ -708,16 +708,25 @@ static void auto_policy_ladder(void)
 {
 	relay_coord_init(&relay_coord);
 	relay_coord.enabled = true;
-	relay_coord_note_caps(&relay_coord, 3,
-		(RELAY_PROTOCOL_VERSION << RELAY_CAP_VERSION_SHIFT) | RELAY_CAP_HELPER);
+	/* Auto requires at least 3 capable members so non-adjacent overhearing exists. */
+	stored_trackers = 4;
+	tdma_active_mask = BIT(1) | BIT(2) | BIT(3);
+	tdma_shadow_desired_mask = tdma_active_mask;
+	for (uint8_t id = 1; id <= 3; id++) {
+		relay_coord_note_caps(&relay_coord, id,
+			(RELAY_PROTOCOL_VERSION << RELAY_CAP_VERSION_SHIFT) | RELAY_CAP_HELPER);
+	}
 	tdma_cap_level = tdma_published_cap_level = 2;
 	for (unsigned second = 0; second < 15; second++) {
 		now += 1000;
-		for (unsigned n = 0; n < 60; n++)
+		for (unsigned n = 0; n < 60; n++) {
+			relay_coord_note_frame(&relay_coord, 1, RC_DIRECT, RC_SEQ_NORMAL, 0, 50, now);
+			relay_coord_note_frame(&relay_coord, 2, RC_DIRECT, RC_SEQ_NORMAL, 0, 50, now);
 			relay_coord_note_frame(&relay_coord, 3, RC_DIRECT, RC_SEQ_NORMAL,
 				n == 0 ? 40 : 0, 70, now);
-		relay_coord_tick(&relay_coord, BIT(3), now);
-		relay_coord_auto_update(&relay_coord, BIT(3), now, false, true);
+		}
+		relay_coord_tick(&relay_coord, (uint16_t)tdma_active_mask, now);
+		relay_coord_auto_update(&relay_coord, (uint16_t)tdma_active_mask, now, false, true);
 		tracker_slots[3].decision_received += 120;
 		tracker_slots[3].decision_gaps += 80;
 		decision_ready_mask = tdma_active_mask;
@@ -744,7 +753,24 @@ static void auto_outage_pending(void)
 {
 	relay_coord_init(&relay_coord);
 	relay_coord.enabled = true;
-	relay_coord_note_caps(&relay_coord, 3, RELAY_INFO_CAPS);
+	stored_trackers = 4;
+	tdma_active_mask = BIT(1) | BIT(2) | BIT(3);
+	tdma_shadow_desired_mask = tdma_active_mask;
+	for (uint8_t id = 1; id <= 3; id++) {
+		relay_coord_note_caps(&relay_coord, id, RELAY_INFO_CAPS);
+		tdma_shadow_observe(id, TDMA_SHADOW_EVIDENCE_DATA);
+	}
+	/* 1-2 member rosters are never AUTO-eligible. */
+	{
+		struct esb_auto_loss_snapshot s;
+		tdma_active_mask = tdma_shadow_desired_mask = BIT(3);
+		esb_get_auto_loss_snapshot(&s);
+		assert(!s.relay_eligible);
+		tdma_active_mask = tdma_shadow_desired_mask = BIT(2) | BIT(3);
+		esb_get_auto_loss_snapshot(&s);
+		assert(!s.relay_eligible);
+		tdma_active_mask = tdma_shadow_desired_mask = BIT(1) | BIT(2) | BIT(3);
+	}
 	/* Own relay control TX (busy == 2) excludes native auto-channel but keeps relay Auto eligible. */
 	{
 		struct esb_auto_loss_snapshot s;
@@ -758,25 +784,31 @@ static void auto_outage_pending(void)
 		busy = false;
 		radio_operation_busy = 0;
 	}
-	/* Learn 10 Hz from four pooled windows, then go entirely silent. */
+	/* Learn 10 Hz from four pooled windows, then ID 3 goes entirely silent. */
 	for (unsigned tick = 0; tick < 30; tick++) {
 		now += 500;
+		tdma_shadow_observe(1, TDMA_SHADOW_EVIDENCE_DATA);
+		tdma_shadow_observe(2, TDMA_SHADOW_EVIDENCE_DATA);
+		for (unsigned n = 0; n < 5; n++) {
+			relay_coord_note_frame(&relay_coord, 1, RC_DIRECT, RC_SEQ_NORMAL, 0, 50, now);
+			relay_coord_note_frame(&relay_coord, 2, RC_DIRECT, RC_SEQ_NORMAL, 0, 50, now);
+		}
 		if (tick < 4) {
 			tdma_shadow_observe(3, TDMA_SHADOW_EVIDENCE_DATA);
 			for (unsigned n = 0; n < 5; n++)
 				relay_coord_note_frame(&relay_coord, 3, RC_DIRECT, RC_SEQ_NORMAL, 0, 70, now);
 		}
 		tdma_shadow_update(now);
-		relay_coord_tick(&relay_coord, tdma_active_mask, now);
+		relay_coord_tick(&relay_coord, (uint16_t)tdma_active_mask, now);
 		struct esb_auto_loss_snapshot evidence;
 		esb_get_auto_loss_snapshot(&evidence);
 		/* Start the policy with a native leave already pending. */
 		if (!tdma_shadow_pending_leave_mask) continue;
 		assert(!evidence.eligible && evidence.relay_eligible);
-		relay_coord_auto_update(&relay_coord, tdma_active_mask, now, false, evidence.relay_eligible);
+		relay_coord_auto_update(&relay_coord, (uint16_t)tdma_active_mask, now, false, evidence.relay_eligible);
 		if (relay_coord.auto_engaged) {
 			assert(tdma_shadow_pending_leave_mask == BIT(3));
-			assert(tdma_active_mask == BIT(3));
+			assert(tdma_active_mask == (BIT(1) | BIT(2) | BIT(3)));
 			assert(now - relay_coord.t[3].last_direct_ms + RELAY_LAYOUT_ACTIVATION_MS
 				< TDMA_SHADOW_LEAVE_GRACE_MS);
 			return;
