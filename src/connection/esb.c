@@ -303,7 +303,7 @@ static bool relay_force_entry_allowed(void);
 static bool relay_query_can_resume(void);
 static void relay_query_update_locked(void);
 /* Profile 0 is held until this uptime after a tracker confirms QUERY_INFO:
- * the staged exit lead plus time for its reliable 66-byte reply. */
+ * the staged exit lead plus time for its reliable FW_INFO reply. */
 static int64_t relay_query_until;
 /* Profile 0 is held while OTA is preparing, running, or cooling down. */
 static int64_t relay_ota_hold_until;
@@ -6394,6 +6394,18 @@ bool esb_send_remote_command_arg_tx(uint8_t tracker_id, uint8_t command_flag, ui
 	if (!esb_remote_target_paired(tracker_id)) {
 		irq_unlock(key);
 		return false;
+	}
+	if (command_flag == ESB_PONG_FLAG_OTA_QUERY_INFO) {
+		const struct tracker_slot *slot = &tracker_slots[tracker_id];
+		if ((slot->tracker_remote_command != ESB_PONG_FLAG_NORMAL &&
+		     slot->tracker_remote_command != command_flag)
+#ifdef CONFIG_DATA_COLLECT
+		    || slot->raw_off_pending
+#endif
+		) {
+			irq_unlock(key);
+			return false;
+		}
 	}
 	uint16_t owner = esb_remote_cmd_publish_token(
 		tracker_id, command_flag,

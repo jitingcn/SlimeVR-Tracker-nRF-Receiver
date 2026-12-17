@@ -48,7 +48,7 @@ ota_decls = ota[ota.index('struct ota_per_tracker {'):ota.index('static void fw_
 ota_fixture = common + r'''
 #define OTA_MAX_PARALLEL 4
 #define OTA_BEGIN_PACKET_SIZE 64
-#define OTA_FW_INFO_PACKET_SIZE 66
+#define OTA_FW_INFO_UF2_SIZE 71
 struct k_spinlock { unsigned int unused; };
 typedef unsigned int k_spinlock_key_t;
 static bool relay_locked;

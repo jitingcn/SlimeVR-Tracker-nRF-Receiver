@@ -68,12 +68,15 @@ static uint32_t boot_reset_reason;
 #if ADAFRUIT_RECOVERY_ENABLED
 /* Captured before ESB reuses TIMER2; false also covers pre-init fatal errors. */
 static bool bootloader_supports_recovery;
+static uint32_t bootloader_uf2_version;
 #endif
 extern void sys_arch_reboot(int type);
 
 static int sys_reset_reason_init(void)
 {
 #if ADAFRUIT_RECOVERY_ENABLED
+	uint32_t version = NRF_TIMER2->CC[0];
+	bootloader_uf2_version = version <= 0xFFFFFFu ? version : 0;
 	bootloader_supports_recovery =
 		NRF_TIMER2->CC[1] == ADAFRUIT_RECOVERY_CAPABILITY;
 	NRF_TIMER2->CC[1] = 0;
@@ -97,6 +100,15 @@ static int sys_reset_reason_init(void)
 }
 
 SYS_INIT(sys_reset_reason_init, PRE_KERNEL_1, 0);
+
+uint32_t sys_uf2_version(void)
+{
+#if ADAFRUIT_RECOVERY_ENABLED
+	return bootloader_uf2_version;
+#else
+	return 0;
+#endif
+}
 
 void sys_mark_boot_success(void)
 {

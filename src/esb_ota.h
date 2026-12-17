@@ -55,6 +55,9 @@
 #define OTA_BOARD_TARGET_MAX    48
 #define OTA_BEGIN_PACKET_SIZE   64
 #define OTA_FW_INFO_PACKET_SIZE 66
+/* Byte 66 pads HID chunk 4; chunk 5 starts with the tagged UF2 version. */
+#define OTA_FW_INFO_UF2_SIZE    71
+#define OTA_FW_INFO_UF2_TAG     0xB1u
 
 #define OTA_BOOTLOADER_NONE          0
 #define OTA_BOOTLOADER_ADAFRUIT_UF2  1

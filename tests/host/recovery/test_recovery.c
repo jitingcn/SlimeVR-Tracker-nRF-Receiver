@@ -324,16 +324,21 @@ static void snapshot_and_button(void) {
             uint32_t raw = 0x100u | (vbus ? POWER_RESETREAS_VBUS_Msk : 0);
             power_regs.GPREGRET = marker;
             power_regs.GPREGRET2 = marker ^ 0xA5u;
-            timer_regs.CC[0] = 0x12345678;
+            static const uint32_t versions[] = {0, 1, 0x10203, 0xffffff, 0x1000000, 0xffffffff};
+            uint32_t version = versions[marker % ARRAY_SIZE(versions)];
+            timer_regs.CC[0] = version;
             timer_regs.CC[1] = capability_token;
             RESET_REGISTER = raw;
             assert(sys_reset_reason_init() == 0);
             /* A plain host register records the exact W1C write, not its HW effect. */
             assert(RESET_REGISTER == raw);
-            assert(timer_regs.CC[0] == 0x12345678);
+            assert(timer_regs.CC[0] == version);
+            timer_regs.CC[0] = 0x123456;
 #ifdef TEST_UF2
+            assert(sys_uf2_version() == (version <= 0xffffff ? version : 0));
             assert(timer_regs.CC[1] == 0);
 #else
+            assert(sys_uf2_version() == 0);
             assert(timer_regs.CC[1] == capability_token);
 #endif
             assert(power_regs.GPREGRET2 == (marker ^ 0xA5u));

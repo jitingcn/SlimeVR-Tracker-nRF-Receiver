@@ -243,7 +243,7 @@ void esb_relay_ota_end(void)
     external_call();
     relay_ends++;
 }
-static bool receiver_ota_is_active(void) { return receiver_ota_active; }
+bool receiver_ota_is_active(void) { return receiver_ota_active; }
 static bool data_collect_is_active(void) { return collect_active; }
 static bool data_collect_batch_is_active(void) { return collect_batch_active; }
 #ifdef CONFIG_DATA_COLLECT
@@ -282,6 +282,14 @@ void esb_send_remote_command(uint8_t id, uint8_t flag)
     if (flag == 0x31) {
         assert(esb_ota_relay_abort_pending(id));
     }
+}
+static bool query_slot_busy;
+bool esb_send_remote_command_arg_tx(uint8_t id, uint8_t flag, uint8_t arg, uint16_t token)
+{
+    assert(flag == 0x30 && !arg && !token);
+    if (query_slot_busy || id >= stored_trackers) return false;
+    esb_send_remote_command(id, flag);
+    return true;
 }
 void esb_clear_remote_ota_abort(uint8_t id)
 {
@@ -839,11 +847,27 @@ static void test_reservation(void)
     /* QUERY_INFO uses the query suspension path without disabling relay_coord. */
     reset_world();
     collect_batch_active = true;
+    query_slot_busy = true;
+    simple(HID_OTA_QUERY_INFO, 2);
+    esb_ota_relay_console_cmd(2, "info");
+    query_slot_busy = false;
+    simple(HID_OTA_QUERY_INFO, stored_trackers);
+    receiver_ota_active = true;
+    simple(HID_OTA_QUERY_INFO, 2);
+    receiver_ota_active = false;
+    assert(!relay_queries && !command_count);
     simple(HID_OTA_QUERY_INFO, 2);
     assert(relay_queries == 1 && relay_suspends == 0);
     esb_ota_relay_console_cmd(2, "info");
     assert(relay_queries == 2 && relay_suspends == 0);
     assert(collect_batch_active && raw_stops == 0);
+
+    reset_world();
+    begin(0, begin_a);
+    size_t before_query = command_count;
+    simple(HID_OTA_QUERY_INFO, 0);
+    simple(HID_OTA_QUERY_INFO, 1);
+    assert(!relay_queries && command_count == before_query && esb_ota_relay_is_target(0));
 
     reset_world();
     radio_operation_busy = 1;
@@ -1222,9 +1246,9 @@ static void test_forwarding_and_external_calls(void)
     assert(memcmp(reports[2], fw_first, 16) == 0);
     assert(memcmp(reports[7], fw_last, 16) == 0);
     esb_ota_relay_console_cmd(0, "status");
+    size_t before_query = command_count;
     esb_ota_relay_console_cmd(0, "info");
-    assert(print_calls == 2 && commands[command_count - 1].id == 0 &&
-           commands[command_count - 1].flag == 0x30);
+    assert(print_calls == 2 && command_count == before_query);
     assert(log_calls > 0);
 
     unsigned int key = irq_lock();
@@ -1239,6 +1263,81 @@ static void run_fw_info_work(void)
     struct k_work *work = submitted_work;
     submitted_work = NULL;
     work->handler(work);
+}
+
+#define CONFIG_BUILD_OUTPUT_UF2 1
+#define RCV_OTA_USE_MCUBOOT 0
+#define RCV_OTA_FLASH_BASE 0x1000
+#define RCV_BOARD_TARGET_STRING "ria_r1/nrf52840"
+#define FW_VERSION_MAJOR 1
+#define FW_VERSION_MINOR 2
+#define FW_VERSION_PATCH 3
+#define BUILD_YEAR 2026
+#define BUILD_MONTH 12
+#define BUILD_DAY 17
+#define BUILD_HOUR 13
+#define BUILD_MIN 4
+#define BUILD_SEC 26
+static uint32_t uf2_version;
+static uint32_t sys_uf2_version(void) { return uf2_version; }
+#include "receiver_info.inc"
+
+static void check_info_reports(const uint8_t *packet, const uint8_t version[4])
+{
+    assert(report_count == 6 && sleeps == 6);
+    uint8_t payload[78] = {0};
+    memcpy(payload, packet + 2, 64);
+    memcpy(payload + 65, version, 4);
+    for (unsigned i = 0; i < 6; ++i) {
+        assert(reports[i][0] == 0xf1 && reports[i][1] == packet[1] && reports[i][2] == i);
+        assert(!memcmp(reports[i] + 3, payload + i * 13, 13));
+    }
+    assert(!irq_mask && !spin_depth && !radio_owned && !command_count);
+}
+
+static void test_fw_info_versions(const char *input)
+{
+    const uint8_t none[4] = {0}, version[4] = {0xb1, 0, 11, 2};
+    uint8_t packet[71] = {0x22, 0xfe, 1, 2, 3, 0x0d, 0x91, 0x68, 0x8d,
+                          0x45, 0x23, 1, 0, 1, 1, [64] = 1};
+    memcpy(packet + 15, "ria_r1/nrf52840", sizeof("ria_r1/nrf52840"));
+    packet[65] = crc8_ccitt(0, packet, 65);
+    reset_world();
+    uf2_version = 0;
+    rcv_ota_send_fw_info();
+    check_info_reports(packet, none);
+    reset_world();
+    uf2_version = 0x000b02;
+    rcv_ota_send_fw_info();
+    check_info_reports(packet, version);
+    if (input) assert(fwrite(reports, 16, 6, stdout) == 6);
+
+    reset_world();
+    packet[1] = 3;
+    packet[65] = crc8_ccitt(0, packet, 65);
+    memcpy(packet + 67, version, 4);
+    size_t len = sizeof(packet);
+    if (input && strcmp(input, "-")) {
+        FILE *file = fopen(input, "rb");
+        assert(file);
+        len = fread(packet, 1, sizeof(packet), file);
+        assert((len == 66 || len == 71) && fgetc(file) == EOF && !ferror(file));
+        fclose(file);
+        assert(packet[0] == 0x22 && packet[1] < MAX_TRACKERS);
+        assert(packet[65] == crc8_ccitt(0, packet, 65));
+    }
+    receive_tracker_packet(packet, len, now_ticks);
+    run_fw_info_work();
+    check_info_reports(packet, len == 71 ? packet + 67 : none);
+    if (input) assert(fwrite(reports, 16, 6, stdout) == 6);
+
+    for (size_t n = 66; n <= 71; ++n) {
+        reset_world();
+        if (n == 71) packet[67] = 0xb2;
+        receive_tracker_packet(packet, n, now_ticks);
+        run_fw_info_work();
+        check_info_reports(packet, none);
+    }
 }
 
 static void receive_fw_info(uint8_t id, uint8_t tag)
@@ -1426,11 +1525,13 @@ static void test_data_crc32_negotiation(void)
 int main(int argc, char **argv)
 {
     (void)argv;
-    assert(argc == 1 || argc == 2);
+    assert(argc == 1 || argc == 2 || (argc == 3 && !strcmp(argv[1], "fw-info")));
 #if EXPECT_UNSAFE
     test_expected_unsafe();
     puts("OTA relay expected-unsafe mixed ACK observed");
 #else
+    test_fw_info_versions(argc == 3 ? argv[2] : NULL);
+    if (argc == 3) return 0;
     test_begin_waits_for_ping();
     if (argc == 2) {
         puts("OTA relay normal-PING admission replay passed");

@@ -425,11 +425,13 @@ static void raw_off_air(void) {
     assert(!collecting && !batch && esb_channel_is_busy());
     assert(esb_start_collection(0, 0) == -EBUSY);
     esb_send_remote_command(0, ESB_PONG_FLAG_OTA_SUPPRESS);
-    esb_send_remote_command(1, ESB_PONG_FLAG_OTA_QUERY_INFO);
+    assert(!esb_send_remote_command_arg_tx(1, ESB_PONG_FLAG_OTA_QUERY_INFO, 0, 0));
     assert(ping_ack(0, 7, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
     assert(ping_ack(0, 7, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
     assert(ping_ack(1, 3, 0, 0).data[7] == ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
-    assert(ping_ack(1, 4, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] == ESB_PONG_FLAG_OTA_QUERY_INFO);
+    assert(ping_ack(1, 4, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] != ESB_PONG_FLAG_OTA_QUERY_INFO);
+    assert(esb_send_remote_command_arg_tx(1, ESB_PONG_FLAG_OTA_QUERY_INFO, 0, 0));
+    assert(ping_ack(1, 5, 0, 0).data[7] == ESB_PONG_FLAG_OTA_QUERY_INFO);
     assert(ping_ack(0, 8, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0).data[7] == ESB_PONG_FLAG_OTA_SUPPRESS);
 }
 
@@ -1242,6 +1244,15 @@ static void test_query_confirmation(void)
     reset(1);
     relay_query_until = 0;
     const uint8_t query = ESB_PONG_FLAG_OTA_QUERY_INFO;
+    const uint8_t pending[] = {ESB_PONG_FLAG_OTA_ABORT, ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON,
+                               ESB_PONG_FLAG_SENS_SET};
+    for (unsigned i = 0; i < sizeof(pending); i++) {
+        assert(esb_send_remote_command_arg_tx(0, pending[i], 50, 11));
+        assert(!esb_send_remote_command_arg_tx(0, query, 0, 0));
+        assert(tracker_slots[0].tracker_remote_command == pending[i]);
+        assert(tracker_slots[0].pending_cmd_arg == 50 && tracker_slots[0].remote_cmd_token == 11);
+    }
+    reset(1);
     echo(0, query);
     assert(!relay_query_until);
     esb_send_remote_command_arg(0, query, 0);

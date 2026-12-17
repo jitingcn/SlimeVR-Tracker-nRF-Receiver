@@ -33,6 +33,8 @@ void sys_request_system_reboot(void);
 void sys_enter_dfu(bool ota);
 /* Mark next reboot to skip DFU only when no bootloader request is pending. */
 void sys_skip_dfu_marker(void);
+/* Packed major.minor.patch (0xMMmmpp), or zero when unavailable. */
+uint32_t sys_uf2_version(void);
 
 struct sys_fatal_record {
 	uint32_t magic, reason, pc, lr, thread, reset_reason, check;

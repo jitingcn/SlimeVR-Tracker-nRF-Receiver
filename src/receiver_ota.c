@@ -16,6 +16,7 @@
 #include "build_defines.h"
 #include "ota_workspace.h"
 #include "thread_priority.h"
+#include "system/system.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/flash.h>
@@ -287,9 +288,7 @@ static void rcv_ota_send_fw_info(void)
 {
 	LOG_INF("RCV OTA: firmware info requested");
 
-	/* Build the 66-byte FW_INFO packet (same format as tracker) */
-	uint8_t info[OTA_FW_INFO_PACKET_SIZE];
-	memset(info, 0, sizeof(info));
+	uint8_t info[OTA_FW_INFO_UF2_SIZE] = {0};
 
 	info[0] = ESB_OTA_FW_INFO_TYPE;
 	info[1] = RECEIVER_OTA_ID;
@@ -332,7 +331,11 @@ static void rcv_ota_send_fw_info(void)
 
 	info[65] = crc8_ccitt(0, info, 65);
 
-	ota_send_fw_info(info, sizeof(info));
+	uint32_t version = sys_uf2_version();
+	if (version) {
+		sys_put_be32((OTA_FW_INFO_UF2_TAG << 24) | version, &info[67]);
+	}
+	ota_send_fw_info(info, version ? sizeof(info) : OTA_FW_INFO_PACKET_SIZE);
 }
 
 /* ── STATUS ──────────────────────────────────────────────────────── */

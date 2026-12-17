@@ -43,6 +43,7 @@
 #include "globals.h"
 #include "connection/esb.h"
 #include "ota_workspace.h"
+#include "receiver_ota.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/sys/byteorder.h>
@@ -117,7 +118,7 @@ static struct {
 /* ── FW_INFO deferred send (ISR → thread context) ───────────────── */
 
 static struct {
-	uint8_t data[OTA_FW_INFO_PACKET_SIZE];
+	uint8_t data[OTA_FW_INFO_UF2_SIZE];
 	uint8_t len;
 	uint8_t tracker_id;
 	bool pending;
@@ -157,7 +158,7 @@ void ota_send_fw_info(const uint8_t *data, size_t len)
 	uint8_t id = data[1];
 	bool tracker = id < MAX_TRACKERS;
 
-	/* Hosts expect a sixth report even though the fifth ends the payload. */
+	/* Legacy replies still end with a zero-filled sixth report. */
 	for (uint8_t chunk = 0; chunk < 6; chunk++) {
 		uint8_t report[16] = {HID_OTA_FW_INFO, id, chunk};
 		size_t offset = 2 + chunk * 13;
@@ -622,6 +623,18 @@ static void begin_target(const uint8_t *data, size_t len)
 	}
 }
 
+static void query_fw_info(uint8_t tracker_id)
+{
+	if (tracker_id >= MAX_TRACKERS || receiver_ota_is_active() || esb_ota_relay_is_active() ||
+	    esb_ota_relay_abort_pending(tracker_id) ||
+	    !esb_send_remote_command_arg_tx(tracker_id, ESB_PONG_FLAG_OTA_QUERY_INFO, 0, 0)) {
+		return;
+	}
+#if defined(CONFIG_RELAY)
+	esb_relay_ota_query();
+#endif
+}
+
 /* ── HID OUT Report Processing (Thread Context) ─────────────────── */
 
 void esb_ota_relay_process_hid(const uint8_t *data, size_t len)
@@ -633,19 +646,9 @@ void esb_ota_relay_process_hid(const uint8_t *data, size_t len)
 	uint8_t type = data[0];
 
 	switch (type) {
-	case HID_OTA_QUERY_INFO: {
-		uint8_t tracker_id = data[1];
-		if (tracker_id >= MAX_TRACKERS) {
-			LOG_ERR("OTA: Invalid tracker ID %u", tracker_id);
-			break;
-		}
-		LOG_INF("OTA: Querying firmware info for tracker %u", tracker_id);
-#if defined(CONFIG_RELAY)
-		esb_relay_ota_query();
-#endif
-		esb_send_remote_command(tracker_id, ESB_PONG_FLAG_OTA_QUERY_INFO);
+	case HID_OTA_QUERY_INFO:
+		query_fw_info(data[1]);
 		break;
-	}
 
 	case HID_OTA_BEGIN:
 		begin_target(data, len);
@@ -981,7 +984,11 @@ void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len, uint3
 		unsigned int key = irq_lock();
 		bool queued = !fw_info_pending.pending;
 		if (queued) {
-			size_t copied = MIN(len, sizeof(fw_info_pending.data));
+			size_t copied = MIN(len, OTA_FW_INFO_PACKET_SIZE);
+			if (len == OTA_FW_INFO_UF2_SIZE && data[13] == OTA_BOOTLOADER_ADAFRUIT_UF2 &&
+			    !data[66] && data[67] == OTA_FW_INFO_UF2_TAG && (data[68] || data[69] || data[70])) {
+				copied = len;
+			}
 			memcpy(fw_info_pending.data, data, copied);
 			fw_info_pending.len = copied;
 			fw_info_pending.tracker_id = tracker_id;
@@ -1005,13 +1012,7 @@ void esb_ota_relay_process_tracker_packet(const uint8_t *data, size_t len, uint3
 void esb_ota_relay_console_cmd(uint8_t tracker_id, const char *cmd)
 {
 	if (strcmp(cmd, "info") == 0 || strcmp(cmd, "query") == 0) {
-		if (tracker_id < MAX_TRACKERS) {
-			LOG_INF("OTA: Requesting firmware info from tracker %u", tracker_id);
-#if defined(CONFIG_RELAY)
-			esb_relay_ota_query();
-#endif
-			esb_send_remote_command(tracker_id, ESB_PONG_FLAG_OTA_QUERY_INFO);
-		}
+		query_fw_info(tracker_id);
 	} else if (strcmp(cmd, "abort") == 0 || strcmp(cmd, "cancel") == 0) {
 		if (tracker_id == 0xFF) {
 			LOG_WRN("OTA: Aborting all targets");

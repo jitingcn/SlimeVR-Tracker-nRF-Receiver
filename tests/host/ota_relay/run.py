@@ -15,6 +15,8 @@ import tempfile
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--source-root', type=Path, default=Path(__file__).resolve().parents[3])
+parser.add_argument('--fw-info', nargs='?', const='-', metavar='TRACKER_PACKET',
+                    help='only replay FW_INFO; emit six receiver then six tracker HID reports to stdout')
 parser.add_argument('--expect-unsafe', action='store_true',
                     help='replay the mixed-command ACK against an unsynchronized source')
 args = parser.parse_args()
@@ -57,6 +59,12 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
     root = Path(directory)
     radio_path = root / 'radio_admission.c'
     radio_path.write_text(radio_functions)
+    if not args.expect_unsafe:
+        receiver = (source_root / 'src/receiver_ota.c').read_text()
+        info = extract_block(receiver, r'^static void rcv_ota_send_fw_info\(void\)\s*\{')
+        # Model the absolute linker symbol on hosts with 64-bit pointers.
+        info = info.replace('extern char _flash_used[];', 'const uint32_t _flash_used = 0x12345;')
+        (root / 'receiver_info.inc').write_text(info)
     for name in ('esb.h', 'zephyr/kernel.h', 'zephyr/sys/byteorder.h',
                  'zephyr/sys/crc.h', 'zephyr/logging/log.h', 'zephyr/toolchain.h'):
         stub = root / name
@@ -74,6 +82,8 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
                   ('store-instrumented', instrumented_path, 1, True),
                   ('native', source_path, 0, False),
                   ('ram-engine', source_path, 0, False)]
+    if args.fw_info is not None:
+        builds = builds[:1]
     for name, source, enabled, relay in builds:
         executable = root / name
         subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
@@ -87,5 +97,8 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
             f'-DEXPECT_UNSAFE={int(args.expect_unsafe)}',
             str(fixture), '-o', str(executable),
         ], check=True)
-        subprocess.run([str(executable)] + ([] if relay else ['native-handshake']),
-                       check=True, timeout=60)
+        if args.fw_info is not None:
+            subprocess.run([str(executable), 'fw-info', args.fw_info], check=True, timeout=10)
+        else:
+            subprocess.run([str(executable)] + ([] if relay else ['native-handshake']),
+                           check=True, timeout=60)
