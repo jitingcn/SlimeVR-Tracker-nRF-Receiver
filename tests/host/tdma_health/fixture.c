@@ -180,6 +180,18 @@ static void test_health(void)
 	health_command();
 	expect_snapshot("HEALTH RADIO unavailable err=-5\n",
 		"HEALTH SYNC trk=0 bias=5 skew_ppb=0 bias_valid=0 skew_valid=0 ping_age_ms=-1 ping_rej=6 extrap_skip=7\n");
+
+	output_length = 0;
+	tracker_slots[1].stats = (struct packet_stats){
+		.total_received = UINT32_MAX, .total_gaps = UINT32_MAX,
+		.duplicate_packets = UINT32_MAX, .out_of_order = UINT32_MAX,
+	};
+	health_command();
+	assert(strstr(output, "recv=4294967307 gaps=4294967298 "));
+	output_length = 0;
+	print_tracker_stats(1);
+	assert(strstr(output, "EstLoss=50.0%"));
+	assert(strstr(output, "Dup=33.3%, OOO=33.3%"));
 }
 #endif
 

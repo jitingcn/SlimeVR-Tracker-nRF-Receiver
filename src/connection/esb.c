@@ -2690,24 +2690,11 @@ static void print_tracker_stats(uint8_t tracker_id)
 		return;
 	}
 
-	// Total received packets (including duplicates and out-of-order)
-	uint32_t total_receives = stats->total_received + stats->duplicate_packets + stats->out_of_order;
-
-	// Calculate various rates (using permille to avoid floating-point operations)
-	uint32_t duplicate_rate = 0;
-	uint32_t out_of_order_rate = 0;
-
-	if (total_receives > 0) {
-		duplicate_rate = (stats->duplicate_packets * 1000) / total_receives;
-		out_of_order_rate = (stats->out_of_order * 1000) / total_receives;
-	}
-
-	// Estimate packet loss rate: based on total gaps and received packets
-	uint32_t estimated_sent = stats->total_received + stats->total_gaps;
-	uint32_t estimated_loss_rate = 0;
-	if (estimated_sent > 0) {
-		estimated_loss_rate = (stats->total_gaps * 1000) / estimated_sent;
-	}
+	uint64_t total_receives = (uint64_t)stats->total_received + stats->duplicate_packets + stats->out_of_order;
+	uint64_t estimated_sent = (uint64_t)stats->total_received + stats->total_gaps;
+	uint32_t duplicate_rate = total_receives ? stats->duplicate_packets * 1000ULL / total_receives : 0;
+	uint32_t out_of_order_rate = total_receives ? stats->out_of_order * 1000ULL / total_receives : 0;
+	uint32_t estimated_loss_rate = estimated_sent ? stats->total_gaps * 1000ULL / estimated_sent : 0;
 
 	LOG_INF(
 		"Tracker %d: Recv=%u(+%u dup +%u ooo), Normal=%u, EstLoss=%u.%u%% (%u gaps), "
@@ -6523,8 +6510,8 @@ void esb_print_health_snapshot(void)
 	uint32_t observed_mask = 0;
 	uint32_t recent_mask = 0;
 	uint32_t total_tps = 0;
-	uint32_t total_received = 0;
-	uint32_t total_gaps = 0;
+	uint64_t total_received = 0;
+	uint64_t total_gaps = 0;
 	uint64_t now = k_uptime_get();
 
 	for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
@@ -6546,7 +6533,7 @@ void esb_print_health_snapshot(void)
 		| (desired_mask & ~tdma_active_mask);
 	irq_unlock(membership_key);
 	LOG_INF(
-		"HEALTH TDMA source=data_ping_shadow stored=%u active=%u mask=0x%04x desired=0x%04x recent=0x%04x slot=%u epoch=%u TPS=%u HID=%u recv=%u gaps=%u hid_drop_total=%u cap=%u lvl=%u/%u loss_pm=%u trig=%u rec=%u probe=%u step_ms=%lld",
+		"HEALTH TDMA source=data_ping_shadow stored=%u active=%u mask=0x%04x desired=0x%04x recent=0x%04x slot=%u epoch=%u TPS=%u HID=%u recv=%llu gaps=%llu hid_drop_total=%u cap=%u lvl=%u/%u loss_pm=%u trig=%u rec=%u probe=%u step_ms=%lld",
 		stored_trackers,
 		tdma_dynamic_active_count,
 		(unsigned int)tdma_active_mask,

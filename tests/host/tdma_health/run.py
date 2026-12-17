@@ -71,7 +71,8 @@ fixture = fixture.replace('/* PRODUCTION TYPES */', '\n'.join((
     diag_declaration, diag_declarations, '#endif',
 )))
 fixture = fixture.replace('/* PRODUCTION HEALTH EXPORT */', export)
-fixture = fixture.replace('/* PRODUCTION HEALTH */', health)
+rates = extract_block(source, r'^static void print_tracker_stats\(uint8_t tracker_id\)\s*\{')
+fixture = fixture.replace('/* PRODUCTION HEALTH */', health + '\n#if defined(CONFIG_TDMA_DIAGNOSTICS)\n' + rates + '\n#endif')
 fixture = fixture.replace('/* PRODUCTION HEALTH COMMAND */', command)
 
 with tempfile.TemporaryDirectory(prefix='receiver-tdma-health-') as directory:
