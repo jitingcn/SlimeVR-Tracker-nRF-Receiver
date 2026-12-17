@@ -4984,7 +4984,10 @@ static void event_handler(struct esb_evt const *event)
 						// Known device: ack_handler will respond on step 1.
 						LOG_INF("Known tracker %d re-pairing (ack_handler responds on step 1)", known_id);
 					} else {
-						// Unknown device + pairing mode: queue for thread processing
+						/* Nordic RSSISAMPLE is the positive magnitude of negative dBm. */
+						if ((uint8_t)rx_payload.rssi > 60) {
+							break;
+						}
 						struct pairing_event evt = {0};
 						memcpy(evt.packet, rx_payload.data, sizeof(evt.packet));
 

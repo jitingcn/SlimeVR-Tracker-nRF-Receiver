@@ -182,7 +182,8 @@ static int esb_read_rx_payload(struct esb_payload *p)
 }
 static uint32_t auto_channel_generation(void) { return 7; }
 static int esb_get_rf_channel(uint32_t *channel) { *channel = 42; return 0; }
-static int esb_find_tracker(uint64_t addr) { (void)addr; return -1; }
+static uint64_t known_addr;
+static int esb_find_tracker(uint64_t addr) { return addr == known_addr ? 2 : -1; }
 static uint8_t channel_command_for_tracker(uint8_t id) { (void)id; return ESB_PONG_FLAG_NORMAL; }
 static bool data_collect_is_active(void) { return false; }
 static bool data_collect_batch_is_active(void) { return false; }
@@ -1204,6 +1205,24 @@ static void test_pairing_gate(void)
     assert(esb_pairing_msgq.count == 0);
 
     incoming.data[0] ^= 0x80;
+    incoming.rssi = 61;
+    incoming_ready = true;
+    event_handler(&rx);
+    assert(esb_pairing_msgq.count == 0);
+
+    known_addr = UINT64_C(0x040504030201);
+    incoming_ready = true;
+    event_handler(&rx);
+    assert(esb_pairing_msgq.count == 0);
+    incoming.data[1] = 1;
+    struct esb_payload ack = {0};
+    bool has_ack, suppress;
+    esb_ack_handler_cb(incoming.data, 8, 0, &ack, &has_ack, &suppress);
+    assert(!suppress && has_ack && ack.length == 8 && ack.data[1] == 2);
+
+    known_addr = 0;
+    incoming.data[1] = 0;
+    incoming.rssi = 60;
     incoming_ready = true;
     event_handler(&rx);
     assert(esb_pairing_msgq.count == 1);
