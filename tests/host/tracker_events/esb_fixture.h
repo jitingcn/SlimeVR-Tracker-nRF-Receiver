@@ -97,6 +97,7 @@ static bool hid_write_packet_n(const uint8_t *packet, uint8_t rssi) {
     return true;
 }
 #define tracker_events_pairing_cleanup checked_cleanup
+#define hid_try_write_status_continuation(data) hid_write_packet_n(data, 0)
 #define relay_hid_packet hid_write_packet_n
 #define relay_defer_capture relay_coord_capture
 #include "esb_event_paths.inc"

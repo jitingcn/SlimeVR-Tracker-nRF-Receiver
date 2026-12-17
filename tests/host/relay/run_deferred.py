@@ -81,6 +81,7 @@ static struct { struct packet_stats stats; } tracker_slots[2];
 static unsigned hid_attempts, hid_count, hid_drops;
 static bool check_status;
 static uint8_t status_counts[2];
+static unsigned status_received, status_lost;
 void hid_note_dropped(const uint8_t *data){(void)data;hid_drops++;}
 static bool stalled;
 static unsigned retry_sleeps;
@@ -98,11 +99,17 @@ static bool hid_try_write_packet_n(const uint8_t *data, uint8_t rssi)
   assert(data[0] == 3 && data[1] == 1);
   status_counts[0] = data[4];
   status_counts[1] = data[5];
+  status_received += data[4];
+  status_lost += data[5];
  } else {
   assert(data[0] == hid_count++);
  }
  assert(rssi == 50);
  return true;
+}
+bool hid_try_write_status_continuation(uint8_t data[16])
+{
+ return hid_try_write_packet_n(data, 50);
 }
 '''
 prefix = prefix.replace('/* PACKET STATS */', extract_block(source, r'^struct packet_stats \{', True))
@@ -148,11 +155,9 @@ int main(void) {
  stats->total_gaps++;
  stalled = false;
  assert(relay_hid_step(&output, &pending) && !pending);
- assert(status_counts[0] == 255 && status_counts[1] == 6);
- assert(!relay_hid_queue.count);
- relay_hid_packet(status, 50);
- assert(relay_hid_step(&output, &pending));
+ assert(status_received == 257 && status_lost == 6);
  assert(status_counts[0] == 2 && status_counts[1] == 0);
+ assert(!relay_hid_queue.count);
  assert(stats->status_reported_received == 257 && stats->status_reported_gaps == 6);
 
  /* A backpressured record and a still-queued record belong to the retired

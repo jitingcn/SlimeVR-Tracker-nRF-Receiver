@@ -4278,35 +4278,37 @@ static void esb_receive_ping(const struct esb_payload *payload, uint32_t event_t
 
 static bool esb_forward_tracker_packet(uint8_t pkt[16], uint8_t rssi)
 {
-	struct packet_stats *stats = NULL;
-	unsigned int key;
-	if (pkt[0] == 3) {
-		/* Serialize the status cursor with RF updates and stats resets.
-		 * With relay enabled, the worker samples totals on each admission attempt. */
-		key = irq_lock();
-		stats = &tracker_slots[pkt[1]].stats;
-		uint32_t received = stats->total_received - stats->status_reported_received;
-		uint32_t gaps = stats->total_gaps - stats->status_reported_gaps;
-		pkt[4] = MIN(received, UINT8_MAX);
-		pkt[5] = MIN(gaps, UINT8_MAX);
-		pkt[6] = 0; /* windows_hit (not implemented) */
-		pkt[7] = 0; /* windows_missed (not implemented) */
+#if defined(CONFIG_RELAY)
+	bool (*const write_packet)(const uint8_t *, uint8_t) = hid_try_write_packet_n;
+#else
+	bool (*const write_packet)(const uint8_t *, uint8_t) = hid_write_packet_n;
+#endif
+	if (pkt[0] != 3) {
+		return write_packet(pkt, rssi);
 	}
 
-#if defined(CONFIG_RELAY)
-	bool admitted = hid_try_write_packet_n(pkt, rssi);
-#else
-	bool admitted = hid_write_packet_n(pkt, rssi);
-#endif
-	if (stats) {
-		/* Retain counts that did not fit or were not admitted to the FIFO. */
-		if (admitted) {
-			stats->status_reported_received += pkt[4];
-			stats->status_reported_gaps += pkt[5];
+	unsigned int key = irq_lock();
+	struct packet_stats *stats = &tracker_slots[pkt[1]].stats;
+	pkt[6] = 0; /* windows_hit (not implemented) */
+	pkt[7] = 0; /* windows_missed (not implemented) */
+
+	/* Two records cover 500 TPS; one more lets delayed status catch up.
+	 * A full FIFO leaves any unsent delta for the next status. */
+	unsigned admitted = 0;
+	for (; admitted < 3; ++admitted) {
+		pkt[4] = MIN(stats->total_received - stats->status_reported_received, UINT8_MAX);
+		pkt[5] = MIN(stats->total_gaps - stats->status_reported_gaps, UINT8_MAX);
+		if (admitted && !pkt[4] && !pkt[5]) {
+			break;
 		}
-		irq_unlock(key);
+		if (!(admitted ? hid_try_write_status_continuation(pkt) : write_packet(pkt, rssi))) {
+			break;
+		}
+		stats->status_reported_received += pkt[4];
+		stats->status_reported_gaps += pkt[5];
 	}
-	return admitted;
+	irq_unlock(key);
+	return admitted != 0;
 }
 
 #if defined(CONFIG_RELAY)

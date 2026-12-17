@@ -43,6 +43,8 @@ bool hid_try_write_packet_n(const uint8_t *data, uint8_t rssi);
 void hid_note_dropped(const uint8_t *data);
 /* True only when the report is admitted to the HID FIFO. */
 bool hid_write_packet_n(const uint8_t *data, uint8_t rssi);
+/* Called under the same IRQ lock as the admitted type-3 record. */
+bool hid_try_write_status_continuation(uint8_t data[16]);
 /* Nonzero subscription generation; false means the FIFO did not accept it. */
 bool hid_write_tracker_event(const uint8_t record[16], uint32_t generation);
 uint32_t hid_get_current_tps(void);

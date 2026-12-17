@@ -101,6 +101,7 @@ static bool hid_try_write_packet_n(const uint8_t *data, uint8_t rssi)
 	hid_count++;
 	return true;
 }
+#define hid_try_write_status_continuation(data) hid_try_write_packet_n(data, 0)
 #define relay_hid_packet esb_forward_tracker_packet
 #define relay_defer_capture relay_coord_capture
 static struct relay_coord relay_coord;

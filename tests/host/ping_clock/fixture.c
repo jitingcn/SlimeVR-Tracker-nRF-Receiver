@@ -1148,35 +1148,73 @@ static void test_status_admission(void)
     assert(atomic_get(&hid_fifo_write_pos) == MAX_REPORTS);
     hid_fifo_consume(MAX_REPORTS);
 
-    composite.rssi = legacy.rssi = -70;
+    composite.rssi = legacy.rssi = 70;
     static const uint8_t expected[][2] = {{255, 255}, {5, 255}, {0, 6}, {0, 0}};
-    for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
-        if (i % 2 == 0) {
-            composite.data[6] = 3 + i;
-            dispatch(&composite);
-        } else {
-            legacy.data[16] = 3 + i;
-            dispatch(&legacy);
-        }
-    }
+    composite.data[6] = 3;
+    dispatch(&composite);
+    assert(stats->status_reported_received == 260 && stats->status_reported_gaps == 516);
+    legacy.data[16] = 4;
+    dispatch(&legacy);
     struct tracker_report reports[4];
     uint32_t generations[4];
     assert(hid_fifo_peek_batch(reports, generations, 4) == 4);
     for (unsigned i = 0; i < 4; ++i) {
         const uint8_t record[16] = {3, 2, 0x11, 0x22, expected[i][0], expected[i][1],
-                                    [15] = (uint8_t)-70};
+                                    [15] = 70};
         assert(generations[i] == 0 && !memcmp(reports[i].data, record, sizeof(record)));
     }
     assert(stats->total_received == 260 && stats->total_gaps == 516);
     hid_fifo_consume(4);
     assert(hid_fifo_peek_batch(reports, generations, 4) == 0);
 
+    const unsigned fill = MAX_REPORTS - HID_FIFO_PRIORITY_RESERVE - 1;
+    for (unsigned i = 0; i < fill; ++i) assert(hid_write_packet_n(stream, 0));
+    stats->total_received += 500;
+    stats->total_gaps += 3;
+    legacy.data[16] = 5;
+    dispatch(&legacy);
+    assert(stats->status_reported_received == 260 + 255 && stats->status_reported_gaps == 519);
+    assert(total_dropped_reports == 2 && total_tracker_drops[2] == 2);
+    hid_fifo_consume(fill);
+    assert(hid_fifo_peek_batch(reports, generations, 4) == 1);
+    assert(reports[0].data[4] == 255 && reports[0].data[5] == 3);
+    hid_fifo_consume(1);
+
+    stats->total_received += 500;
+    composite.data[6] = 6;
+    composite.rssi = 40;
+    dispatch(&composite);
+    assert(hid_fifo_peek_batch(reports, generations, 4) == 3);
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(reports[i].data[4] == (i < 2 ? 255 : 235) && reports[i].data[5] == 0);
+        assert(reports[i].data[15] == reports[0].data[15]);
+    }
+    assert(rssi_states[2].ema_value == 70 * 256 - 30 * RSSI_EMA_ALPHA);
+    assert(stats->status_reported_received == stats->total_received);
+    hid_fifo_consume(3);
+
     stats->total_received += UINT16_MAX + 1u;
     stats->total_gaps += UINT16_MAX + 2u;
     legacy.data[16] = 7;
     dispatch(&legacy);
-    assert(hid_fifo_peek_batch(reports, generations, 4) == 1);
-    assert(reports[0].data[4] == UINT8_MAX && reports[0].data[5] == UINT8_MAX);
+    assert(hid_fifo_peek_batch(reports, generations, 4) == 3);
+    assert(stats->total_received - stats->status_reported_received == 65536 - 3 * 255);
+    assert(stats->total_gaps - stats->status_reported_gaps == 65537 - 3 * 255);
+    hid_fifo_consume(3);
+
+    struct packet_stats *other = &tracker_slots[1].stats;
+    other->status_reported_received = UINT32_MAX - 99;
+    other->total_received = 400;
+    other->total_gaps = 1;
+    uint8_t status[16] = {3, 1, 8, 9};
+    assert(esb_forward_tracker_packet(status, 45));
+    assert(hid_fifo_peek_batch(reports, generations, 4) == 2);
+    const uint8_t first[16] = {3, 1, 8, 9, 255, 1, [15] = 45};
+    const uint8_t second[16] = {3, 1, 8, 9, 245, 0, [15] = 45};
+    assert(!memcmp(reports[0].data, first, sizeof(first)));
+    assert(!memcmp(reports[1].data, second, sizeof(second)));
+    assert(other->status_reported_received == 400 && other->status_reported_gaps == 1);
+    assert(stats->total_received - stats->status_reported_received == 65536 - 3 * 255);
 }
 
 static void test_pairing_gate(void)

@@ -91,7 +91,8 @@ hid_bodies = '\n'.join((
                 r'total_dropped_reports|tracker_drops|total_tracker_drops)\b[^;\n]*;', hid_source, re.M),
     *(extract_block(hid_source, rf'^[\w \t]+\b{name}\s*\([^;{{}}]*\)\s*\{{') for name in (
         'rssi_smooth_update', 'hid_type_byte1_is_tracker_id', 'hid_type_has_rssi_slot',
-        'hid_push_packet', 'hid_note_dropped', 'hid_enqueue_packet', 'hid_write_packet_n_internal',
+        'hid_push_packet', 'hid_try_write_status_continuation', 'hid_note_dropped',
+        'hid_enqueue_packet', 'hid_write_packet_n_internal',
         'hid_try_write_packet_n', 'hid_write_packet_n')),
 ))
 fixture = (HERE / 'fixture.c').read_text()

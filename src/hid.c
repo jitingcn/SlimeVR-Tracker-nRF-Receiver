@@ -806,6 +806,13 @@ static bool hid_push_packet(const uint8_t data[16], uint32_t generation)
 	return false;
 }
 
+bool hid_try_write_status_continuation(uint8_t data[16])
+{
+	/* Multiple records share one RF sample, so advance the EMA only once. */
+	data[15] = (uint8_t)(rssi_states[data[1]].ema_value >> 8);
+	return hid_push_packet(data, 0);
+}
+
 /* Count only; producers may run in the radio IRQ. */
 void hid_note_dropped(const uint8_t *data)
 {
