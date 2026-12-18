@@ -35,6 +35,7 @@ void sys_enter_dfu(bool ota);
 void sys_skip_dfu_marker(void);
 /* Packed major.minor.patch (0xMMmmpp), or zero when unavailable. */
 uint32_t sys_uf2_version(void);
+void sys_print_bootloader(void);
 
 struct sys_fatal_record {
 	uint32_t magic, reason, pc, lr, thread, reset_reason, check;

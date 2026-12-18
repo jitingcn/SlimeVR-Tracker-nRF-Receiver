@@ -12,6 +12,7 @@
 #include <hal/nrf_gpio.h>
 #include <hal/nrf_power.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/fatal.h>
 #include <zephyr/logging/log_ctrl.h>
@@ -107,6 +108,28 @@ uint32_t sys_uf2_version(void)
 	return bootloader_uf2_version;
 #else
 	return 0;
+#endif
+}
+
+void sys_print_bootloader(void)
+{
+#if CONFIG_BOOTLOADER_MCUBOOT
+	printk("Bootloader: MCUboot\n");
+#elif ADAFRUIT_RECOVERY_ENABLED
+	if (bootloader_uf2_version != 0U) {
+		printk("Bootloader: UF2 Bootloader %u.%u.%u\n",
+		       bootloader_uf2_version >> 16,
+		       (bootloader_uf2_version >> 8) & 0xffu,
+		       bootloader_uf2_version & 0xffu);
+	} else {
+		printk("Bootloader: UF2 Bootloader (version unknown)\n");
+	}
+#elif CONFIG_BUILD_OUTPUT_UF2
+	printk("Bootloader: UF2 Bootloader (version unknown)\n");
+#elif CONFIG_BOARD_HAS_NRF5_BOOTLOADER
+	printk("Bootloader: NRF5 Bootloader\n");
+#else
+	printk("Bootloader: None\n");
 #endif
 }
 

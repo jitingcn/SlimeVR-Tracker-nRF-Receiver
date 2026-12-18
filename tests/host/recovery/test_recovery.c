@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -127,6 +128,15 @@ static bool button_read(void) { return pin_pressed; }
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX_TRACKERS 1
 #define snprintk snprintf
+static char printk_buf[128];
+static void capture_printk(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(printk_buf, sizeof(printk_buf), fmt, ap);
+    va_end(ap);
+    assert(n >= 0 && (size_t)n < sizeof(printk_buf));
+}
+#define printk capture_printk
 static uint32_t esb_scan_active_mask(int64_t scan_start_time);
 static void esb_publish_flag_mask(uint8_t command_flag, uint32_t mask, uint16_t token);
 static const char *esb_pong_flag_name(uint8_t command_flag);
@@ -337,9 +347,26 @@ static void snapshot_and_button(void) {
 #ifdef TEST_UF2
             assert(sys_uf2_version() == (version <= 0xffffff ? version : 0));
             assert(timer_regs.CC[1] == 0);
+            printk_buf[0] = '\0';
+            sys_print_bootloader();
+            if (version != 0 && version <= 0xffffff) {
+                char expected_bl[64];
+                snprintf(expected_bl, sizeof(expected_bl), "Bootloader: UF2 Bootloader %u.%u.%u\n",
+                         version >> 16, (version >> 8) & 0xffu, version & 0xffu);
+                assert(strcmp(printk_buf, expected_bl) == 0);
+            } else {
+                assert(strcmp(printk_buf, "Bootloader: UF2 Bootloader (version unknown)\n") == 0);
+            }
 #else
             assert(sys_uf2_version() == 0);
             assert(timer_regs.CC[1] == capability_token);
+            printk_buf[0] = '\0';
+            sys_print_bootloader();
+#ifdef TEST_MCUBOOT
+            assert(strcmp(printk_buf, "Bootloader: MCUboot\n") == 0);
+#else
+            assert(strcmp(printk_buf, "Bootloader: None\n") == 0);
+#endif
 #endif
             assert(power_regs.GPREGRET2 == (marker ^ 0xA5u));
             /* Later ESB timer writes must neither grant nor revoke support. */

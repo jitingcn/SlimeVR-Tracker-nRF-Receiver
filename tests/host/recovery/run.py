@@ -51,7 +51,8 @@ production += '\n'.join(function(esb, name) for name in (
     'esb_send_remote_command_all_tx', 'esb_send_remote_command_all'))
 production += function(esb_header, 'esb_request_all_shutdown')
 production += '\n'.join(function(system, name) for name in (
-    'sys_reset_reason_init', 'sys_uf2_version', 'sys_mark_boot_success', 'sys_skip_dfu_marker',
+    'sys_reset_reason_init', 'sys_uf2_version', 'sys_print_bootloader',
+    'sys_mark_boot_success', 'sys_skip_dfu_marker',
     'fatal_check', 'sys_last_fatal', 'k_sys_fatal_error_handler',
     'button_pressed', 'sys_button_init', 'button_thread'))
 production += function(main, 'boot_confirm_after_healthy_uptime')

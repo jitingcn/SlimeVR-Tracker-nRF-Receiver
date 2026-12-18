@@ -186,6 +186,7 @@ uint8_t rcv_cmd_info(void)
 	printk("\nBoard: " CONFIG_BOARD "\n");
 	printk("SOC: " CONFIG_SOC "\n");
 	printk("Target: " CONFIG_BOARD_TARGET "\n");
+	sys_print_bootloader();
 
 	printk("\nDevice address: %012llX\n", *(uint64_t *)NRF_FICR->DEVICEADDR & 0xFFFFFFFFFFFF);
 	const struct sys_fatal_record *fatal = sys_last_fatal();
