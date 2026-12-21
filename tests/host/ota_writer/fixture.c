@@ -298,14 +298,19 @@ static void model_reset(void) {
     pthread_exit(NULL);
 }
 static void command(uint8_t type) { uint8_t p[2]={type,RECEIVER_OTA_ID}; receiver_ota_process_hid(p,sizeof(p)); }
-static void begin_with_crc(uint32_t size,uint32_t crc) {
+static void begin_with_base(uint32_t size,uint32_t crc,uint32_t flash_base,const char *board) {
     uint8_t p[64]={HID_OTA_BEGIN,RECEIVER_OTA_ID}; sys_put_le32(size,p+2); sys_put_le32(crc,p+6);
-    sys_put_be16((size+59)/60,p+10); p[12]=OTA_PROTOCOL_VERSION; memcpy(p+13,CONFIG_BOARD,sizeof(CONFIG_BOARD));
+    sys_put_be16((size+59)/60,p+10); p[12]=OTA_PROTOCOL_VERSION;
+    strncpy((char *)(p+13),board,47);
+    sys_put_be16((uint16_t)(flash_base >> 12), p+61);
     receiver_ota_process_hid(p,sizeof(p));
     if(rcv_ota.staging_base) {
         assert(rcv_ota.staging_base<sizeof(flash_memory));
         staging=flash_memory+rcv_ota.staging_base;
     }
+}
+static void begin_with_crc(uint32_t size,uint32_t crc) {
+    begin_with_base(size,crc,0,CONFIG_BOARD);
 }
 static void begin(uint32_t size) { begin_with_crc(size,0); }
 static void start_busy_write(void) {
@@ -564,6 +569,99 @@ static void mcuboot_offset(void) {
     }
     command(HID_OTA_ABORT);
 }
+static void bl_writer_cases(bool reject_case) {
+#if RCV_OTA_BL_SUPPORTED
+    const uint32_t img_size = RCV_OTA_BL_CONFIG_OFFSET + 0x53u; /* 38995 bytes, non-4B aligned */
+    static uint8_t img[RCV_OTA_BL_IMAGE_MAX_SIZE];
+    bl_model_seed_device(RCV_OTA_FLASH_BASE, "nRF52-TestReceiver", 0x239A00B3u);
+    uint8_t saved_settings[RCV_OTA_FLASH_PAGE_SIZE];
+    memcpy(saved_settings, flash_memory + RCV_OTA_BL_SETTINGS_ADDR, sizeof(saved_settings));
+
+    if (reject_case) {
+        bl_model_build_image(img, img_size, "nRF52-WrongBoard", 0x239A00B3u, 0x22u);
+        uint32_t crc = crc32_ieee_update(0, img, img_size);
+
+        /* Board target mismatch rejected before ownership. */
+        begin_with_base(img_size, crc, RCV_OTA_BL_REGION_START, "wrong_board");
+        assert(last_status[2] == OTA_STATUS_BOARD_MISMATCH && !receiver_ota_is_active());
+
+        /* ACL lock on bootloader region rejected at BEGIN. */
+        acl.ACL[0] = (typeof(acl.ACL[0])){RCV_OTA_BL_REGION_START, 4096, ACL_ACL_PERM_WRITE_Msk};
+        begin_with_base(img_size, crc, RCV_OTA_BL_REGION_START, CONFIG_BOARD);
+        assert(last_status[2] == OTA_STATUS_FLASH_ERROR && !receiver_ota_is_active());
+        acl.ACL[0].SIZE = 0;
+
+        /* Mismatched Board-ID inside staged image rejected at VERIFY. */
+        begin_with_base(img_size, crc, RCV_OTA_BL_REGION_START, CONFIG_BOARD);
+        assert(last_status[2] == OTA_STATUS_READY && rcv_ota.is_bootloader);
+        for (uint32_t off = 0; off < img_size; off += 60u) {
+            size_t chunk = MIN(60u, img_size - off);
+            if (rcv_ota.page_buf_offset == 0) {
+                wait_slot_free(rcv_ota.next_write_slot);
+            } else if (rcv_ota.page_buf_offset + chunk > RCV_OTA_FLASH_PAGE_SIZE) {
+                wait_slot_free(1u - rcv_ota.next_write_slot);
+            }
+            uint8_t report[64] = {HID_OTA_DATA, RECEIVER_OTA_ID};
+            sys_put_be16((uint16_t)(off / 60u), report + 2);
+            memcpy(report + 4, img + off, chunk);
+            receiver_ota_process_hid(report, 4 + chunk);
+        }
+        command(HID_OTA_VERIFY);
+        wait_writer_idle();
+        assert(rcv_ota.state == RCV_OTA_ERROR && last_status[2] == OTA_STATUS_BOARD_MISMATCH);
+        command(HID_OTA_ACTIVATE);
+        assert(bl_activates == 0);
+        command(HID_OTA_ABORT);
+        assert(!receiver_ota_is_active());
+        return;
+    }
+
+    bl_model_build_image(img, img_size, "nRF52-TestReceiver", 0x239A00B3u, 0x22u);
+    uint32_t crc = crc32_ieee_update(0, img, img_size);
+    begin_with_base(img_size, crc, RCV_OTA_BL_REGION_START, CONFIG_BOARD);
+    assert(last_status[2] == OTA_STATUS_READY && rcv_ota.is_bootloader);
+    assert(rcv_ota.staging_base == RCV_OTA_FLASH_END - RCV_OTA_BL_IMAGE_MAX_SIZE);
+
+    /* Mismatched BEGIN while active must return ERROR+BUSY without disturbing session. */
+    begin_with_base(img_size, crc ^ 0xA5A5A5A5u, RCV_OTA_BL_REGION_START, CONFIG_BOARD);
+    assert(last_status[2] == OTA_STATUS_ERROR && last_status[11] == OTA_BEGIN_DETAIL_BUSY);
+    assert(rcv_ota.state == RCV_OTA_READY && rcv_ota.image_crc32 == crc);
+
+    for (uint32_t off = 0; off < img_size; off += 60u) {
+        size_t chunk = MIN(60u, img_size - off);
+        if (rcv_ota.page_buf_offset == 0) {
+            wait_slot_free(rcv_ota.next_write_slot);
+        } else if (rcv_ota.page_buf_offset + chunk > RCV_OTA_FLASH_PAGE_SIZE) {
+            wait_slot_free(1u - rcv_ota.next_write_slot);
+        }
+        uint8_t report[64] = {HID_OTA_DATA, RECEIVER_OTA_ID};
+        sys_put_be16((uint16_t)(off / 60u), report + 2);
+        memcpy(report + 4, img + off, chunk);
+        receiver_ota_process_hid(report, 4 + chunk);
+    }
+    command(HID_OTA_VERIFY);
+    wait_writer_idle();
+    assert(rcv_ota.state == RCV_OTA_VERIFIED && last_status[2] == OTA_STATUS_VERIFY_OK);
+    for (uint32_t i = img_size; i < RCV_OTA_BL_IMAGE_MAX_SIZE; i++) {
+        assert(flash_memory[rcv_ota.staging_base + i] == 0xFFu);
+    }
+    command(HID_OTA_ACTIVATE);
+    wait_for_exit();
+    assert(last_status[2] == OTA_STATUS_ACTIVATING);
+    assert(bl_activates == 1 && bl_activate_staging_base == rcv_ota.staging_base);
+    assert(copies == 0 && reboots == 0);
+    assert(memcmp(flash_memory + RCV_OTA_BL_SETTINGS_ADDR, saved_settings, sizeof(saved_settings)) == 0);
+    command(HID_OTA_ABORT);
+    assert(rcv_ota.state == RCV_OTA_ACTIVATING && last_status[2] == OTA_STATUS_ACTIVATING);
+    assert(!rcv_ota_writer_thread.joined);
+    assert(k_thread_join(&rcv_ota_writer_thread, K_MSEC(5000)) == 0);
+    writer_created = false;
+#else
+    (void)reject_case;
+    abort();
+#endif
+}
+
 /* CRC_SETTINGS_CASES */
 int main(int argc,char **argv) {
     assert(argc==2);
@@ -597,6 +695,8 @@ int main(int argc,char **argv) {
         }
     }
     else if(!strcmp(argv[1],"data_payload")) data_payload_cases();
+    else if(!strcmp(argv[1],"bl_writer_ok")) bl_writer_cases(false);
+    else if(!strcmp(argv[1],"bl_writer_reject")) bl_writer_cases(true);
     else if(!strcmp(argv[1],"abort")) { command(HID_OTA_ABORT); assert(joins==0); begin(256); command(HID_OTA_ABORT); assert(joins==1 && rcv_ota.state==RCV_OTA_IDLE); begin(512); command(HID_OTA_ABORT); assert(joins==2 && creates==2); }
     else abort();
     printf("PASS %s mcuboot=%d nrf52833=%d\n",argv[1],TEST_MCUBOOT,TEST_52833);

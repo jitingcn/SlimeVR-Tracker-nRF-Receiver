@@ -23,11 +23,12 @@ CASES = [
     'slot_tail_short', 'slot_tail_padded', 'slot_exact_page', 'slot_blocked',
     'slot_queue_failure', 'slot_erase_failure', 'slot_write_failure',
     'slot_abort_partial', 'slot_join_timeout', 'slot_immediate',
-    'slot_verify_fifo',
+    'slot_verify_fifo', 'bl_writer_ok', 'bl_writer_reject',
 ]
 RAM_CASES = [
     'ram_acl', 'ram_settings_ok', 'ram_settings_erase_error',
     'ram_app_program_error', 'ram_settings_program_error',
+    'ram_bl_ok', 'ram_bl_reject',
 ]
 CASES += ['mcuboot_offset', *RAM_CASES]
 
@@ -59,6 +60,8 @@ parser.add_argument('--case', action='append', choices=CASES)
 args = parser.parse_args()
 src = args.source_root / 'src'
 copy_header = without_includes((src / 'receiver_ota_copy.h').read_text())
+bl_header = without_includes((src / 'receiver_ota_bl.h').read_text())
+bl_source = '#define RCV_OTA_BL_HOST_TEST 1\n' + without_includes((src / 'receiver_ota_bl.c').read_text())
 workspace_header = without_includes((src / 'ota_workspace.h').read_text())
 radio = (src / 'connection' / 'esb.c').read_text()
 radio_admission = '\n'.join([
@@ -77,6 +80,7 @@ receiver = receiver.replace(
 copy_source = with_nvmc_model(without_includes((src / 'receiver_ota_copy.c').read_text()))
 scenario_dir = Path(__file__).parent
 model = (scenario_dir / 'nvmc_model.inc').read_text()
+bl_model = (scenario_dir / 'bl_model.inc').read_text()
 prelude, tests = (scenario_dir / 'fixture.c').read_text().replace('/* NVMC_MODEL */', model).split(
     '/* PRODUCTION_SOURCE */'
 )
@@ -110,10 +114,10 @@ def writer_case(case, mcuboot, uf2, nrf52833):
         return False
     if case == 'mcuboot_offset':
         return mcuboot
-    if case.startswith('crc_settings_'):
+    if case.startswith('crc_settings_') or case.startswith('bl_writer_'):
         return uf2
     if nrf52833:
-        return uf2 and case == 'acl_admission'
+        return uf2 and case in ('acl_admission', 'bl_writer_ok', 'bl_writer_reject')
     if mcuboot and case == 'slot_erase_failure':
         return False
     return mcuboot or case not in ('complete', 'activation_error', 'admission_complete', 'admission_error')
@@ -147,13 +151,16 @@ static void delay_cycles(uint32_t n) {}
     common = prelude[:prelude.index('struct k_sem {')]
     ram = (scenario_dir / 'ram_cases.inc').read_text().replace('/* NVMC_MODEL */', model)
     return common + ram.replace('/* PRODUCTION_SOURCE */', '\n'.join([
-        constants, radio_admission, copy_header, ram_header, ram_receiver, with_nvmc_model(engine),
+        constants, radio_admission, copy_header, bl_header, bl_source, bl_model,
+        workspace_header, 'union ota_workspace ota_workspace;', ram_header,
+        ram_receiver, with_nvmc_model(engine).replace('flash_erase', 'ram_engine_flash_erase'),
     ]))
 
 
 with tempfile.TemporaryDirectory(prefix='receiver-ota-writer-') as directory:
     root = Path(directory)
-    writer_source = '\n'.join([prelude, constants, radio_admission, copy_header, workspace_header,
+    writer_source = '\n'.join([prelude, constants, radio_admission, copy_header, bl_header,
+                               bl_source, bl_model, workspace_header,
                                'union ota_workspace ota_workspace;', receiver, copy_source, tests])
     for mcuboot, uf2, nrf52833 in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 0, 1), (0, 1, 1)):
         selected = [case for case in cases if writer_case(case, mcuboot, uf2, nrf52833)]

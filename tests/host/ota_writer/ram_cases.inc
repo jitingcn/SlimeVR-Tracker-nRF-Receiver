@@ -11,6 +11,28 @@ static void erase_flash(uint32_t addr, size_t size) {
     memset(flash_memory + addr, 0xff, size);
     erases++;
 }
+static int flash_erase(const struct device *d, uint32_t addr, size_t size) {
+    (void)d;
+    erase_flash(addr, size);
+    return 0;
+}
+static int flash_write(const struct device *d, uint32_t addr, const void *p, size_t size) {
+    (void)d;
+    assert((addr & 3u) == 0u && (size & 3u) == 0u);
+    assert(addr <= sizeof(flash_memory) && size <= sizeof(flash_memory) - addr);
+    const uint8_t *src = p;
+    for (size_t i = 0; i < size; i++) {
+        assert((flash_memory[addr + i] & src[i]) == src[i]);
+        flash_memory[addr + i] &= src[i];
+    }
+    return 0;
+}
+static int flash_read(const struct device *d, uint32_t addr, void *p, size_t size) {
+    (void)d;
+    assert(addr <= sizeof(flash_memory) && size <= sizeof(flash_memory) - addr);
+    memcpy(p, flash_memory + addr, size);
+    return 0;
+}
 /* NVMC_MODEL */
 static struct { uint32_t GPREGRET; } power;
 #define NRF_POWER (&power)
@@ -126,10 +148,111 @@ static void ram_activation(const char *name) {
     assert(ctx.failed && ctx.status == OTA_STATUS_FLASH_ERROR);
 }
 
+static void ram_bl_cases(bool reject_case) {
+    const uint32_t img_size = RCV_OTA_BL_CONFIG_OFFSET + 0x53u;
+    static uint8_t img[RCV_OTA_BL_IMAGE_MAX_SIZE];
+    bl_model_seed_device(RCV_OTA_FLASH_BASE, "nRF52-RamReceiver", 0x239A00B3u);
+    uint8_t saved_settings[RCV_OTA_FLASH_PAGE_SIZE];
+    memcpy(saved_settings, flash_memory + RCV_OTA_BL_SETTINGS_ADDR, sizeof(saved_settings));
+    erases = 0;
+
+    uint8_t begin_pkt[64] = {HID_OTA_BEGIN, RECEIVER_OTA_ID};
+    begin_pkt[12] = OTA_PROTOCOL_VERSION;
+    sys_put_be16((uint16_t)(RCV_OTA_BL_REGION_START >> 12), begin_pkt + 61);
+
+    if (reject_case) {
+        bl_model_build_image(img, img_size, "nRF52-WrongBoard", 0x239A00B3u, 0x33u);
+        uint32_t crc = crc32_ieee_update(0, img, img_size);
+        sys_put_le32(img_size, begin_pkt + 2);
+        sys_put_le32(crc, begin_pkt + 6);
+        sys_put_be16((uint16_t)((img_size + 59u) / 60u), begin_pkt + 10);
+
+        /* Wrong board target rejected without wedging receiver_ota_is_active(). */
+        memcpy(begin_pkt + 13, "other_board", 12);
+        receiver_ota_process_hid(begin_pkt, sizeof(begin_pkt));
+        assert(last_status[2] == OTA_STATUS_BOARD_MISMATCH && !receiver_ota_is_active());
+
+        /* Matching board target, mismatched staged Board-ID rejected at VERIFY. */
+        memset(begin_pkt + 13, 0, 48);
+        memcpy(begin_pkt + 13, CONFIG_BOARD, sizeof(CONFIG_BOARD));
+        receiver_ota_process_hid(begin_pkt, sizeof(begin_pkt));
+        assert(last_status[2] == OTA_STATUS_READY && receiver_ota_is_active() && rcv_ota.is_bootloader);
+        assert(engine_launches == 0);
+        for (uint32_t off = 0; off < img_size; off += 60u) {
+            uint8_t report[64] = {HID_OTA_DATA, RECEIVER_OTA_ID};
+            size_t chunk = MIN(60u, img_size - off);
+            sys_put_be16((uint16_t)(off / 60u), report + 2);
+            memcpy(report + 4, img + off, chunk);
+            receiver_ota_process_hid(report, 4 + chunk);
+        }
+        uint8_t verify_pkt[2] = {HID_OTA_VERIFY, RECEIVER_OTA_ID};
+        receiver_ota_process_hid(verify_pkt, sizeof(verify_pkt));
+        assert(rcv_ota.state == RCV_OTA_ERROR && last_status[2] == OTA_STATUS_BOARD_MISMATCH);
+        uint8_t act_pkt[2] = {HID_OTA_ACTIVATE, RECEIVER_OTA_ID};
+        receiver_ota_process_hid(act_pkt, sizeof(act_pkt));
+        assert(bl_activates == 0);
+        uint8_t abort_pkt[2] = {HID_OTA_ABORT, RECEIVER_OTA_ID};
+        receiver_ota_process_hid(abort_pkt, sizeof(abort_pkt));
+        assert(!receiver_ota_is_active());
+        return;
+    }
+
+    bl_model_build_image(img, img_size, "nRF52-RamReceiver", 0x239A00B3u, 0x33u);
+    uint32_t crc = crc32_ieee_update(0, img, img_size);
+    sys_put_le32(img_size, begin_pkt + 2);
+    sys_put_le32(crc, begin_pkt + 6);
+    sys_put_be16((uint16_t)((img_size + 59u) / 60u), begin_pkt + 10);
+    memcpy(begin_pkt + 13, CONFIG_BOARD, sizeof(CONFIG_BOARD));
+    receiver_ota_process_hid(begin_pkt, sizeof(begin_pkt));
+    assert(last_status[2] == OTA_STATUS_READY && receiver_ota_is_active() && rcv_ota.is_bootloader);
+    assert(rcv_ota.staging_base == RCV_OTA_FLASH_END - RCV_OTA_BL_IMAGE_MAX_SIZE);
+    assert(engine_launches == 0);
+
+    /* Duplicate BEGIN while active must not reset session. */
+    receiver_ota_process_hid(begin_pkt, sizeof(begin_pkt));
+    assert(last_status[2] == OTA_STATUS_READY && rcv_ota.state == RCV_OTA_READY);
+
+    /* Mismatched BEGIN while active must return ERROR+BUSY without mutating session. */
+    uint8_t other_begin[64];
+    memcpy(other_begin, begin_pkt, sizeof(other_begin));
+    sys_put_le32(crc ^ 0x12345678u, other_begin + 6);
+    receiver_ota_process_hid(other_begin, sizeof(other_begin));
+    assert(last_status[2] == OTA_STATUS_ERROR && last_status[11] == OTA_BEGIN_DETAIL_BUSY);
+    assert(rcv_ota.state == RCV_OTA_READY && rcv_ota.image_crc32 == crc);
+
+    for (uint32_t off = 0; off < img_size; off += 60u) {
+        uint8_t report[64] = {HID_OTA_DATA, RECEIVER_OTA_ID};
+        size_t chunk = MIN(60u, img_size - off);
+        sys_put_be16((uint16_t)(off / 60u), report + 2);
+        memcpy(report + 4, img + off, chunk);
+        receiver_ota_process_hid(report, 4 + chunk);
+    }
+    uint8_t verify_pkt[2] = {HID_OTA_VERIFY, RECEIVER_OTA_ID};
+    receiver_ota_process_hid(verify_pkt, sizeof(verify_pkt));
+    assert(rcv_ota.state == RCV_OTA_VERIFIED && last_status[2] == OTA_STATUS_VERIFY_OK);
+    assert(erases == 10);
+    for (uint32_t i = img_size; i < RCV_OTA_BL_IMAGE_MAX_SIZE; i++) {
+        assert(flash_memory[rcv_ota.staging_base + i] == 0xFFu);
+    }
+
+    uint8_t act_pkt[2] = {HID_OTA_ACTIVATE, RECEIVER_OTA_ID};
+    receiver_ota_process_hid(act_pkt, sizeof(act_pkt));
+    assert(last_status[2] == OTA_STATUS_ACTIVATING);
+    assert(bl_activates == 1 && bl_activate_staging_base == rcv_ota.staging_base);
+    assert(memcmp(flash_memory + RCV_OTA_BL_SETTINGS_ADDR, saved_settings, sizeof(saved_settings)) == 0);
+
+    /* ABORT once ACTIVATING has committed must be ignored. */
+    uint8_t late_abort[2] = {HID_OTA_ABORT, RECEIVER_OTA_ID};
+    receiver_ota_process_hid(late_abort, sizeof(late_abort));
+    assert(rcv_ota.state == RCV_OTA_ACTIVATING && last_status[2] == OTA_STATUS_ACTIVATING);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     memset(flash_memory, 0xff, sizeof(flash_memory));
     if (!strcmp(argv[1], "ram_acl")) ram_acl();
+    else if (!strcmp(argv[1], "ram_bl_ok")) ram_bl_cases(false);
+    else if (!strcmp(argv[1], "ram_bl_reject")) ram_bl_cases(true);
     else ram_activation(argv[1]);
     printf("PASS %s nrf52833=%d\n", argv[1], TEST_52833);
 }

@@ -57,11 +57,13 @@ class HIDDevice:
         report[11] = detail
         self.receive(delay, report)
 
-    def fw_info(self, tracker, *, delay, count=6):
-        info = bytearray(66)
+    def fw_info(self, tracker, *, delay, count=6, bl_version=None):
+        info = bytearray(71 if bl_version else 66)
         info[2:5] = b'\x02\x03\x04'
         info[13:15] = b'\x01\x01'
         info[15:20] = b'board'
+        if bl_version:
+            info[67:71] = bytes([0xB1, *bl_version])
         for idx in range(count):
             offset = 2 + 13 * idx
             self.receive(delay + idx * 0.002,
@@ -278,6 +280,248 @@ class OTAHostTests(unittest.TestCase):
             sender.assert_called_once_with(b'main')
             self.assertIsNone(capture.auto_hid_control_sender('missing', warn=lambda _: None))
             self.assertIsNone(capture.auto_hid_control_sender('c', b'legacy', warn=lambda _: None))
+
+
+    def test_fw_info_parses_bootloader_version_and_deduplicates_receiver_chunks(self):
+        def react(dev, cmd, tid):
+            self.assertEqual((cmd, tid), (0xf0, ota.RECEIVER_OTA_ID))
+            dev.fw_info(tid, delay=0.01, count=6, bl_version=(0, 11, 3))
+            # Duplicate chunk 0 must be ignored rather than overflowing chunk count.
+            dev.receive(0.011, bytes([0xf1, tid, 0]) + bytes(13))
+
+        client = self.connect(react)
+        info = ota.do_receiver_query_info(client)
+        self.assertIsNotNone(info)
+        self.assertEqual(info['bootloader_version'], '0.11.3')
+
+    def _make_bl_image_bytes(self, bl_start=0xF4000, flash_bytes=0x100000, ram_bytes=0x40000,
+                             ram_end=0x20040000, uf2_family=0xADA52840,
+                             board_id="nRF52840-SlimeNRFTracker-ProMicro", size=0x9850):
+        buf = bytearray(b'\xFF' * size)
+        buf[:0x9800] = b'\x00' * 0x9800
+        struct.pack_into('<II', buf, 0, ram_end, bl_start + 0x201)
+        struct.pack_into('<I', buf, 0x200, 0x4770BF00)
+        banner = f"UF2 Bootloader 0.11.3-slimenrf\r\nBoard-ID: {board_id}\r\n".encode('ascii')
+        buf[0x400:0x400 + len(banner)] = banner
+        struct.pack_into('<IIII', buf, 0x9800, 0x1E9E10F1, 0x20227A79, 4, 4)
+        struct.pack_into('<II', buf, 0x9810, 204, flash_bytes)
+        struct.pack_into('<II', buf, 0x9818, 205, ram_bytes)
+        struct.pack_into('<II', buf, 0x9820, 208, 0x239A00B3)
+        struct.pack_into('<II', buf, 0x9828, 209, uf2_family)
+        return bytes(buf)
+
+    def _write_uf2(self, path, blocks):
+        out = bytearray()
+        total = len(blocks)
+        for idx, (addr, payload, flags, family) in enumerate(blocks):
+            blk = bytearray(512)
+            struct.pack_into('<IIIIIIII', blk, 0,
+                             0x0A324655, 0x9E5D5157, flags, addr, len(payload), idx, total, family)
+            blk[32:32 + len(payload)] = payload
+            struct.pack_into('<I', blk, 508, 0x0AB16F30)
+            out.extend(blk)
+        path.write_bytes(bytes(out))
+
+    def _ihex_line(self, rec_type, addr, data):
+        body = bytes([len(data), (addr >> 8) & 0xFF, addr & 0xFF, rec_type]) + data
+        chk = ((~sum(body)) + 1) & 0xFF
+        return ':' + (body + bytes([chk])).hex().upper() + '\n'
+
+    def _write_hex(self, path, segments):
+        lines = []
+        cur_upper = None
+        for addr, data in segments:
+            pos = 0
+            while pos < len(data):
+                cur = addr + pos
+                upper = cur >> 16
+                if upper != cur_upper:
+                    lines.append(self._ihex_line(0x04, 0, struct.pack('>H', upper)))
+                    cur_upper = upper
+                chunk = data[pos:pos + 16]
+                lines.append(self._ihex_line(0x00, cur & 0xFFFF, chunk))
+                pos += len(chunk)
+        lines.append(':00000001FF\n')
+        path.write_text(''.join(lines))
+
+    def test_parse_bootloader_uf2_and_hex_validation(self):
+        bl_bytes = self._make_bl_image_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Valid bootloader UF2 (with MBR block stripped cleanly).
+            uf2_path = root / 'update-promicro.uf2'
+            blocks = [(0x0, b'\x00' * 256, ota.UF2_FLAG_FAMILY, ota.UF2_FAMILY_BOOTLOADER_UPDATE)]
+            for off in range(0, len(bl_bytes), 256):
+                blocks.append((0xF4000 + off, bl_bytes[off:off + 256],
+                               ota.UF2_FLAG_FAMILY, ota.UF2_FAMILY_BOOTLOADER_UPDATE))
+            self._write_uf2(uf2_path, blocks)
+            # Without --bootloader, a bootloader UF2 must fail with guidance.
+            with self.assertRaisesRegex(ValueError, '--bootloader'):
+                ota.parse_firmware(uf2_path)
+            img = ota.parse_firmware(uf2_path, bootloader=True)
+            self.assertTrue(img.is_bootloader)
+            self.assertEqual(img.base_address, 0xF4000)
+            self.assertEqual(img.bootloader_chip, 'nrf52840')
+            self.assertEqual(img.bootloader_board_id, 'nRF52840-SlimeNRFTracker-ProMicro')
+            self.assertEqual(img.bootloader_version, '0.11.3-slimenrf')
+            self.assertEqual(img.data, bl_bytes)
+
+            # Missing middle UF2 block (declaring original numBlocks) must fail.
+            raw_uf2 = bytearray(uf2_path.read_bytes())
+            truncated_uf2 = root / 'missing_mid.uf2'
+            truncated_uf2.write_bytes(bytes(raw_uf2[:512 * 5] + raw_uf2[512 * 6:]))
+            with self.assertRaisesRegex(ValueError, 'block count mismatch'):
+                ota.parse_firmware(truncated_uf2, bootloader=True)
+
+            # Duplicate UF2 blockNo must fail.
+            dup_uf2 = bytearray(raw_uf2)
+            struct.pack_into('<I', dup_uf2, 512 * 2 + 20, 1)  # block 2 claims blockNo=1
+            dup_path = root / 'dup_blk.uf2'
+            dup_path.write_bytes(bytes(dup_uf2))
+            with self.assertRaisesRegex(ValueError, 'duplicate blockNo'):
+                ota.parse_firmware(dup_path, bootloader=True)
+
+            # Large nRF52840 Application crossing 0x74000 (nRF52833 BL window) must stay Application.
+            app_uf2 = root / 'large_52840_app.uf2'
+            app_blocks = [
+                (0x27000, b'\x00' * 256, ota.UF2_FLAG_FAMILY, ota.UF2_FAMILY_NRF52840),
+                (0x74000, b'\x11' * 256, ota.UF2_FLAG_FAMILY, ota.UF2_FAMILY_NRF52840),
+                (0x80000, b'\x22' * 256, ota.UF2_FLAG_FAMILY, ota.UF2_FAMILY_NRF52840),
+            ]
+            self._write_uf2(app_uf2, app_blocks)
+            parsed_app = ota.parse_firmware(app_uf2)
+            self.assertFalse(parsed_app.is_bootloader)
+            self.assertEqual(parsed_app.base_address, 0x27000)
+
+            app_hex = root / 'large_52840_app.hex'
+            self._write_hex(app_hex, [(0x27000, b'\xAA' * 32), (0x74000, b'\xBB' * 32)])
+            parsed_app_hex = ota.parse_firmware(app_hex)
+            self.assertFalse(parsed_app_hex.is_bootloader)
+            self.assertEqual(parsed_app_hex.base_address, 0x27000)
+
+            # Valid bootloader nosd HEX with MBR + UICR.
+            hex_path = root / 'promicro_nosd.hex'
+            self._write_hex(hex_path, [
+                (0x0, b'\x00' * 32),
+                (0xF4000, bl_bytes),
+                (0x10001014, struct.pack('<II', 0xF4000, 0xFE000)),
+            ])
+            with self.assertRaisesRegex(ValueError, '--bootloader'):
+                ota.parse_firmware(hex_path)
+            hex_img = ota.parse_firmware(hex_path, bootloader=True)
+            self.assertTrue(hex_img.is_bootloader)
+            self.assertEqual(hex_img.base_address, 0xF4000)
+            self.assertEqual(hex_img.data, bl_bytes)
+
+            # Missing EOF or stray non-erased UICR in HEX must fail.
+            no_eof_hex = root / 'no_eof.hex'
+            no_eof_hex.write_text(hex_path.read_text().replace(':00000001FF\n', ''))
+            with self.assertRaisesRegex(ValueError, 'EOF'):
+                ota.parse_firmware(no_eof_hex, bootloader=True)
+
+            bad_extra_uicr = root / 'extra_uicr.hex'
+            self._write_hex(bad_extra_uicr, [
+                (0xF4000, bl_bytes),
+                (0x10001014, struct.pack('<II', 0xF4000, 0xFE000)),
+                (0x10001200, struct.pack('<I', 0x12345678)),
+            ])
+            with self.assertRaisesRegex(ValueError, 'unexpected non-erased UICR'):
+                ota.parse_firmware(bad_extra_uicr, bootloader=True)
+
+            # Invalid UICR NRFFW[0] must fail and NEVER fall back to app.
+            bad_uicr_hex = root / 'bad_uicr.hex'
+            self._write_hex(bad_uicr_hex, [
+                (0xF4000, bl_bytes),
+                (0x10001014, struct.pack('<II', 0xF0000, 0xFE000)),
+            ])
+            with self.assertRaisesRegex(ValueError, 'UICR'):
+                ota.parse_firmware(bad_uicr_hex, bootloader=True)
+
+            # SoftDevice + Bootloader HEX must be rejected.
+            sd_bl_hex = root / 'sd_bl.hex'
+            self._write_hex(sd_bl_hex, [
+                (0x1000, b'\xAA' * 32),
+                (0xF4000, bl_bytes),
+            ])
+            with self.assertRaisesRegex(ValueError, 'unsupported flash range'):
+                ota.parse_firmware(sd_bl_hex, bootloader=True)
+
+            # Wrong UF2 family in bootloader region must fail.
+            bad_fam_uf2 = root / 'bad_fam.uf2'
+            self._write_uf2(bad_fam_uf2, [
+                (0xF4000 + off, bl_bytes[off:off + 256], ota.UF2_FLAG_FAMILY, ota.UF2_FAMILY_NRF52840)
+                for off in range(0, len(bl_bytes), 256)
+            ])
+            with self.assertRaisesRegex(ValueError, 'unexpected family'):
+                ota.parse_firmware(bad_fam_uf2, bootloader=True)
+
+    def test_no_activate_and_stale_receiver_session_and_incomplete_fw_info(self):
+        # 1. Incomplete FW_INFO (missing chunk 4, even with chunk 5 present) returns None.
+        def incomplete_react(dev, cmd, tid):
+            self.assertEqual((cmd, tid), (0xf0, ota.RECEIVER_OTA_ID))
+            for idx in (0, 1, 2, 3, 5):
+                dev.receive(0.01 + idx * 0.001, bytes([0xf1, tid, idx]) + bytes(13))
+
+        client = self.connect(incomplete_react)
+        self.assertIsNone(ota.do_receiver_query_info(client))
+
+        # 2. Receiver BEGIN returning stale non-zero progress must abort without sending DATA/ACTIVATE.
+        def stale_begin_react(dev, cmd, tid):
+            if cmd == 0xf2:
+                dev.status(tid, ota.OTA_STATUS_RECEIVING, delay=0.01, seq=5)
+
+        stale_client = self.connect(stale_begin_react)
+        fw = ota.FirmwareImage(data=b'\x11' * 60, base_address=0x1000, board_target='b', crc32=1)
+        self.assertFalse(ota.do_receiver_update(stale_client, fw, 'b'))
+        self.assertEqual(stale_client.dev.writes, [(0xf2, 0xfe), (0xf7, 0xfe)])
+
+        # 3. --no-activate stops after VERIFY, sends ABORT, and never sends ACTIVATE (0xF6).
+        def no_act_react(dev, cmd, tid):
+            if cmd == 0xf2:
+                dev.status(tid, ota.OTA_STATUS_READY, delay=0.01)
+            elif cmd == 0xf5:
+                dev.status(tid, ota.OTA_STATUS_VERIFY_OK, delay=0.01)
+
+        no_act_client = self.connect(no_act_react)
+        self.assertTrue(ota.do_receiver_update(no_act_client, fw, 'b', no_activate=True))
+        self.assertNotIn((0xf6, 0xfe), no_act_client.dev.writes)
+        self.assertEqual(no_act_client.dev.writes[-1], (0xf7, 0xfe))
+
+        # 4. Tracker bootloader do_update rejects >1 target.
+        bl_fw = ota.FirmwareImage(
+            data=b'\x11' * 60, base_address=0xF4000, board_target='', crc32=1,
+            is_bootloader=True, bootloader_board_id='nRF52840-SlimeNRFTracker-ProMicro',
+            bootloader_chip='nrf52840',
+        )
+        with self.assertRaisesRegex(ValueError, 'one tracker at a time'):
+            ota.do_update(no_act_client, [0, 1], bl_fw, 'promicro_uf2/nrf52840/spi')
+
+        # 5. Tracker ACTIVATE timeout without ACTIVATING/COMPLETE must return False.
+        def no_act_reply_react(dev, cmd, tid):
+            if cmd == 0xf2:
+                dev.status(tid, ota.OTA_STATUS_READY, delay=0.01)
+            elif cmd == 0xf3:
+                dev.status(0, ota.OTA_STATUS_RECEIVING, delay=0.01, seq=1)
+            elif cmd == 0xf5:
+                dev.status(tid, ota.OTA_STATUS_VERIFY_OK, delay=0.01)
+
+        silent_act_client = self.connect(no_act_reply_react)
+        self.assertFalse(ota.do_update(silent_act_client, [0], fw, 'b'))
+
+        # 6. Parallel tracker update where one succeeds and one fails must return False.
+        def partial_fail_react(dev, cmd, tid):
+            if cmd == 0xf2:
+                dev.status(tid, ota.OTA_STATUS_READY, delay=0.01)
+            elif cmd == 0xf3:
+                dev.status(0, ota.OTA_STATUS_RECEIVING, delay=0.01, seq=1)
+                dev.status(1, ota.OTA_STATUS_RECEIVING, delay=0.01, seq=1)
+            elif cmd == 0xf5:
+                dev.status(tid, ota.OTA_STATUS_VERIFY_OK, delay=0.01)
+            elif cmd == 0xf6:
+                dev.status(tid, ota.OTA_STATUS_COMPLETE if tid == 0 else ota.OTA_STATUS_ERROR, delay=0.01)
+
+        partial_client = self.connect(partial_fail_react)
+        self.assertFalse(ota.do_update(partial_client, [0, 1], fw, 'b'))
 
 
 if __name__ == '__main__':

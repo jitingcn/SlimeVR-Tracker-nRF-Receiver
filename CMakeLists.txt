@@ -103,6 +103,9 @@ else()
     COMPILE_OPTIONS "-fno-lto;-Os;-fno-jump-tables;$<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>;-fno-builtin;-fno-stack-protector"
   )
 endif()
+set_source_files_properties(src/receiver_ota_bl.c PROPERTIES
+  COMPILE_OPTIONS "-fno-lto;-Os;-fno-jump-tables;$<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>;-fno-builtin;-fno-stack-protector"
+)
 # NORDIC SDK APP START
 target_sources(app PRIVATE ${app_sources})
 # NORDIC SDK APP END
