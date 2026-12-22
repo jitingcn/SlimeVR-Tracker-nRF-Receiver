@@ -152,6 +152,20 @@ static void test_rssi(void) {
     hid_reset_rssi_smooth(15);
     assert_rssi_report(15, -30, 226);
     assert_rssi_report(0, -60, 170);
+    /* Non-RSSI-slot type 1 packets also advance EMA at <=10 Hz without altering bytes. */
+    hid_reset_rssi_smooth(0);
+    now = 1000;
+    uint8_t pose[16] = {1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x55};
+    hid_write_packet_n(pose, (uint8_t)-80);
+    assert(enqueued_packet[15] == 0x55);
+    assert(rssi_states[0].initialized && (int8_t)(rssi_states[0].ema_value >> 8) == -80);
+    now = 1050; /* throttled (< 100 ms) */
+    hid_write_packet_n(pose, (uint8_t)-40);
+    assert((int8_t)(rssi_states[0].ema_value >> 8) == -80);
+    now = 1100; /* >= 100 ms: advances EMA */
+    hid_write_packet_n(pose, (uint8_t)-40);
+    assert(enqueued_packet[15] == 0x55);
+    assert((int8_t)(rssi_states[0].ema_value >> 8) > -80);
 }
 static void test_quaternion(void) {
 #if TEST_SPLIT_WRITER

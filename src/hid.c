@@ -172,8 +172,12 @@ struct tracker_report ep_report_buffer[HID_EP_REPORT_COUNT] __aligned(sizeof(voi
 // RSSI EMA平滑处理结构
 struct rssi_ema_state {
 	int16_t ema_value;    // EMA值，使用int16避免溢出（实际值 * 256）
+	uint32_t last_update_ms;
 	bool initialized;     // 是否已初始化
 };
+/* Non-RSSI-slot pose/mag packets also feed the EMA at <=10 Hz so RSSI stays
+ * responsive when trackers send SUB_PACKET_INFO at 1 Hz. */
+#define RSSI_EMA_NON_SLOT_INTERVAL_MS 100U
 
 static struct rssi_ema_state rssi_states[MAX_TRACKERS] = {0};
 
@@ -468,6 +472,7 @@ static uint8_t rssi_smooth_update(uint8_t tracker_id, int8_t new_rssi)
 	// 首次初始化，直接使用当前值
 	if (!state->initialized) {
 		state->ema_value = (int16_t)new_rssi * 256;  // Q8 fixed point
+		state->last_update_ms = k_uptime_get_32();
 		state->initialized = true;
 		return (uint8_t)new_rssi;
 	}
@@ -479,6 +484,7 @@ static uint8_t rssi_smooth_update(uint8_t tracker_id, int8_t new_rssi)
 	int32_t beta_term = (256 - RSSI_EMA_ALPHA) * state->ema_value;  // (1-alpha) * old_EMA
 
 	state->ema_value = (int16_t)((alpha_term + beta_term) >> 8);  // 除以256
+	state->last_update_ms = k_uptime_get_32();
 
 	// 返回EMA值（右移8位还原）
 	int8_t result = (int8_t)(state->ema_value >> 8);
@@ -491,6 +497,7 @@ void hid_reset_rssi_smooth(uint8_t tracker_id)
 	if (tracker_id < MAX_TRACKERS) {
 		rssi_states[tracker_id].initialized = false;
 		rssi_states[tracker_id].ema_value = 0;
+		rssi_states[tracker_id].last_update_ms = 0;
 	}
 }
 
@@ -873,6 +880,12 @@ static bool hid_write_packet_n_internal(const uint8_t *data, uint8_t rssi, bool 
 			pkt[15] = rssi_smooth_update(tracker_id, (int8_t)rssi);
 		} else {
 			pkt[15] = rssi;
+		}
+	} else if ((data[0] == 1 || data[0] == 4) && id < MAX_TRACKERS) {
+		uint32_t now_ms = k_uptime_get_32();
+		if (!rssi_states[id].initialized ||
+		    (uint32_t)(now_ms - rssi_states[id].last_update_ms) >= RSSI_EMA_NON_SLOT_INTERVAL_MS) {
+			(void)rssi_smooth_update(id, (int8_t)rssi);
 		}
 	}
 
