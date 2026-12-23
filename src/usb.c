@@ -40,7 +40,6 @@
 
 static void usb_ctrl_thread(void);
 static int64_t usb_start_time_ms;
-static K_SEM_DEFINE(usb_ctrl_start_sem, 0, 1);
 static K_MUTEX_DEFINE(usb_serial_transition_lock);
 
 LOG_MODULE_REGISTER(usb, LOG_LEVEL_INF);
@@ -301,20 +300,20 @@ static void status_cb(struct usbd_context *const ctx, const struct usbd_msg *con
 	}
 }
 
-static void usb_init_thread(void)
+static __noinline int usb_init_once(void)
 {
 	int ret;
 
 #if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
 	ret = data_collect_init();
 	if (ret != 0) {
-		return;
+		return ret;
 	}
 #endif
 
 	ret = usbd_setup(status_cb);
 	if (ret != 0) {
-		return;
+		return ret;
 	}
 
 	usb_start_time_ms = k_uptime_get();
@@ -322,15 +321,19 @@ static void usb_init_thread(void)
 		ret = usb_enable_device(&slimevr_usbd);
 		if (ret != 0) {
 			LOG_ERR("Failed to enable USB device: %d", ret);
-			return;
+			return ret;
 		}
 	}
 
-	k_sem_give(&usb_ctrl_start_sem);
+	return 0;
 }
 
 static void usb_ctrl_thread(void)
 {
+	if (usb_init_once() != 0) {
+		return;
+	}
+
 	const struct log_backend *const backend = log_backend_get_by_name("log_backend_uart");
 	const struct device *const dev_console = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
 	uint32_t dtr;
@@ -341,8 +344,6 @@ static void usb_ctrl_thread(void)
 	bool button_checked_for_config = false;
 	bool button_raw_recheck_pending = false;
 #endif
-
-	k_sem_take(&usb_ctrl_start_sem, K_FOREVER);
 
 	// The watcher is permanent; USB lifecycle events only gate its polling.
 	while (1) {
@@ -426,9 +427,7 @@ static void usb_ctrl_thread(void)
 	}
 }
 
-/* below ESB_THREAD_PRIORITY; the USB control watcher stays alive across
- * configuration changes, while one-shot USB init must not outrank radio. */
+/* below ESB_THREAD_PRIORITY; runs one-shot USB init after the 500 ms boot delay,
+ * then stays alive as the USB control watcher across configuration changes. */
 K_THREAD_DEFINE(usb_ctrl_thread_id, 512, usb_ctrl_thread, NULL, NULL, NULL,
-		USB_INIT_THREAD_PRIORITY, 0, 0);
-K_THREAD_DEFINE(usb_init_thread_id, 512, usb_init_thread, NULL, NULL, NULL,
 		USB_INIT_THREAD_PRIORITY, 0, 500);
