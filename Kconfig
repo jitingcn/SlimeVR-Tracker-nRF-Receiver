@@ -167,6 +167,23 @@ config SLIMEVR_USB_DEVICE_MAX_POWER
     help
         USB bMaxPower value in 2 mA units.
 
+config RECEIVER_HID_CONSOLE
+    def_bool y
+    depends on USBD_HID_SUPPORT && $(dt_nodelabel_enabled,hid_dev_console)
+    select LOG_OUTPUT if LOG
+    select LOG_BACKEND_SUPPORTS_FORMAT_TIMESTAMP if LOG
+    help
+        Expose the receiver CLI console and Zephyr log stream on hid_dev_console.
+
+config RECEIVER_HID_CONSOLE_TX_BUF_SIZE
+    int "HID console live TX ring buffer size (bytes)"
+    depends on RECEIVER_HID_CONSOLE
+    range 512 8192
+    default 2048 if SOC_NRF52833
+    default 4096
+    help
+        Capacity in bytes of the live log TX ring for hid_dev_console.
+
 menu "TDMA diagnostics"
 
 config TDMA_DIAGNOSTICS

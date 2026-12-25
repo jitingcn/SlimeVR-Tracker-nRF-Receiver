@@ -23,6 +23,7 @@
 	OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 	THE SOFTWARE.
 */
+#include "console.h"
 #include "globals.h"
 #include "system/system.h"
 #include "build_defines.h"
@@ -32,7 +33,9 @@
 #if DT_NODE_HAS_STATUS(USB, okay)
 
 #include <zephyr/device.h>
+#if defined(CONFIG_UART_CONSOLE) && defined(CONFIG_USBD_CDC_ACM_CLASS)
 #include <zephyr/drivers/uart.h>
+#endif
 #include <zephyr/logging/log_ctrl.h>
 #include <zephyr/sys/util.h>
 #include "connection/esb.h"
@@ -51,9 +54,20 @@
 LOG_MODULE_REGISTER(console, LOG_LEVEL_INF);
 
 #define CONSOLE_LINE_QUEUE_DEPTH 4
+#if !defined(__ZEPHYR__) || (defined(CONFIG_UART_CONSOLE) && defined(CONFIG_USBD_CDC_ACM_CLASS))
+#define CONSOLE_UART_ENABLED 1
+#else
+#define CONSOLE_UART_ENABLED 0
+#endif
 #define CONSOLE_ECHO_BUFFER_SIZE 512
 #define CONSOLE_INPUT_DRAIN_MAX 4096
+#ifndef CONSOLE_LINE_MAX_LEN
+#if defined(CONFIG_CONSOLE_INPUT_MAX_LINE_LEN)
 #define CONSOLE_LINE_MAX_LEN CONFIG_CONSOLE_INPUT_MAX_LINE_LEN
+#else
+#define CONSOLE_LINE_MAX_LEN 128
+#endif
+#endif
 
 BUILD_ASSERT(CONSOLE_LINE_MAX_LEN >= 2, "Console line buffer must hold an empty line");
 
@@ -62,15 +76,19 @@ struct console_line_message {
 	char line[CONSOLE_LINE_MAX_LEN];
 };
 
+#if CONSOLE_UART_ENABLED
 enum console_escape_state {
 	CONSOLE_ESCAPE_NONE,
 	CONSOLE_ESCAPE_START,
 	CONSOLE_ESCAPE_CSI,
 	CONSOLE_ESCAPE_SS3,
 };
+#endif
 
 struct console_input_state {
 	struct k_spinlock lock;
+	uint32_t epoch;
+#if CONSOLE_UART_ENABLED
 	bool initialized;
 	bool active;
 	bool overflow;
@@ -81,15 +99,17 @@ struct console_input_state {
 	uint16_t escape_value;
 	uint16_t cursor;
 	uint16_t tail;
-	uint32_t epoch;
 	char line[CONSOLE_LINE_MAX_LEN];
 	uint8_t echo[CONSOLE_ECHO_BUFFER_SIZE];
 	uint16_t echo_head;
 	uint16_t echo_tail;
+#endif
 };
 
+#if CONSOLE_UART_ENABLED
 static const struct device *const console_uart_dev =
 	DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
+#endif
 static struct console_input_state console_input;
 static struct k_thread console_thread_id;
 static K_THREAD_STACK_DEFINE(console_thread_stack, 2048);
@@ -101,7 +121,9 @@ static STRUCT_SECTION_ITERABLE(k_msgq, console_line_msgq) =
 			   sizeof(struct console_line_message), CONSOLE_LINE_QUEUE_DEPTH);
 
 static void console_thread(void);
+#if CONSOLE_UART_ENABLED
 static void console_uart_irq(const struct device *dev, void *user_data);
+#endif
 
 static const char *meows[] = {
 	"Mew", "Meww", "Meow", "Meow meow", "Mrrrp", "Mrrf", "Mreow", "Mrrrow", "Mrrr", "Purr",
@@ -384,9 +406,22 @@ static bool parse_u8_arg(const char *str, uint8_t *value)
 }
 static bool console_echo_has_data_locked(void)
 {
+#if CONSOLE_UART_ENABLED
 	return console_input.echo_head != console_input.echo_tail;
+#else
+	return false;
+#endif
 }
 
+static void console_drop_queued_lines_locked(void)
+{
+	struct console_line_message dropped;
+
+	while (k_msgq_get(&console_line_msgq, &dropped, K_NO_WAIT) == 0) {
+	}
+}
+
+#if CONSOLE_UART_ENABLED
 static void console_echo_put_locked(uint8_t byte)
 {
 	uint16_t next = (uint16_t)((console_input.echo_head + 1U) % CONSOLE_ECHO_BUFFER_SIZE);
@@ -438,14 +473,6 @@ static void console_reset_line_locked(void)
 	console_input.escape_value = 0;
 	console_input.cursor = 0;
 	console_input.tail = 0;
-}
-
-static void console_drop_queued_lines_locked(void)
-{
-	struct console_line_message dropped;
-
-	while (k_msgq_get(&console_line_msgq, &dropped, K_NO_WAIT) == 0) {
-	}
 }
 
 static void console_finish_line_locked(void)
@@ -828,6 +855,20 @@ static int console_input_install(void)
 	return 0;
 }
 
+static void console_close_input_locked(void)
+{
+	console_input.active = false;
+	console_reset_line_locked();
+	console_input.echo_head = 0;
+	console_input.echo_tail = 0;
+	if (console_input.initialized) {
+		uart_irq_tx_disable(console_uart_dev);
+		uart_irq_rx_disable(console_uart_dev);
+		console_drain_uart_locked();
+	}
+}
+#endif
+
 static bool console_line_is_current(uint32_t epoch)
 {
 	k_spinlock_key_t key = k_spin_lock(&console_input.lock);
@@ -837,15 +878,54 @@ static bool console_line_is_current(uint32_t epoch)
 	return current;
 }
 
-static void console_print_banner(void)
+static void console_start_thread_if_needed(bool create_thread)
+{
+	if (create_thread) {
+		k_thread_create(&console_thread_id, console_thread_stack,
+				K_THREAD_STACK_SIZEOF(console_thread_stack),
+				(k_thread_entry_t)console_thread, NULL, NULL, NULL,
+				CONSOLE_THREAD_PRIORITY, 0, K_NO_WAIT);
+	}
+}
+
+void console_print_banner(void)
 {
 	printk("*** " CONFIG_SLIMEVR_USB_DEVICE_MANUFACTURER " " CONFIG_SLIMEVR_USB_DEVICE_PRODUCT " ***\n");
 	printk(FW_STRING);
 	printk("Repo: %s | Branch: %s\n", FW_GIT_REPO_URL, FW_GIT_BRANCH);
 }
 
+int console_submit_line(const char *line, size_t len)
+{
+	if (line == NULL || len == 0U || len >= CONSOLE_LINE_MAX_LEN) {
+		return -EINVAL;
+	}
+
+	struct console_line_message message = {0};
+	bool create_thread = false;
+
+	k_spinlock_key_t key = k_spin_lock(&console_input.lock);
+	message.epoch = console_input.epoch;
+	memcpy(message.line, line, len);
+	message.line[len] = '\0';
+	int ret = k_msgq_put(&console_line_msgq, &message, K_NO_WAIT);
+	if (ret == 0 && !console_thread_started) {
+		console_thread_started = true;
+		create_thread = true;
+	}
+	k_spin_unlock(&console_input.lock, key);
+
+	if (ret != 0) {
+		return -EBUSY;
+	}
+
+	console_start_thread_if_needed(create_thread);
+	return 0;
+}
+
 void console_serial_start(void)
 {
+#if CONSOLE_UART_ENABLED
 	bool opened = false;
 	bool create_thread = false;
 
@@ -875,41 +955,30 @@ void console_serial_start(void)
 	uart_irq_rx_enable(console_uart_dev);
 	k_spin_unlock(&console_input.lock, key);
 
-	if (create_thread) {
-		k_thread_create(&console_thread_id, console_thread_stack,
-				K_THREAD_STACK_SIZEOF(console_thread_stack),
-				(k_thread_entry_t)console_thread, NULL, NULL, NULL,
-				CONSOLE_THREAD_PRIORITY, 0, K_NO_WAIT);
-	}
+	console_start_thread_if_needed(create_thread);
 	if (opened) {
 		console_print_banner();
 	}
-}
-
-static void console_close_input_locked(void)
-{
-	console_input.active = false;
-	console_reset_line_locked();
-	console_input.echo_head = 0;
-	console_input.echo_tail = 0;
-	if (console_input.initialized) {
-		uart_irq_tx_disable(console_uart_dev);
-		uart_irq_rx_disable(console_uart_dev);
-		console_drain_uart_locked();
-	}
+#endif
 }
 
 void console_serial_close(void)
 {
 	k_spinlock_key_t key = k_spin_lock(&console_input.lock);
+#if CONSOLE_UART_ENABLED
 	console_close_input_locked();
+#else
+	(void)console_echo_has_data_locked();
+#endif
 	k_spin_unlock(&console_input.lock, key);
 }
 
 void console_serial_stop(void)
 {
 	k_spinlock_key_t key = k_spin_lock(&console_input.lock);
+#if CONSOLE_UART_ENABLED
 	console_close_input_locked();
+#endif
 	console_input.epoch++;
 	console_drop_queued_lines_locked();
 	k_spin_unlock(&console_input.lock, key);
@@ -982,23 +1051,23 @@ static void console_thread(void)
 		} else if (strcmp(argv[0], command_add) == 0) {
 			if (argc != 2) {
 				printk("Invalid number of arguments\n");
-				continue;
-			}
-			uint64_t addr = parse_u64(arg, 16);
-			char buf[13];
-			snprintk(buf, 13, "%012llx", addr);
-			if (addr != 0 && strcmp(buf, arg) == 0) {
-				int8_t slot = -1;
-				uint8_t st = rcv_cmd_add(addr, &slot);
-				if (st == RCV_HID_ST_OK) {
-					printk("Tracker stored in slot %d\n", slot);
-				} else if (st == RCV_HID_ST_ENOSPC) {
-					printk("Tracker list is full\n");
-				} else {
-					printk("Invalid tracker address\n");
-				}
 			} else {
-				printk("Invalid address\n");
+				uint64_t addr = parse_u64(arg, 16);
+				char buf[13];
+				snprintk(buf, 13, "%012llx", addr);
+				if (addr != 0 && strcmp(buf, arg) == 0) {
+					int8_t slot = -1;
+					uint8_t st = rcv_cmd_add(addr, &slot);
+					if (st == RCV_HID_ST_OK) {
+						printk("Tracker stored in slot %d\n", slot);
+					} else if (st == RCV_HID_ST_ENOSPC) {
+						printk("Tracker list is full\n");
+					} else {
+						printk("Invalid tracker address\n");
+					}
+				} else {
+					printk("Invalid address\n");
+				}
 			}
 		} else if (strcmp(argv[0], command_remove) == 0) {
 			if (argc != 1) {
@@ -1166,15 +1235,16 @@ static void console_thread(void)
 #if DFU_EXISTS
 		else if (strcmp(argv[0], command_dfu) == 0) {
 			bool ota = false;
+			bool valid_arg = true;
 			if (arg) {
 				if (strcmp(arg, "ota") == 0) {
 					ota = true;
 				} else {
 					printk("Unknown dfu argument: %s (use 'ota' or omit it)\n", arg);
-					continue;
+					valid_arg = false;
 				}
 			}
-			if (rcv_cmd_dfu(ota) == RCV_HID_ST_ENOTSUP) {
+			if (valid_arg && rcv_cmd_dfu(ota) == RCV_HID_ST_ENOTSUP) {
 				printk("DFU not available on this build\n");
 			}
 		}
@@ -1279,9 +1349,9 @@ static void console_thread(void)
 					uint8_t id;
 					if (!parse_u8_arg(arg2, &id)) {
 						printk("Invalid tracker ID: %s\n", arg2);
-						continue;
+					} else {
+						esb_ota_relay_console_cmd(id, "abort");
 					}
-					esb_ota_relay_console_cmd(id, "abort");
 				} else {
 					/* Abort all OTA targets */
 					esb_ota_relay_console_cmd(0xFF, "abort");
@@ -1293,9 +1363,9 @@ static void console_thread(void)
 					uint8_t id;
 					if (!parse_u8_arg(arg2, &id)) {
 						printk("Invalid tracker ID: %s\n", arg2);
-						continue;
+					} else {
+						esb_ota_relay_console_cmd(id, "info");
 					}
-					esb_ota_relay_console_cmd(id, "info");
 				} else {
 					printk("Usage: ota info <tracker_id>\n");
 				}
@@ -1305,6 +1375,9 @@ static void console_thread(void)
 		} else {
 			printk("Unknown command\n");
 		}
+#if defined(CONFIG_LOG_PROCESS_THREAD)
+		log_thread_trigger();
+#endif
 	}
 }
 

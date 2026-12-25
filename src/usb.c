@@ -29,7 +29,9 @@
 #include <zephyr/sys/atomic.h>
 #include <zephyr/usb/usb_ch9.h>
 #include <zephyr/usb/usbd.h>
+#if defined(CONFIG_UART_CONSOLE) && defined(CONFIG_USBD_CDC_ACM_CLASS)
 #include <zephyr/drivers/uart.h>
+#endif
 
 #include <zephyr/logging/log_ctrl.h>
 #include "system/system.h"
@@ -194,10 +196,13 @@ static int usbd_setup(usbd_msg_cb_t msg_cb)
 	if (IS_ENABLED(CONFIG_USBD_CDC_ACM_CLASS)) {
 		ret = usbd_device_set_code_triple(&slimevr_usbd, USBD_SPEED_FS,
 						  USB_BCC_MISCELLANEOUS, 0x02, 0x01);
-		if (ret != 0) {
-			LOG_ERR("Failed to set USB code triple: %d", ret);
-			return ret;
-		}
+	} else {
+		ret = usbd_device_set_code_triple(&slimevr_usbd, USBD_SPEED_FS,
+						  0, 0, 0);
+	}
+	if (ret != 0) {
+		LOG_ERR("Failed to set USB code triple: %d", ret);
+		return ret;
 	}
 
 	ret = usbd_msg_register_cb(&slimevr_usbd, msg_cb);
@@ -255,7 +260,10 @@ static void usb_close_serial(bool invalidate)
 	} else {
 		console_serial_close();
 	}
-	log_backend_disable(log_backend_get_by_name("log_backend_uart"));
+	const struct log_backend *const uart_backend = log_backend_get_by_name("log_backend_uart");
+	if (uart_backend != NULL) {
+		log_backend_disable(uart_backend);
+	}
 	k_mutex_unlock(&usb_serial_transition_lock);
 }
 
@@ -334,12 +342,14 @@ static void usb_ctrl_thread(void)
 		return;
 	}
 
+#if defined(CONFIG_UART_CONSOLE) && defined(CONFIG_USBD_CDC_ACM_CLASS)
 	const struct log_backend *const backend = log_backend_get_by_name("log_backend_uart");
 	const struct device *const dev_console = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
 	uint32_t dtr;
 	uint32_t last_dtr = 0;
-	uint32_t seen_config_epoch = 0;
 	bool serial_active;
+#endif
+	uint32_t seen_config_epoch = 0;
 #if DFU_EXISTS
 	bool button_checked_for_config = false;
 	bool button_raw_recheck_pending = false;
@@ -350,7 +360,9 @@ static void usb_ctrl_thread(void)
 		uint32_t config_epoch = (uint32_t)atomic_get(&usb_config_epoch);
 
 		if (!receiver_usb_is_configured()) {
+#if defined(CONFIG_UART_CONSOLE) && defined(CONFIG_USBD_CDC_ACM_CLASS)
 			last_dtr = 0;
+#endif
 			seen_config_epoch = config_epoch;
 #if DFU_EXISTS
 			button_checked_for_config = false;
@@ -362,7 +374,9 @@ static void usb_ctrl_thread(void)
 
 		if (config_epoch != seen_config_epoch) {
 			seen_config_epoch = config_epoch;
+#if defined(CONFIG_UART_CONSOLE) && defined(CONFIG_USBD_CDC_ACM_CLASS)
 			last_dtr = 0;
+#endif
 #if DFU_EXISTS
 			button_checked_for_config = false;
 			button_raw_recheck_pending = false;
@@ -389,6 +403,7 @@ static void usb_ctrl_thread(void)
 		}
 #endif
 
+#if defined(CONFIG_UART_CONSOLE) && defined(CONFIG_USBD_CDC_ACM_CLASS)
 		dtr = 0;
 		if (uart_line_ctrl_get(dev_console, UART_LINE_CTRL_DTR, &dtr) != 0) {
 			dtr = 0;
@@ -405,7 +420,9 @@ static void usb_ctrl_thread(void)
 			if (receiver_usb_is_configured()) {
 				set_status(SYS_STATUS_SERIAL_ACTIVE, true);
 				console_serial_start();
-				log_backend_enable(backend, backend->cb->ctx, CONFIG_LOG_MAX_LEVEL);
+				if (backend != NULL) {
+					log_backend_enable(backend, backend->cb->ctx, CONFIG_LOG_MAX_LEVEL);
+				}
 			}
 			k_mutex_unlock(&usb_serial_transition_lock);
 		} else {
@@ -424,6 +441,9 @@ static void usb_ctrl_thread(void)
 #endif
 			usb_close_serial(false);
 		}
+#else
+		k_msleep(10);
+#endif
 	}
 }
 

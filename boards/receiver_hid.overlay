@@ -7,4 +7,14 @@
 		out-report-size = <64>;
 		out-polling-period-us = <1000>;
 	};
+
+	hid_dev_console: hid_dev_console {
+		compatible = "zephyr,hid-device";
+		label = "SlimeNRF Console";
+		protocol-code = "none";
+		in-report-size = <64>;
+		in-polling-period-us = <1000>;
+		out-report-size = <64>;
+		out-polling-period-us = <1000>;
+	};
 };
