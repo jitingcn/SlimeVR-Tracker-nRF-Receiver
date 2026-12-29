@@ -146,6 +146,50 @@ def parser_cases(client, record):
     print('PASS python-golden-and-mixed-report')
 
 
+def cache_cases(*binaries):
+    def packet(seq, operation, event=2, kind=1, phase=4, detail=0, nonce=1):
+        return bytes((0xe0, 2, 1, event, nonce, 0, 0, 0, seq, 0, operation, 0,
+                      kind, phase, detail, 0x43, 0x45)).hex()
+
+    def hid(ms, wire, opcode=225):
+        return f'{ms} fb00{opcode:02x}{wire[6:8]}02{wire[8:30]}'
+
+    def replay(name, lines, expected):
+        for binary in binaries:
+            result = subprocess.run([str(binary), 'replay'], input='\n'.join(lines) + '\n',
+                                    text=True, stdout=subprocess.PIPE, check=True)
+            actual = result.stdout.splitlines()
+            assert actual == expected, (name, binary.name, actual, expected)
+        print('PASS ' + name)
+
+    rest = packet(1, 0, 6, 0x20, 1)
+    older = packet(2, 0, 6, 0x20, 1)
+    latest = packet(3, 0, 6, 0x20, 0)
+    replay('rest-replacement', [rest, latest, older, latest, '!', '@500', '!', '@600'],
+           [hid(0, rest), hid(100, latest), hid(400, latest, 226), hid(500, latest, 226)])
+
+    starts = [packet(i, i) for i in range(1, 9)]
+    events = starts + [packet(9, 5, 0x14), packet(10, 9)]
+    heartbeat = starts[0]
+    newest = packet(11, 10)
+    retained = [(10200, 3, 3), (10300, 4, 4), (10500, 6, 6), (10600, 7, 7),
+                (10700, 8, 8), (10900, 10, 9), (11000, 1, 1), (11100, 11, 10)]
+    replay('operation-replacement',
+           events + [heartbeat, newest] + [f'@{ms}' for ms in range(10000, 11201, 100)],
+           [hid(i * 100, wire) for i, wire in enumerate(events)] + [hid(1100, newest)] +
+           [hid(ms, packet(seq, op, 0x54, detail=30), 226) for ms, seq, op in retained])
+
+    fusion = packet(2, 0, 6, 0x21, 1, 1)
+    begin = packet(3, 7)
+    reboot = packet(1, 7, nonce=2)
+    replay('nonce-cache-reset', [rest, fusion, begin, reboot, older, '!', '@10300'],
+           [hid(0, rest), hid(100, fusion), hid(200, begin),
+            hid(300, packet(3, 7, 0x54, detail=31), 226),
+            hid(300, packet(1, 0, 0x56, 0x20, 2), 226),
+            hid(300, packet(2, 0, 0x56, 0x21, 2, 1), 226),
+            hid(300, reboot), hid(10300, packet(1, 7, 0x54, detail=30, nonce=2), 226)])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-root', type=Path,
@@ -259,6 +303,7 @@ static void tracked_tdma_shadow_observe(uint8_t tracker, enum tdma_shadow_eviden
             logging_module = importlib.util.module_from_spec(logging_spec)
             logging_spec.loader.exec_module(logging_module)
             logging_module.logging_cases(client)
+            cache_cases(binary, off_binary)
         for case in args.case or CASES:
             completed = subprocess.run([str(binary),case],text=True,capture_output=True)
             if completed.returncode:

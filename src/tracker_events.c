@@ -16,8 +16,12 @@ LOG_MODULE_REGISTER(tracker_events, LOG_LEVEL_INF);
 #define POWER_INTENT_ACTIVITY_MS 10000U
 struct event_cache {
 	struct tracker_event event;
-	uint32_t last_rx, version, notified_generation, order, first_order;
+	uint32_t last_rx, order, first_order;
 	bool used, terminal, stale;
+};
+struct rest_event_cache {
+	struct event_cache base;
+	uint32_t version, notified_generation;
 };
 struct power_intent {
 	uint32_t received_at, order, watermark_order;
@@ -36,9 +40,10 @@ struct relay_power_intent {
 struct tracker_cache {
 	uint32_t pairing_generation, nonce, retired_nonce, retired_at, high_at, order;
 	uint16_t high;
-	uint64_t seen;
 	bool initialized;
-	struct event_cache operations[OP_COUNT], rest[2];
+	uint64_t seen;
+	struct event_cache operations[OP_COUNT];
+	struct rest_event_cache rest[2];
 	struct power_intent power;
 #if defined(CONFIG_RELAY)
 	struct relay_power_intent relay_power;
@@ -50,7 +55,7 @@ struct rx_event {
 };
 struct delivery {
 	struct tracker_event event;
-	uint32_t generation, received_at, cache_version;
+	uint32_t generation, cache_version;
 	uint8_t opcode;
 };
 static struct tracker_cache trackers[TRACKER_EVENT_MAX_TRACKERS];
@@ -294,8 +299,7 @@ static struct event_cache *allocate_operation(struct tracker_cache *tracker, uin
 
 static struct delivery observation(const struct event_cache *cache, uint8_t reason, uint32_t now)
 {
-	struct delivery out = {.event = cache->event, .opcode = RCV_HID_OP_TRACKER_OBSERVATION,
-		.received_at = now};
+	struct delivery out = {.event = cache->event, .opcode = RCV_HID_OP_TRACKER_OBSERVATION};
 	out.event.outcome = CAL_OUTCOME_UNKNOWN;
 	if (out.event.event == CAL_EVENT_STATE) {
 		out.event.phase = out.event.kind == TRACKER_EVENT_KIND_FUSION_REST
@@ -440,7 +444,7 @@ static const char *lookup(const char *const *names, size_t count, uint8_t value)
 	return value < count ? names[value] : "unknown";
 }
 
-static void log_delivery(const struct delivery *out)
+static void log_delivery(const struct delivery *out, uint32_t received_at)
 {
 	static const char *const kinds[] = {"none", "IMU_ZRO", "ACCEL_POSES", "MAG_MANUAL", "MAG_ONLINE", "GYRO_SENS", "TCAL_BOOT", "TCAL_RUNTIME"};
 	static const char *const events[] = {"NONE", "ACCEPTED", "BEGIN", "STEP", "END", "REJECTED", "STATE", "NOTICE"};
@@ -478,14 +482,14 @@ static void log_delivery(const struct delivery *out)
 	LOG_DBG("EVT%s trk=%u boot=%08x op=%u seq=%u kind=%s origin=%s event=%s phase=%s(%u) outcome=%s detail=%s(%u) rx_ms=%u",
 		out->opcode == RCV_HID_OP_TRACKER_OBSERVATION ? " observation" : "", e->tracker_id,
 		e->nonce, e->operation_id, e->event_seq, kind, cal ? (e->kind & CAL_EVENT_ORIGIN_AUTO ? "auto" : "user") : "na",
-		lookup(events, 8, e->event), phase, e->phase, lookup(outcomes, 6, e->outcome), detail, e->detail, out->received_at);
+		lookup(events, 8, e->event), phase, e->phase, lookup(outcomes, 6, e->outcome), detail, e->detail, received_at);
 }
 
 /* No owner lock is held across logging or HID FIFO admission. A rest receipt is
  * committed only if both the cache version and subscription still match. */
-static void deliver(const struct delivery *out, bool log_event)
+static void deliver(const struct delivery *out, bool log_event, uint32_t received_at)
 {
-	if (log_event) log_delivery(out);
+	if (log_event) log_delivery(out, received_at);
 	if (!out->generation) return;
 	uint8_t record[TRACKER_EVENT_HID_LEN];
 	tracker_event_encode_hid(record, &out->event, out->opcode);
@@ -493,9 +497,9 @@ static void deliver(const struct delivery *out, bool log_event)
 	    || !hid_write_tracker_event(record, out->generation)) return;
 	if (out->event.event == CAL_EVENT_STATE && out->event.outcome == CAL_OUTCOME_NONE) {
 		k_spinlock_key_t key = k_spin_lock(&event_lock);
-		struct event_cache *rest = &trackers[out->event.tracker_id].rest[out->event.kind == TRACKER_EVENT_KIND_FUSION_REST];
-		if (rest->used && !rest->stale && rest->version == out->cache_version
-		    && out->generation == subscription_generation && same_event(&rest->event, &out->event))
+		struct rest_event_cache *rest = &trackers[out->event.tracker_id].rest[out->event.kind == TRACKER_EVENT_KIND_FUSION_REST];
+		if (rest->base.used && !rest->base.stale && rest->version == out->cache_version
+		    && out->generation == subscription_generation && same_event(&rest->base.event, &out->event))
 			rest->notified_generation = out->generation;
 		k_spin_unlock(&event_lock, key);
 	}
@@ -516,9 +520,11 @@ static void process_rx(const struct rx_event *rx)
 			for (unsigned i = 0; i < OP_COUNT; ++i)
 				if (tracker->operations[i].used && !tracker->operations[i].terminal)
 					output[count++] = observation(&tracker->operations[i], CAL_REASON_SESSION_CHANGED, rx->received_at);
-			for (unsigned i = 0; i < 2; ++i)
-				if (tracker->rest[i].used && !tracker->rest[i].stale)
-					output[count++] = observation(&tracker->rest[i], CAL_REASON_SESSION_CHANGED, rx->received_at);
+			for (unsigned i = 0; i < 2; ++i) {
+				const struct event_cache *cache = &tracker->rest[i].base;
+				if (cache->used && !cache->stale)
+					output[count++] = observation(cache, CAL_REASON_SESSION_CHANGED, rx->received_at);
+			}
 			tracker->retired_nonce = tracker->nonce;
 			tracker->retired_at = rx->received_at;
 		}
@@ -531,9 +537,10 @@ static void process_rx(const struct rx_event *rx)
 		memset(&tracker->relay_power, 0, sizeof(tracker->relay_power));
 #endif
 	}
-	bool state = e->event == CAL_EVENT_STATE;
 	bool storage = tracker_event_is_calibration(e->kind) && e->event == CAL_EVENT_STEP && e->phase == CAL_PHASE_STORAGE;
-	struct event_cache *cache = state ? &tracker->rest[e->kind == TRACKER_EVENT_KIND_FUSION_REST] : find_operation(tracker, e);
+	struct rest_event_cache *rest = e->event == CAL_EVENT_STATE
+		? &tracker->rest[e->kind == TRACKER_EVENT_KIND_FUSION_REST] : NULL;
+	struct event_cache *cache = rest ? &rest->base : find_operation(tracker, e);
 	/* Long-lived heartbeats must be recognized before the half-range window. */
 	if (cache && cache->used && same_event(&cache->event, e)) {
 		if (tracker_event_is_calibration(e->kind))
@@ -544,42 +551,45 @@ static void process_rx(const struct rx_event *rx)
 		cache->last_rx = rx->received_at;
 		if (cache->stale) {
 			cache->stale = false;
-			if (state) {
-				cache->notified_generation = 0;
+			if (rest) {
+				rest->notified_generation = 0;
 				output[count++] = (struct delivery){.event = *e, .opcode = RCV_HID_OP_TRACKER_OBSERVATION,
-					.generation = rx->subscription_generation, .received_at = rx->received_at,
-					.cache_version = cache->version};
+					.generation = rx->subscription_generation, .cache_version = rest->version};
 			}
 		}
 		goto done;
 	}
 	if (!unseen(tracker, e->event_seq, rx->received_at)) goto done;
 	uint32_t order = tracker->order - (uint16_t)(tracker->high - e->event_seq);
-	if (state && cache->used && (int32_t)(order - cache->order) <= 0) goto done;
+	if (rest && cache->used && (int32_t)(order - cache->order) <= 0) goto done;
 	output[count++] = (struct delivery){.event = *e, .opcode = RCV_HID_OP_TRACKER_EVENT,
-		.generation = rx->subscription_generation, .received_at = rx->received_at};
+		.generation = rx->subscription_generation};
 #if defined(CONFIG_RELAY)
 	if (e->kind != TRACKER_EVENT_KIND_POWER) relay_power_activity(tracker, e, order, rx->received_at);
 #endif
 	if (e->kind == TRACKER_EVENT_KIND_POWER) power_notice(tracker, e, order, rx->received_at);
-	if (state || (tracker_event_is_calibration(e->kind) && !storage)) {
+	if (rest || (tracker_event_is_calibration(e->kind) && !storage)) {
 		bool replacing = cache == NULL;
 		if (replacing) cache = allocate_operation(tracker, rx->received_at);
 		bool terminal = e->event == CAL_EVENT_END || e->event == CAL_EVENT_REJECTED;
 		/* An out-of-order historical start/step remains observable, but cannot
 		 * roll back a terminal result or the newest phase of an operation. */
 		if (replacing || !cache->used || ((int32_t)(order - cache->order) > 0 && (!cache->terminal || terminal))) {
-			uint32_t version = next_generation(cache->version);
-			if (!state) power_operation_evidence(tracker, e, order, rx->received_at);
+			if (rest) {
+				rest->version = next_generation(rest->version);
+				rest->notified_generation = 0;
+				output[count - 1].cache_version = rest->version;
+			} else {
+				power_operation_evidence(tracker, e, order, rx->received_at);
+			}
 			uint32_t first_order = replacing || !cache->used ? order : cache->first_order;
-			*cache = (struct event_cache){.event = *e, .last_rx = rx->received_at, .version = version,
+			*cache = (struct event_cache){.event = *e, .last_rx = rx->received_at,
 				.order = order, .first_order = first_order, .used = true, .terminal = terminal};
-			output[count - 1].cache_version = version;
 		}
 	}
  done:
 	k_spin_unlock(&event_lock, key);
-	for (unsigned i = 0; i < count; ++i) deliver(&output[i], true);
+	for (unsigned i = 0; i < count; ++i) deliver(&output[i], true, rx->received_at);
 }
 
 void tracker_events_process(uint32_t now)
@@ -595,23 +605,22 @@ void tracker_events_process(uint32_t now)
 				k_spin_unlock(&event_lock, key);
 				continue;
 			}
-			bool state = i >= OP_COUNT;
-			struct event_cache *cache = state ? &trackers[t].rest[i - OP_COUNT] : &trackers[t].operations[i];
-			uint32_t timeout = state ? TRACKER_EVENT_REST_STALE_MS : TRACKER_EVENT_CAL_SILENCE_MS;
+			struct rest_event_cache *rest = i >= OP_COUNT ? &trackers[t].rest[i - OP_COUNT] : NULL;
+			struct event_cache *cache = rest ? &rest->base : &trackers[t].operations[i];
+			uint32_t timeout = rest ? TRACKER_EVENT_REST_STALE_MS : TRACKER_EVENT_CAL_SILENCE_MS;
 			if (cache->used && !cache->terminal && !cache->stale && (uint32_t)(now - cache->last_rx) >= timeout) {
 				cache->stale = true;
-				out = observation(cache, state ? CAL_REASON_TRANSPORT_SILENCE
+				out = observation(cache, rest ? CAL_REASON_TRANSPORT_SILENCE
 					: silence_reason(&trackers[t], cache, now), now);
 				send = log_event = true;
-			} else if (state && cache->used && !cache->stale && matches(t, cache->event.kind, now)
-			           && cache->notified_generation != subscription_generation) {
+			} else if (rest && cache->used && !cache->stale && matches(t, cache->event.kind, now)
+			           && rest->notified_generation != subscription_generation) {
 				out = (struct delivery){.event = cache->event, .opcode = RCV_HID_OP_TRACKER_OBSERVATION,
-					.generation = subscription_generation, .received_at = cache->last_rx,
-					.cache_version = cache->version};
+					.generation = subscription_generation, .cache_version = rest->version};
 				send = true;
 			}
 			k_spin_unlock(&event_lock, key);
-			if (send) deliver(&out, log_event);
+			if (send) deliver(&out, log_event, now);
 		}
 	}
 	static uint32_t last_diagnostic, reported_drops;
