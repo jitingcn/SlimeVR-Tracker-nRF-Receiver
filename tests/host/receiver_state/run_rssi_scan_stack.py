@@ -66,6 +66,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / 'tdma_loss'))
 from run_stack import load_image, SCRATCH_BASE, SCRATCH_SIZE  # noqa: E402
+from run_startup_stack import esb_stack_layout  # noqa: E402
 
 STOP = SCRATCH_BASE + 0x100
 OUTPUT = SCRATCH_BASE + 0x180
@@ -198,11 +199,8 @@ def replay(path, image, abi, case, soc):
         put_word(log_buffer + lm[field], value)
     put_word(symbol('curr_log_buffer')[0], log_buffer)
     put_word(symbol('timestamp_func')[0], symbol('default_get_timestamp')[0])
-    static_stack = symbol('_k_thread_stack_esb_stats_thread_id')
-    static_data = symbol('_k_thread_data_esb_stats_thread_id')[0]
-    reserved = static_stack[1] - word(static_data + offsets['init_stack_size'])
-    if not 0 < reserved < static_stack[1]:
-        raise ValueError('Invalid architecture reservation from linked static thread')
+    _, esb_storage, esb_budget, _ = esb_stack_layout(symbol, word, offsets)
+    reserved = esb_storage - esb_budget
     budget = stack[1] - reserved
     dispatcher = None
     phase = 'init'

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce a packet rollover between the monitor's sample and its update."""
+"""Exercise packet rollover and clock sampling under the monitor's IRQ lock."""
 from pathlib import Path as _RelayPath
 import sys as _relay_sys
 _relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
@@ -14,23 +14,16 @@ parser.add_argument('--source',type=pathlib.Path,default=here.parents[2]/'src/co
 source=select_relay(parser.parse_args().source.read_text())
 def function(name):
  return extract_block(source,rf'^static void {name}\([^;{{]*\)\s*\{{')
-count=function('packet_stats_count')
-if 'static void packet_stats_monitor(' in source:
- implementation=function('packet_stats_refresh')+'\n'+count+'\n'+function('packet_stats_monitor')
-else:
- # Preserve the old monitor's sampled time and actual loop for regression.
- thread=function('esb_stats_thread')
- old=thread.split('// Update TPS for each tracker',1)[1].split('// Check if detailed stats',1)[0]
- implementation=count+'\nstatic void packet_stats_monitor(struct packet_stats *target) {\nuint64_t now=monitor_sample; tracker_slots[0].stats=*target;\n'+old+'\n*target=tracker_slots[0].stats; }'
+implementation='\n'.join(function(name) for name in (
+ 'packet_stats_refresh', 'packet_stats_count', 'packet_stats_monitor',
+))
 fixture=r'''
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #define TPS_CALCULATION_INTERVAL_MS 1000
-#define MAX_TRACKERS 1
 struct packet_stats { uint64_t last_tps_time,last_packet_time; uint32_t current_tps,packets_in_last_second; };
-static struct { struct packet_stats stats; } tracker_slots[1];
-static uint64_t clock_ms,monitor_sample;
+static uint64_t clock_ms;
 static unsigned locked,clock_reads_locked;
 static unsigned irq_lock(void) { unsigned old=locked;locked=1;return old; }
 static void irq_unlock(unsigned key) { locked=key; }
@@ -38,10 +31,9 @@ static uint64_t k_uptime_get(void) { clock_reads_locked+=locked;return clock_ms;
 '''
 tests=r'''
 int main(void) {
- (void)tracker_slots;(void)irq_lock;(void)irq_unlock;(void)monitor_sample;
  struct packet_stats s={.last_tps_time=1,.packets_in_last_second=120};
- monitor_sample=1000;clock_ms=1001;
- packet_stats_count(&s); /* RX rolled the window after monitor_sample. */
+ clock_ms=1001;
+ packet_stats_count(&s); /* RX rolls the window just before the monitor takes the lock. */
  assert(s.current_tps==120 && s.packets_in_last_second==1 && s.last_tps_time==1001);
  packet_stats_monitor(&s);
  assert(s.current_tps==120 && s.packets_in_last_second==1 && s.last_tps_time==1001);
@@ -55,7 +47,7 @@ int main(void) {
  s=(struct packet_stats){.last_tps_time=UINT64_C(0xffffffff)-500,.packets_in_last_second=120};
  clock_ms=s.last_tps_time+999;packet_stats_monitor(&s);assert(s.packets_in_last_second==120);
  clock_ms++;packet_stats_monitor(&s);assert(s.current_tps==120 && !s.packets_in_last_second);
- puts("TPS windows: stale monitor sample, atomic rollover, idle decay and 64-bit uptime passed");
+ puts("TPS windows: locked clock sampling, atomic rollover, idle decay and 64-bit uptime passed");
 }
 '''
 with tempfile.TemporaryDirectory() as temp:

@@ -19,7 +19,8 @@ SYNC_REPORT_INCLUDE = f'#include "{Path(__file__).resolve().with_name("relay_syn
 
 
 def _function(esb, name):
-    return extract_block(esb, r"^static [\w \t*]+\b" + re.escape(name) + r"\s*\([^;{}]*\)\s*\{")
+    return extract_block(esb, r"^static\s+(?:__attribute__\(\(noinline\)\)\s+)?[\w \t*]+\b"
+                         + re.escape(name) + r"\s*\([^;{}]*\)\s*\{")
 
 
 def relay_declarations(esb, member_diagnostics=True):
@@ -118,7 +119,7 @@ def staging_helpers(esb, recalc=False):
     wire_members = _function(esb, "tdma_wire_members") if "tdma_wire_members(" in esb else ""
     if recalc:
         return "\n\n".join(_function(esb, name) for name in ("esb_relay_ota_held_locked", "tdma_advertised_config") + STAGING_RECALC) + "\n"
-    # ACK-only fixtures have no stats thread: count wakeups instead.
+    # ACK-only fixtures count membership wakes without running the ESB thread.
     return "\n".join((wire_members, _function(esb, "tdma_pack_config"), _function(esb, "tdma_staged_pong_mask"),
                       "static unsigned tdma_membership_wake_gives;",
                       "#define k_sem_give(sem) ((void)(sem), tdma_membership_wake_gives++)",

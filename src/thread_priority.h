@@ -7,7 +7,7 @@
  * App preempt ladder (keep gaps small; NUM_PREEMPT_PRIORITIES=15):
  *   1  Relay control — radio deadlines
  *   3  Relay HID and learning
- *   7  ESB housekeeping — above UI / flash / logging
+ *   7  ESB housekeeping, TDMA and stats — above UI / flash / logging
  *   8  UI + light services, including main after early init (button and USB)
  *   9  Background (flash, NVS, long scans)
  */
@@ -17,7 +17,6 @@
 
 #define ESB_THREAD_PRIORITY 7
 
-#define ESB_STATS_THREAD_PRIORITY 8
 #define CONSOLE_THREAD_PRIORITY 8
 #define LED_THREAD_PRIORITY 8
 #define BUTTON_THREAD_PRIORITY 8

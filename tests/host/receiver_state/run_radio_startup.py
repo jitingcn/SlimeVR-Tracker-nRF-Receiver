@@ -31,7 +31,9 @@ admission += '\n' + '\n'.join(function(esb, name) for name in (
     'esb_radio_collection_begin', 'esb_radio_self_ota_begin', 'esb_radio_operation_end',
     'esb_radio_quiesce', 'esb_radio_operation_stop'))
 boot = esb[esb.index('#define HFXO_START_TIMEOUT_MS'):esb.index('/* ESB pipe addresses')]
-boot += '\n' + function(esb, 'esb_thread')
+boot += '\n' + '\n'.join(re.findall(
+    r'^#define (?:ESB_MAINTENANCE_INTERVAL_MS|TPS_MONITOR_INTERVAL_MS)\b[^\n]*', esb, re.M))
+boot += '\n' + '\n'.join(function(esb, name) for name in ('esb_startup', 'esb_maintenance', 'esb_thread'))
 scan_defines = '\n'.join(re.findall(
     r'^#define (?:RSSI_SCAN_(?:FIRST_CHANNEL|LAST_CHANNEL|SAMPLES_PER_CH|SWEEPS|INTER_SWEEP_MS)|RSSI_SAMPLE_MAX)\b[^\n]*',
     scan, re.M))

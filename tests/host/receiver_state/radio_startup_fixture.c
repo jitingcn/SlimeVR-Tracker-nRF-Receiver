@@ -44,6 +44,10 @@ static struct { unsigned STATE, SHORTS; } radio;
 struct k_sem { unsigned count; };
 #define K_SEM_DEFINE(name, count, limit) struct k_sem name = {count}
 #define K_MSEC(ms) (ms)
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+static struct k_sem tdma_membership_wake;
+static int membership_wait(int timeout);
 #define CLOCK_CONTROL_NRF_SUBSYS_HF 0
 #define ONOFF_STATE_OFF 0
 #define ONOFF_STATE_ON 2
@@ -131,6 +135,7 @@ static int onoff_cancel_or_release(struct onoff_manager *mgr, struct onoff_clien
 static void k_sem_give(struct k_sem *sem) { assert(!sem->count); sem->count++; }
 static int k_sem_take(struct k_sem *sem, int timeout)
 {
+    if (sem == &tdma_membership_wake) return membership_wait(timeout);
     assert(timeout > 0 && timeout <= 1000);
     expect_starting();
     if (clock_case == ASYNC || clock_case == COMPLETION_ERROR) {
@@ -178,7 +183,10 @@ static void sys_read(int key, uint8_t *value, unsigned size)
 }
 static uint8_t esb_rf_channel_decode(uint8_t channel) { return channel; }
 static uint8_t esb_get_receiver_channel(void) { return receiver_rf_channel; }
-static uint32_t k_uptime_get_32(void) { return 100; }
+static int64_t now_ms, last_tps_print_time;
+static unsigned waits, membership_updates, monitors;
+static int64_t k_uptime_get(void) { return now_ms; }
+static uint32_t k_uptime_get_32(void) { return (uint32_t)now_ms; }
 static void set_status(int status, bool enabled)
 {
     assert(status == SYS_STATUS_CONNECTION_ERROR && enabled);
@@ -221,12 +229,41 @@ static void esb_start_pairing(void)
     esb_pairing = true;
 }
 static void process_pairing_queue(void) { assert(esb_pairing); }
-static void tracker_events_process(uint32_t now) { assert(now); maintenance++; }
-static void channel_change_poll(void) { assert(radio_startup_state == ESB_RADIO_READY); }
-static void k_msleep(unsigned ms)
+static void tracker_events_process(uint32_t now)
 {
-    if (ms == 100) longjmp(boot_done, 1);  /* End first successful boot-loop iteration. */
+    static const uint32_t expected[] = {100, 200, 300, 425, 525};
+    assert(maintenance < sizeof(expected) / sizeof(*expected) && now == expected[maintenance++]);
+    if (now == 300) now_ms += 125;  /* Storage work overruns the next maintenance deadline. */
 }
+static void channel_change_poll(void) { assert(radio_startup_state == ESB_RADIO_READY); }
+static uint32_t tdma_membership_wait_ms(uint32_t maximum_ms)
+{
+    return membership_updates == 1 ? MIN(maximum_ms, 226U - (uint32_t)now_ms) : maximum_ms;
+}
+static void esb_update_membership(bool policy_due)
+{
+    assert(!policy_due && now_ms == (membership_updates ? 226 : 125));
+    membership_updates++;
+}
+static void esb_stats_monitor(int64_t now)
+{
+    assert(now == 600 && membership_updates == 2);
+    monitors++;
+}
+static int membership_wait(int timeout)
+{
+    static const int expected[] = {100, 75, 26, 74, 0, 100, 75, 25};
+    assert(radio_startup_state == ESB_RADIO_READY);
+    assert(waits < sizeof(expected) / sizeof(*expected) && timeout == expected[waits]);
+    if (++waits == 1) {
+        now_ms += 25;  /* PING wakes the owner and starts a 101 ms cohort. */
+        return 0;
+    }
+    if (waits == sizeof(expected) / sizeof(*expected)) longjmp(boot_done, 1);
+    now_ms += timeout;
+    return timeout ? -EAGAIN : -EBUSY;
+}
+static void k_msleep(unsigned ms) { assert(ms != 100); }
 static void k_yield(void) {}
 /* BOOT */
 
@@ -277,6 +314,8 @@ static void reset(enum clock_case scenario)
     stored_trackers = 0;
     requests = cancels = release_calls = notifications = wait_ms = 0;
     restores = inits = rx_starts = disables = visits = auto_starts = maintenance = status_errors = 0;
+    now_ms = 100;
+    last_tps_print_time = waits = membership_updates = monitors = 0;
     submits = busy_messages = unavailable_messages = startup_error = 0;
     fail_init = fail_rx = fail_disable = false;
 }
@@ -292,6 +331,7 @@ static void expect_failed(int error, bool safely_disabled)
 {
     assert(startup_error == error && status_errors == 1 && !esb_pairing && !auto_starts && !maintenance);
     assert(radio_startup_state == ESB_RADIO_STARTUP_FAILED);
+    assert(!last_tps_print_time && !waits && !membership_updates && !monitors);
     unsigned disables_before = disables;
     for (int i = 0; i < 2; ++i) {
         assert(esb_radio_operation_begin() == -EIO && esb_radio_collection_begin() == -EIO);
@@ -311,7 +351,8 @@ int main(void)
         unsigned expected_refs = scenario == INLINE ? 2 : 1;
         assert(!startup_error && !status_errors && requests == 1 && clock.refs == expected_refs);
         assert(notifications == 1 && !cancels && !wait_ms);
-        assert(esb_pairing && auto_starts == 1 && maintenance == 1 && !esb_channel_is_busy());
+        assert(esb_pairing && auto_starts == 1 && maintenance == 5 && !esb_channel_is_busy());
+        assert(monitors == 1 && last_tps_print_time == 100);
         for (unsigned i = 0; i < 2; ++i) {
             assert(rcv_cmd_rssi_scan() == RCV_HID_ST_STARTED);
             assert(rcv_cmd_rssi_scan() == RCV_HID_ST_EBUSY);

@@ -3,14 +3,15 @@ from pathlib import Path as _RelayPath
 import sys as _relay_sys
 _relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
 from relay_config import select_relay
+from relay_support import _function
 
 from pathlib import Path
 import os,shlex,subprocess,tempfile
 root=Path(__file__).resolve().parents[3]
-src=select_relay((root/'src/connection/esb.c').read_text());a=src.index('static bool relay_control_context_current(');b=src.index('/* The control frame is prepared outside the radio ISR.',a)
-learn_a=src.index('static void relay_learn_update(uint32_t now)\n{')
-learn_b=src.index('\nstatic void esb_stats_thread(void)\n{',learn_a)
-learning=src[learn_a:learn_b]
+src=select_relay((root/'src/connection/esb.c').read_text())
+functions='\n'.join(_function(src, name) for name in (
+    'relay_learn_update', 'relay_control_eligible', 'relay_control_context_current', 'relay_control_plan',
+))
 code=r'''
 #define IRQ_PROBE_BEGIN(name)
 #define IRQ_PROBE_END(name)
@@ -56,7 +57,7 @@ static void encode(uint8_t *wire,const struct relay_control *c){assert(!locked);
 #define relay_plan_snapshot_watch plan_watch
 #define relay_plan_snapshot_grants plan_grants
 #define relay_control_encode encode
-'''+learning+src[a:b].replace('#endif', '')+r'''
+'''+functions+r'''
 int main(void){
  relay_coord_init(&relay_coord);relay_coord.enabled=true;
  for(unsigned i=0;i<11;i++)relay_coord_note_caps(&relay_coord,i,RELAY_INFO_CAPS);

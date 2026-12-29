@@ -11,7 +11,7 @@ typedef struct { unsigned int value; } k_spinlock_key_t;
 
 void esb_set_stats_detailed(uint32_t duration_seconds);
 bool esb_get_stats_detailed_enabled(void);
-static void expire_once(uint64_t now);
+static void expire_once(int64_t now);
 
 enum preemption_action {
 	OBSERVE_PAIR,
@@ -123,7 +123,7 @@ static void log_info(const char *message)
 
 /* PRODUCTION FUNCTIONS */
 
-static void expire_once(uint64_t now)
+static void expire_once(int64_t now)
 {
 /* PRODUCTION EXPIRATION */
 }

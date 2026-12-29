@@ -95,17 +95,14 @@ names = [
     'tdma_membership_wait_ms', 'tdma_slot_ticks_for', 'tdma_staged_pong_mask', 'tdma_defer_wom_locked',
     'tdma_staging_supported_locked',
     'tdma_apply_locked', 'tdma_apply_finish', 'tdma_advertised_config', 'esb_loss_operations_idle',
-    'relay_force_entry_allowed', 'tdma_recalculate',
-    'tracker_store_restore', 'tracker_slot_reset', 'esb_add_pair', 'esb_pop_pair',
+    'relay_force_entry_allowed', 'tdma_recalculate', 'esb_update_membership',
+    'tracker_store_restore', 'tracker_slot_reset', 'tdma_revoke_pairings', 'tracker_add_pair_locked',
+    'esb_add_pair', 'esb_pop_pair',
     'relay_auto_ladder_paused', 'esb_relay_set_mode', 'esb_relay_ota_query', 'esb_relay_ota_suspend', 'esb_relay_ota_end',
     'relay_control_eligible', 'decision_accept',
     'packet_stats_refresh', 'packet_stats_count', 'check_packet_sequence',
 ]
-if 'tracker_add_pair_locked(' in function('esb_add_pair'):
-    names.insert(names.index('esb_add_pair'), 'tracker_add_pair_locked')
 functions = [function(name) for name in names]
-if 'tdma_revoke_pairings(' in function('esb_pop_pair'):
-    functions.insert(0, function('tdma_revoke_pairings'))
 functions.append('static uint32_t sys_get_be32(const uint8_t *p) {\n'
                  'return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | '
                  '((uint32_t)p[2] << 8) | p[3];\n}\n')
@@ -117,10 +114,6 @@ functions.append('static bool host_validated_ping(void) {\n'
                  'uint32_t errors = id < MAX_TRACKERS ? tracker_slots[id].crc_error_count : 0;\n'
                  'esb_receive_ping(&rx_payload, (uint32_t)k_uptime_ticks());\n'
                  'return id < MAX_TRACKERS && tracker_slots[id].crc_error_count == errors;\n}')
-owner = function('esb_stats_thread')
-early_wake = extract_block(owner, r'^[ \t]*if \(\(int64_t\)now < next_monitor_time\)\s*\{')
-functions.append('static void host_early_owner_wake(uint64_t now, int64_t next_monitor_time) {\n'
-                 'do {\n' + early_wake + '\n} while (0);\n}')
 functions.append('static void host_forget_id(uint8_t id) {\n'
                  'unsigned int key = irq_lock();\n'
                  'tdma_shadow_forget_tracker(id); irq_unlock(key);\n}')

@@ -42,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / 'tdma_loss'))
 from run_stack import load_image, SCRATCH_BASE, SCRATCH_SIZE  # noqa: E402
-from run_startup_stack import fixture, PAGE_SIZE, ROSTER_ID  # noqa: E402
+from run_startup_stack import esb_stack_layout, fixture, PAGE_SIZE, ROSTER_ID  # noqa: E402
 
 INSTRUCTION_LIMIT = 4_000_000
 EXCEPTION_RESERVE = 32
@@ -109,10 +109,6 @@ def replay(path, image, target, command, fillers):
             raise ValueError(f'Ambiguous/missing ELF symbol {name}: {matches}')
         return matches.pop()
 
-    # The linked ABI reports its own architecture-reserved stack bytes: a
-    # K_THREAD_DEFINE stack object is the requested size plus that reservation.
-    stats_stack = symbol('_k_thread_stack_esb_stats_thread_id')
-    stats_thread = symbol('_k_thread_data_esb_stats_thread_id')[0]
     machine = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     for start in (0, 0x10000000, 0x20000000, 0x40000000, 0xE0000000, SCRATCH_BASE):
         machine.mem_map(start, 0x100000)
@@ -124,9 +120,8 @@ def replay(path, image, target, command, fillers):
     def word(address):
         return struct.unpack('<I', machine.mem_read(address, 4))[0]
 
-    reserved = stats_stack[1] - word(stats_thread + offsets['init_stack_size'])
-    if not 0 < reserved < stats_stack[1]:
-        raise ValueError('Linked threads do not expose a usable stack reservation')
+    _, esb_storage, esb_budget, _ = esb_stack_layout(symbol, word, offsets)
+    reserved = esb_storage - esb_budget
     entry_name, stack_name = (('handle_output_report', 'sys_work_q_stack')
                               if target == 'hid' else
                               ('console_thread', 'console_thread_stack'))

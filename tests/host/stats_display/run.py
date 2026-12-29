@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the receiver's detailed-stats state using extracted C source.
 
-The stats-thread fragment is delimited by its display_expired declaration and
+The monitor fragment is delimited by its display_expired declaration and
 its if (display_expired) log block. State accesses are instrumented to model an
 interrupt attempting to observe the pair while the display spinlock is held.
 """
@@ -48,7 +48,8 @@ def declaration(name):
 def function(name):
     return extract_block(
         source,
-        rf'^(?:static\s+)?(?:bool|void)\s+{re.escape(name)}\([^;{{]*\)\s*\{{',
+        r'^(?:static\s+)?(?:__attribute__\(\(noinline\)\)\s+)?'
+        rf'(?:bool|void)\s+{re.escape(name)}\([^;{{]*\)\s*\{{',
     )
 
 
@@ -68,13 +69,13 @@ def instrument(body, required):
     return body
 
 
-thread = function('esb_stats_thread')
-start = unique(r'^[ \t]*bool\s+display_expired\s*=\s*false\s*;', thread)
-log_block = extract_block(thread, r'^[ \t]*if\s*\(\s*display_expired\s*\)\s*\{')
-end = thread.find(log_block, start.end())
+monitor = function('esb_stats_monitor')
+start = unique(r'^[ \t]*bool\s+display_expired\s*=\s*false\s*;', _code_mask(monitor))
+log_block = extract_block(monitor, r'^[ \t]*if\s*\(\s*display_expired\s*\)\s*\{')
+end = monitor.find(log_block, start.end())
 if end < 0:
     raise ValueError('Expiration log block must follow the display_expired declaration')
-expiration = thread[start.start():end + len(log_block)]
+expiration = monitor[start.start():end + len(log_block)]
 
 enabled = 'stats_detailed_enabled'
 deadline = 'stats_detailed_end_time'

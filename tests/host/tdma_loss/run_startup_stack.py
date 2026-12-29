@@ -3,13 +3,14 @@
 
     uv run --with unicorn --with pyelftools run_startup_stack.py PATH/zephyr.elf
 
-Imports the existing stats replay's ELF/DWARF loader. Executes real NVS mount
-on a separate init stack, then real z_thread_entry -> esb_thread -> roster/NVS,
-including the nRF flash READ driver and libc. Stops at radio initialization,
-after roster publication, RF-channel read and startup logs, before RF hardware.
+Executes real NVS mount on a separate init stack, then real z_thread_entry ->
+esb_thread -> esb_startup -> roster/NVS, including the nRF flash READ driver
+and libc. Startup cases stop at radio initialization. The pairing case models
+radio success, an active pairing session, one queued packet, semaphore and LED
+operations, and runs through maintenance to the first membership wait.
 Fixtures are real NVS data/ATE bytes, not mocked nvs_read return values.
 
-Only clock startup, OS mutexes, uptime, TLS, log allocation/finalization, flash
+Clock startup, OS mutexes, uptime, TLS, log allocation/finalization, flash
 page geometry and flash WRITE/ERASE device leaves are modeled. No NVS/roster
 function is replaced. Measured depth is a LOWER BOUND; replaced leaf frames,
 preemption/context switching, full boot and RF operation are not covered.
@@ -62,8 +63,19 @@ def structure_members(path, name):
     raise ValueError(f'Missing DWARF layout for {name}')
 
 
-def crc8(data):
-    value = 0xff
+def esb_stack_layout(symbol, word, offsets):
+    stack, storage = symbol('_k_thread_stack_esb_thread_id')
+    thread = symbol('_k_thread_data_esb_thread_id')[0]
+    budget = word(thread + offsets['init_stack_size'])
+    entry = word(thread + offsets['init_entry'])
+    if word(thread + offsets['init_stack']) != stack or entry != symbol('esb_thread')[0]:
+        raise ValueError('Linked ESB thread initializer does not match its stack/entry')
+    if budget != 2048 or storage <= budget:
+        raise ValueError(f'Expected 2048 usable ESB bytes plus guard, got {budget} of {storage}')
+    return stack, storage, budget, entry
+
+
+def crc8(data, value=0xff):
     for byte in data:
         value ^= byte
         for _ in range(8):
@@ -71,19 +83,38 @@ def crc8(data):
     return value
 
 
-def fixture(records):
-    """One open sector, packed data upward and CRC-valid ATEs downward."""
-    flash = bytearray(b'\xff' * (PAGE_SIZE * SECTORS))
+def _sector(records, closed=False):
+    flash = bytearray(b'\xff' * PAGE_SIZE)
     data_at = 0
     ate_at = PAGE_SIZE - 16  # final eight bytes reserved for the close ATE
     # A GC-done marker is normal on a freshly initialized NVS sector.
     for key, data in [(0xffff, b''), *records]:
+        if data_at + len(data) > ate_at:
+            raise ValueError('NVS fixture data overlaps its ATEs')
         flash[data_at:data_at + len(data)] = data
         ate = struct.pack('<HHHB', key, data_at, len(data), 0xff)
         flash[ate_at:ate_at + 8] = ate + bytes([crc8(ate)])
         data_at += (len(data) + 3) & ~3
         ate_at -= 8
+    if closed:
+        ate = struct.pack('<HHHB', 0xffff, ate_at + 8, 0, 0xff)
+        flash[-8:] = ate + bytes([crc8(ate)])
     return bytes(flash)
+
+
+def fixture(records):
+    return _sector(records) + b'\xff' * (PAGE_SIZE * (SECTORS - 1))
+
+
+def _gc_fixture(records, channel):
+    """Fill the open sector so the next roster write collects a live channel."""
+    # Sectors 0 and 1 are closed, 2 has under 98 bytes left, 3 is the spare.
+    # The same padding key in all three sectors leaves only the channel to move.
+    used = sum(8 + ((len(data) + 3) & ~3) for _, data in records)
+    return (_sector([(1000, bytes(PAGE_SIZE - 64)), channel], closed=True)
+            + _sector([(1000, b'\x55' * (PAGE_SIZE - 64))], closed=True)
+            + _sector([(1000, bytes(PAGE_SIZE - used - 64)), *records])
+            + b'\xff' * PAGE_SIZE)
 
 
 def replay(path, image, scenario, count):
@@ -111,24 +142,25 @@ def replay(path, image, scenario, count):
     def putword(address, value):
         machine.mem_write(address, struct.pack('<I', value))
 
+    pairing = scenario == 'pair_gc'
+    gc = scenario in ('legacy_gc', 'pair_gc')
+    initial = count - int(pairing)
     addresses = [0x123456780001 + i for i in range(count)]
-    roster = bytes([1, count]) + b''.join(addr.to_bytes(6, 'little') for addr in addresses)
-    roster += bytes(6 * (16 - count))
-    records = [(ROSTER_ID, roster)] if scenario == 'valid' else (
-        [(1, bytes([count]))] + [(3 + i, struct.pack('<Q', addr))
-                               for i, addr in enumerate(addresses)]
-        if scenario == 'legacy' else [])
-    # Persist an encoded channel too, exercising the second startup NVS read.
-    records.append((259, b'\x00'))
-    flash_bytes = fixture(records)
-    stack, storage = symbol('_k_thread_stack_esb_thread_id')
-    thread = symbol('_k_thread_data_esb_thread_id')[0]
-    budget = word(thread + offsets['init_stack_size'])
-    entry = word(thread + offsets['init_entry'])
-    if word(thread + offsets['init_stack']) != stack or entry != symbol('esb_thread')[0]:
-        raise ValueError('Linked ESB thread initializer does not match its stack/entry')
-    if not 0 < budget <= storage:
-        raise ValueError('Invalid linked stack budget')
+
+    def roster_record(n):
+        return (bytes([1, n]) + b''.join(addr.to_bytes(6, 'little') for addr in addresses[:n])
+                + bytes(6 * (16 - n)))
+
+    roster = roster_record(count)
+    channel = (259, b'\x00')
+    records = []
+    if scenario == 'valid' or pairing:
+        records.append((ROSTER_ID, roster_record(initial)))
+    elif scenario in ('legacy', 'legacy_gc'):
+        records.append((1, bytes([count])))
+        records.extend((3 + i, struct.pack('<Q', addr)) for i, addr in enumerate(addresses))
+    flash_bytes = _gc_fixture(records, channel) if gc else fixture([*records, channel])
+    stack, storage, budget, entry = esb_stack_layout(symbol, word, offsets)
     top = stack + storage
     lowest = top
     phase = 'mount'
@@ -139,8 +171,12 @@ def replay(path, image, scenario, count):
     instructions = 0
     allocated = SCRATCH_BASE + 0x1000
     flash_offset = None
-    writes = 0
+    writes = Counter()
+    erases = Counter()
     reached_radio = False
+    startup_return = None
+    pair_delivered = False
+    maintenance_lowest = top
 
     def ret(value=0):
         machine.reg_write(UC_ARM_REG_R0, value & 0xffffffff)
@@ -148,10 +184,19 @@ def replay(path, image, scenario, count):
         machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
 
     def hook(cpu, pc, size, unused):
-        nonlocal lowest, deepest, instructions, allocated, flash_offset, writes, reached_radio
+        nonlocal lowest, deepest, instructions, allocated, flash_offset, reached_radio
+        nonlocal phase, startup_return, pair_delivered, maintenance_lowest
         instructions += 1
-        if phase == 'startup':
+        if pairing and pc == startup_return:
+            if not reached_radio or cpu.reg_read(UC_ARM_REG_R0) != 1:
+                raise RuntimeError('Startup did not return radio success')
+            phase = 'maintenance'
+            startup_return = None
+            cpu.mem_write(symbol('esb_pairing')[0], b'\x01')
+        if phase in ('startup', 'maintenance'):
             sp = cpu.reg_read(UC_ARM_REG_SP)
+            if phase == 'maintenance':
+                maintenance_lowest = min(maintenance_lowest, sp)
             if sp < lowest:
                 lowest, deepest = sp, recent[-16:]
         name = functions.get(pc)
@@ -163,11 +208,33 @@ def replay(path, image, scenario, count):
         del recent[:-24]
         if any(text in base for text in ('assert', 'fatal', 'fault')):
             raise RuntimeError(f'Unexpected firmware failure: {name}')
+        if base == 'esb_startup':
+            startup_return = cpu.reg_read(UC_ARM_REG_LR) & ~1
+            return
         if base == 'esb_initialize_internal' and phase == 'startup':
             reached_radio = True
+            if not pairing:
+                cpu.emu_stop()
+                return
+            if cpu.mem_read(symbol('stored_trackers')[0], 1)[0] != initial:
+                raise RuntimeError('Pairing did not start with the seeded roster')
+            ret()
+        elif pairing and base in ('esb_start_rx', 'k_sem_give', 'z_impl_k_sem_give', 'set_led'):
+            ret()
+        elif phase == 'maintenance' and base in ('k_msgq_get', 'z_impl_k_msgq_get'):
+            if cpu.reg_read(UC_ARM_REG_R0) == symbol('esb_pairing_msgq')[0] and not pair_delivered:
+                address = addresses[-1].to_bytes(6, 'little')
+                packet = bytes([crc8(address, 7) or 8, 0]) + address
+                cpu.mem_write(cpu.reg_read(UC_ARM_REG_R1), packet)
+                pair_delivered = True
+                ret()
+            else:
+                ret(-42)  # -ENOMSG for an empty nonblocking queue
+        elif phase == 'maintenance' and base in ('k_sem_take', 'z_impl_k_sem_take'):
+            if cpu.reg_read(UC_ARM_REG_R0) != symbol('tdma_membership_wake')[0]:
+                raise RuntimeError('Unexpected semaphore wait during pairing')
             cpu.emu_stop()
-            return
-        if base == 'flash_get_page_info':
+        elif base == 'flash_get_page_info':
             offset, info = cpu.reg_read(UC_ARM_REG_R1), cpu.reg_read(UC_ARM_REG_R2)
             if flash_offset is None:
                 flash_offset = offset
@@ -189,10 +256,12 @@ def replay(path, image, scenario, count):
                 if any((a & b) != b for a, b in zip(old, data)):
                     raise RuntimeError('NVS attempted a zero-to-one flash write')
                 cpu.mem_write(offset, data)
-                if phase == 'startup':
-                    writes += 1
+                writes[phase] += 1
             else:
+                if gc and (offset != flash_offset or length != PAGE_SIZE):
+                    raise RuntimeError('GC did not erase the oldest NVS sector')
                 cpu.mem_write(offset, b'\xff' * length)
+                erases[phase] += 1
             ret()
         elif base in ('clocks_start', 'k_mutex_init', 'k_mutex_lock', 'k_mutex_unlock',
                       'z_impl_k_mutex_lock', 'z_impl_k_mutex_unlock',
@@ -243,11 +312,22 @@ def replay(path, image, scenario, count):
             raise RuntimeError('Roster was not marked ready')
         # LTO may inline nvs_read_hist into sys_read_checked. Require the read
         # boundary, real ATE walk and flash access, not a separate call frame.
-        for required in ('tracker_store_restore', 'sys_read_checked', 'nvs_prev_ate', 'flash_nrf_read'):
+        for required in ('z_thread_entry', 'esb_thread', 'esb_startup', 'tracker_store_restore',
+                         'sys_read_checked', 'nvs_prev_ate', 'flash_nrf_read'):
             if not calls[f'startup:{required}']:
                 raise RuntimeError(f'Required real linked path not executed: {required}')
-        if scenario != 'valid' and not writes:
-            raise RuntimeError('Migration did not write a transactional roster')
+        if pairing and (not pair_delivered or not any(
+                modeled[f'maintenance:{name}'] for name in ('k_sem_take', 'z_impl_k_sem_take'))):
+            raise RuntimeError('Pairing maintenance did not complete before the membership wait')
+        if scenario != 'valid' and not writes[phase]:
+            raise RuntimeError('Roster transaction did not write flash')
+        if gc:
+            for required in ('tracker_roster_save', 'sys_write_checked', 'nvs_gc',
+                             'nvs_flash_erase_sector', 'nvs_flash_data_al_wrt', 'nvs_flash_ate_wrt'):
+                if not calls[f'{phase}:{required}']:
+                    raise RuntimeError(f'Missing linked GC path in {phase}: {required}')
+            if erases[phase] != 1:
+                raise RuntimeError(f'Expected a physical sector erase in {phase}')
         # Read the committed result back through linked NVS, independently of
         # the published RAM roster. Exclude this separate caller from depth.
         phase = 'readback'
@@ -256,6 +336,11 @@ def replay(path, image, scenario, count):
                 or machine.reg_read(UC_ARM_REG_R0) != len(roster)
                 or bytes(machine.mem_read(READBACK, len(roster))) != roster):
             raise RuntimeError('NVS roster readback differs from the expected committed record')
+        if gc:
+            run(symbol('sys_read_checked')[0], (channel[0], READBACK, 1, 0), INIT_TOP)
+            if (machine.reg_read(UC_ARM_REG_PC) != STOP or machine.reg_read(UC_ARM_REG_R0) != 1
+                    or machine.mem_read(READBACK, 1) != channel[1]):
+                raise RuntimeError('GC failed to preserve the RF channel from the erased sector')
     except (UcError, RuntimeError, ValueError) as exc:
         failures.append(str(exc))
     used = top - lowest
@@ -269,7 +354,11 @@ def replay(path, image, scenario, count):
         'measured_thread_stack_lower_bound': used,
         'basic_exception_frame_reserve': EXCEPTION_RESERVE,
         'headroom_after_basic_exception_frame': budget - used - EXCEPTION_RESERVE,
-        'startup_flash_writes': writes, 'executed_functions': dict(calls),
+        'startup_flash_writes': writes['startup'], 'startup_flash_erases': erases['startup'],
+        'maintenance_flash_writes': writes['maintenance'],
+        'maintenance_flash_erases': erases['maintenance'],
+        'measured_maintenance_stack_lower_bound': top - maintenance_lowest if pairing else None,
+        'executed_functions': dict(calls),
         'modeled_leaves': dict(modeled), 'instructions': instructions,
         'deepest_recent_functions': deepest, 'failures': failures,
     }
@@ -281,7 +370,8 @@ def main():
     args = parser.parse_args()
     image = load_image(args.elf)
     results = [replay(args.elf, image, scenario, count) for scenario, count in
-               [('valid', 1), ('valid', 16), ('absent', 0), ('legacy', 16)]]
+               [('valid', 1), ('valid', 16), ('absent', 0), ('legacy', 16),
+                ('legacy_gc', 16), ('pair_gc', 16)]]
     print(json.dumps({'elf': str(args.elf), 'cases': results}, indent=2))
     return int(any(result['failures'] for result in results))
 

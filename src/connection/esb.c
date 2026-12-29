@@ -1181,9 +1181,8 @@ static uint32_t tdma_admissible_mask(uint32_t desired)
 	return selected;
 }
 
-/* How long the stats owner may sleep while a membership change is pending.
- * A staged layout cannot be applied before its activation tick, so an
- * expired cohort deadline must not turn that wait into a busy loop. */
+/* A staged layout cannot be applied before its activation tick, even if
+ * the membership cohort deadline has already expired. */
 static uint32_t tdma_membership_wait_ms(uint32_t maximum_ms)
 {
 	unsigned int key = irq_lock();
@@ -1210,7 +1209,7 @@ static uint32_t tdma_membership_wait_ms(uint32_t maximum_ms)
 
 /* Layout tuple a PONG to `id` carries (ISR or irq_lock): a staged layout
  * past its activation tick is already the truth for the trackers, even before
- * the stats thread applies it; wake that thread to do so. */
+ * the ESB thread applies it; wake that thread to do so. */
 static uint32_t tdma_advertised_config(uint8_t id, uint32_t now_ticks)
 {
 	if (id >= MAX_TRACKERS) {
@@ -1938,6 +1937,7 @@ void esb_auto_loss_rebase(struct esb_auto_loss_snapshot *out)
 #define STATS_PRINT_INTERVAL_MS 1000     // Print detailed statistics every 1 second (when enabled)
 #define TPS_CALCULATION_INTERVAL_MS 1000 // Calculate TPS every second
 #define TPS_MONITOR_INTERVAL_MS 500
+#define ESB_MAINTENANCE_INTERVAL_MS 100
 
 // Statistics display control
 static struct k_spinlock stats_display_lock;
@@ -2471,19 +2471,7 @@ static void tdma_check_slot(uint8_t tracker_id, uint32_t rx_ticks, int8_t rssi)
 #endif
 #endif
 
-static void esb_stats_thread(void);
-/* The loss snapshot is inlined into this thread under LTO. TDMA log packaging
- * alone exceeds the former 512-byte stack; leave room for kernel/IRQ frames. */
-#if defined(CONFIG_RELAY)
-/* Linked policy + caller use 816 bytes before leaf calls/context saves. */
-K_THREAD_DEFINE(esb_stats_thread_id, 1536, esb_stats_thread, NULL, NULL, NULL, ESB_STATS_THREAD_PRIORITY, 0, 0);
-#else
-K_THREAD_DEFINE(esb_stats_thread_id, 1024, esb_stats_thread, NULL, NULL, NULL, ESB_STATS_THREAD_PRIORITY, 0, 0);
-#endif
-
 static void esb_thread(void);
-/* LTO startup frames plus transactional roster restore/NVS reads leave only
- * 16 bytes of the former 1024-byte stack, before deeper calls/exception entry. */
 K_THREAD_DEFINE(esb_thread_id, 2048, esb_thread, NULL, NULL, NULL, ESB_THREAD_PRIORITY, 0, 0);
 
 static bool esb_parse_pair(const uint8_t packet[8]);
@@ -2744,7 +2732,7 @@ static void relay_auto_policy_update(uint16_t members, uint32_t planned_power_do
 	}
 }
 
-/* Only the statistics thread calls this. Policy may use a slightly older
+/* Only the ESB thread calls this. Policy may use a slightly older
  * observation, but must never publish across a membership/session change. */
 static void relay_learn_update(uint32_t now)
 {
@@ -2802,159 +2790,122 @@ static void relay_learn_update(uint32_t now)
 }
 
 #endif
-static void esb_stats_thread(void)
+
+static void esb_update_membership(bool policy_due)
 {
-	last_tps_print_time = k_uptime_get();
-	int64_t next_monitor_time = last_tps_print_time + TPS_MONITOR_INTERVAL_MS;
-
-	while (1) {
-		int64_t until_monitor = next_monitor_time - k_uptime_get();
-		uint32_t wait_ms = until_monitor > 0
-			? MIN((uint32_t)until_monitor, TPS_MONITOR_INTERVAL_MS) : 0;
-		wait_ms = tdma_membership_wait_ms(wait_ms);
-		(void)k_sem_take(&tdma_membership_wake, K_MSEC(wait_ms));
-
-		uint64_t now = (uint64_t)k_uptime_get();
-		if ((int64_t)now < next_monitor_time) {
-			k_mutex_lock(&tracker_store_lock, K_FOREVER);
-			tdma_shadow_update(k_uptime_get_32());
-			tdma_recalculate(false);
+	k_mutex_lock(&tracker_store_lock, K_FOREVER);
+	int64_t now = k_uptime_get();
+	tdma_shadow_update((uint32_t)now);
+	if (policy_due) {
+		tdma_loss_controller_tick(now);
+	}
+	tdma_recalculate(false);
 #if defined(CONFIG_RELAY)
-			unsigned int progress_key = irq_lock();
-			relay_member_diag.recalc_ms = k_uptime_get_32();
-			relay_member_diag.recalculations++;
-			irq_unlock(progress_key);
+	unsigned int progress_key = irq_lock();
+	relay_member_diag.recalc_ms = k_uptime_get_32();
+	relay_member_diag.recalculations++;
+	irq_unlock(progress_key);
 #endif
-			k_mutex_unlock(&tracker_store_lock);
-			continue;
-		}
-		next_monitor_time = (int64_t)now + TPS_MONITOR_INTERVAL_MS;
+	if (policy_due) {
+		/* Reconcile uses irq_lock only; never take test_all_mutex under tracker_store_lock. */
+		test_all_reconcile(now);
+	}
+	k_mutex_unlock(&tracker_store_lock);
+}
 
+/* Keep the Relay snapshot off the roster/NVS call paths under LTO. */
+static __attribute__((noinline)) void esb_stats_monitor(int64_t now)
+{
 #if defined(CONFIG_RELAY)
-		/* Relay decisions every window, before the layout pass below picks
-		 * up any change in forwarding slots. OTA runs on direct links only,
-		 * so the coordinator pauses (and releases every role) meanwhile. */
-		{
-			uint32_t planned_power_down = tracker_events_power_down_mask(
-				k_uptime_get_32(), TDMA_SHADOW_LEAVE_GRACE_MS + 2U * RC_LAYOUT_MAX_ACTIVATION_MS
-					+ TDMA_RECONFIG_MIN_MS + 2U * TPS_MONITOR_INTERVAL_MS
-			);
-			unsigned int relay_key = irq_lock();
-			IRQ_PROBE_BEGIN(tick);
-			enum relay_mode mode = relay_user_mode;
-			int64_t relay_now = k_uptime_get();
-			uint32_t relay_now_ms = (uint32_t)relay_now;
-			bool ota_held = esb_relay_ota_held_locked(relay_now);
-			bool relay_enabled = mode != RELAY_MODE_OFF && !ota_held;
-			if (relay_enabled != relay_coord.enabled) {
-				relay_coord_set_enabled(&relay_coord, relay_enabled);
-				if (relay_enabled) {
-					relay_coord_fence_native(&relay_coord, relay_now_ms);
-				}
-			}
-			bool was_engaged = relay_coord.auto_engaged;
-			if (ota_held) {
-				relay_member_diag.planned_power_down_mask = planned_power_down & tdma_active_mask;
-				relay_query_protected_mask &= ~relay_member_diag.planned_power_down_mask;
+	/* Decide forwarding slots before the layout pass. OTA uses direct links only. */
+	{
+		uint32_t planned_power_down = tracker_events_power_down_mask(
+			k_uptime_get_32(), TDMA_SHADOW_LEAVE_GRACE_MS + 2U * RC_LAYOUT_MAX_ACTIVATION_MS
+				+ TDMA_RECONFIG_MIN_MS + 2U * TPS_MONITOR_INTERVAL_MS
+		);
+		unsigned int relay_key = irq_lock();
+		IRQ_PROBE_BEGIN(tick);
+		enum relay_mode mode = relay_user_mode;
+		int64_t relay_now = k_uptime_get();
+		uint32_t relay_now_ms = (uint32_t)relay_now;
+		bool ota_held = esb_relay_ota_held_locked(relay_now);
+		bool relay_enabled = mode != RELAY_MODE_OFF && !ota_held;
+		if (relay_enabled != relay_coord.enabled) {
+			relay_coord_set_enabled(&relay_coord, relay_enabled);
+			if (relay_enabled) {
 				relay_coord_fence_native(&relay_coord, relay_now_ms);
-			} else {
-				(void)relay_coord_tick(&relay_coord, (uint16_t)tdma_active_mask, relay_now_ms);
-				struct esb_auto_loss_snapshot auto_evidence;
-				esb_get_auto_loss_snapshot(&auto_evidence);
-				relay_auto_policy_update((uint16_t)tdma_active_mask, planned_power_down,
-					relay_now_ms, auto_evidence.relay_eligible);
-			}
-			if (mode != RELAY_MODE_AUTO) {
-				relay_coord.auto_exit_pending = false;
-			}
-			bool engaged = relay_coord.auto_engaged;
-			IRQ_PROBE_END(tick);
-			irq_unlock(relay_key);
-			if (mode == RELAY_MODE_AUTO && was_engaged != engaged) {
-				LOG_INF("relay auto %s cap=%u",
-					engaged ? "ENTER" : "EXIT", tdma_cap_level);
 			}
 		}
-
-		/* Proof can invalidate both incumbents in this 500 ms window.
-		 * Refill choices now, not at the next one-second TPS report. */
-		relay_learn_update(k_uptime_get_32());
-
-#endif
-		for (int i = 0; i < MAX_TRACKERS; i++) {
-			packet_stats_monitor(&tracker_slots[i].stats);
-		}
-
-		// Check if detailed stats should be auto-disabled
-		bool display_expired = false;
-		k_spinlock_key_t display_key = k_spin_lock(&stats_display_lock);
-		if (stats_detailed_enabled && stats_detailed_end_time > 0 && now >= stats_detailed_end_time) {
-			stats_detailed_enabled = false;
-			stats_detailed_end_time = 0;
-			display_expired = true;
-		}
-		k_spin_unlock(&stats_display_lock, display_key);
-		if (display_expired) {
-			LOG_INF("Detailed stats auto-disabled");
-		}
-
-		// Print total TPS every second (always)
-		if (now - last_tps_print_time >= TPS_CALCULATION_INTERVAL_MS) {
-			uint32_t total_tps = 0;
-			for (int i = 0; i < MAX_TRACKERS; i++) {
-				total_tps += tracker_slots[i].stats.current_tps;
-			}
-			LOG_INF("Total TPS: %u", total_tps);
-			last_tps_print_time = now;
-
-			k_mutex_lock(&tracker_store_lock, K_FOREVER);
-			int64_t policy_now = k_uptime_get();
-			tdma_shadow_update((uint32_t)policy_now);
-			tdma_loss_controller_tick(policy_now);
-			tdma_recalculate(false);
-#if defined(CONFIG_RELAY)
-			unsigned int progress_key = irq_lock();
-			relay_member_diag.recalc_ms = k_uptime_get_32();
-			relay_member_diag.recalculations++;
-			irq_unlock(progress_key);
-#endif
-			test_all_reconcile(policy_now);
-			k_mutex_unlock(&tracker_store_lock);
+		bool was_engaged = relay_coord.auto_engaged;
+		if (ota_held) {
+			relay_member_diag.planned_power_down_mask = planned_power_down & tdma_active_mask;
+			relay_query_protected_mask &= ~relay_member_diag.planned_power_down_mask;
+			relay_coord_fence_native(&relay_coord, relay_now_ms);
 		} else {
-			k_mutex_lock(&tracker_store_lock, K_FOREVER);
-			tdma_shadow_update(k_uptime_get_32());
-			tdma_recalculate(false);
-#if defined(CONFIG_RELAY)
-			unsigned int progress_key = irq_lock();
-			relay_member_diag.recalc_ms = k_uptime_get_32();
-			relay_member_diag.recalculations++;
-			irq_unlock(progress_key);
+			(void)relay_coord_tick(&relay_coord, (uint16_t)tdma_active_mask, relay_now_ms);
+			struct esb_auto_loss_snapshot auto_evidence;
+			esb_get_auto_loss_snapshot(&auto_evidence);
+			relay_auto_policy_update((uint16_t)tdma_active_mask, planned_power_down,
+				relay_now_ms, auto_evidence.relay_eligible);
+		}
+		if (mode != RELAY_MODE_AUTO) {
+			relay_coord.auto_exit_pending = false;
+		}
+		bool engaged = relay_coord.auto_engaged;
+		IRQ_PROBE_END(tick);
+		irq_unlock(relay_key);
+		if (mode == RELAY_MODE_AUTO && was_engaged != engaged) {
+			LOG_INF("relay auto %s cap=%u",
+				engaged ? "ENTER" : "EXIT", tdma_cap_level);
+		}
+	}
+
+	/* Proof can invalidate both incumbents in this 500 ms window.
+	 * Refill choices now, not at the next one-second TPS report. */
+	relay_learn_update(k_uptime_get_32());
 #endif
-			k_mutex_unlock(&tracker_store_lock);
+	for (int i = 0; i < MAX_TRACKERS; i++) {
+		packet_stats_monitor(&tracker_slots[i].stats);
+	}
+
+	bool display_expired = false;
+	k_spinlock_key_t display_key = k_spin_lock(&stats_display_lock);
+	if (stats_detailed_enabled && stats_detailed_end_time > 0 && now >= stats_detailed_end_time) {
+		stats_detailed_enabled = false;
+		stats_detailed_end_time = 0;
+		display_expired = true;
+	}
+	k_spin_unlock(&stats_display_lock, display_key);
+	if (display_expired) {
+		LOG_INF("Detailed stats auto-disabled");
+	}
+
+	bool policy_due = now - last_tps_print_time >= TPS_CALCULATION_INTERVAL_MS;
+	if (policy_due) {
+		uint32_t total_tps = 0;
+		for (int i = 0; i < MAX_TRACKERS; i++) {
+			total_tps += tracker_slots[i].stats.current_tps;
+		}
+		LOG_INF("Total TPS: %u", total_tps);
+		last_tps_print_time = now;
+	}
+	esb_update_membership(policy_due);
+
+	if (esb_get_stats_detailed_enabled()) {
+		static int64_t last_detailed_log_time = 0;
+		if (last_detailed_log_time == 0) {
+			last_detailed_log_time = now;
 		}
 
-		// Print detailed stats only when enabled
-		if (esb_get_stats_detailed_enabled()) {
-			static int64_t last_detailed_log_time = 0;
-			if (last_detailed_log_time == 0) {
-				last_detailed_log_time = now;
-			}
-
-			if (now - last_detailed_log_time >= STATS_PRINT_INTERVAL_MS) {
-				bool has_data = false;
-				for (int i = 0; i < MAX_TRACKERS; i++) {
-					if (tracker_slots[i].stats.total_received > 0) {
-						has_data = true;
-						break;
-					}
-				}
-
-				if (has_data) {
+		if (now - last_detailed_log_time >= STATS_PRINT_INTERVAL_MS) {
+			for (int i = 0; i < MAX_TRACKERS; i++) {
+				if (tracker_slots[i].stats.total_received > 0) {
 					LOG_INF("=== Packet Statistics ===");
 					print_tracker_stats_batch();
+					break;
 				}
-				last_detailed_log_time = now;
 			}
+			last_detailed_log_time = now;
 		}
 	}
 }
@@ -6954,14 +6905,14 @@ static int tracker_store_restore(void)
 	return err;
 }
 
-static void esb_thread(void)
+static __attribute__((noinline)) bool esb_startup(int *roster_err, uint32_t *roster_retry_at)
 {
 #if defined(CONFIG_RELAY)
 	relay_session = sys_rand32_get();
 	relay_settings_load();
 #endif
-	int roster_err = tracker_store_restore();
-	uint32_t roster_retry_at = k_uptime_get_32() + 1000;
+	*roster_err = tracker_store_restore();
+	*roster_retry_at = k_uptime_get_32() + 1000;
 	uint8_t tracker_count = stored_trackers;
 
 	// Load saved RF channel from NVS if exists (stored value is encoded).
@@ -6999,7 +6950,7 @@ static void esb_thread(void)
 		LOG_ERR("Radio startup failed: %d", err);
 		set_status(SYS_STATUS_CONNECTION_ERROR, true);
 		atomic_set(&radio_startup_state, ESB_RADIO_STARTUP_FAILED);
-		return;
+		return false;
 	}
 
 	// Auto-enable pairing mode if no stored trackers
@@ -7008,28 +6959,56 @@ static void esb_thread(void)
 	}
 	atomic_set(&radio_startup_state, ESB_RADIO_READY);
 	auto_channel_init(receiver_device_addr);
+	return true;
+}
 
+/* Pairing and event processing need their own frame, not one live through every TDMA update. */
+static __attribute__((noinline)) void esb_maintenance(int *roster_err, uint32_t *roster_retry_at)
+{
+	if (*roster_err && *roster_err != -EINVAL && (int32_t)(k_uptime_get_32() - *roster_retry_at) >= 0) {
+		*roster_err = tracker_store_restore();
+		*roster_retry_at = k_uptime_get_32() + 1000;
+		if (!*roster_err && stored_trackers == 0) {
+			esb_start_pairing();
+		}
+	}
+	tracker_events_process(k_uptime_get_32());
+	if (esb_pairing) {
+		process_pairing_queue();
+	}
+	channel_change_poll();
+}
+
+static void esb_thread(void)
+{
+	int roster_err;
+	uint32_t roster_retry_at;
+	if (!esb_startup(&roster_err, &roster_retry_at)) {
+		return;
+	}
+
+	last_tps_print_time = k_uptime_get();
+	int64_t next_maintenance = last_tps_print_time;
+	int64_t next_monitor = last_tps_print_time + TPS_MONITOR_INTERVAL_MS;
 	while (1) {
-		/* Retry transient storage failures on the existing maintenance loop,
-		 * without delaying radio/USB initialization or adding a worker. */
-		uint32_t now_ms = k_uptime_get_32();
-		if (roster_err && roster_err != -EINVAL &&
-		    (int32_t)(now_ms - roster_retry_at) >= 0) {
-			roster_err = tracker_store_restore();
-			roster_retry_at = k_uptime_get_32() + 1000;
-			if (!roster_err && stored_trackers == 0) {
-				esb_start_pairing();
-			}
-		}
-		tracker_events_process(k_uptime_get_32());
-		// Process new device pairing requests (non-blocking)
-		if (esb_pairing) {
-			process_pairing_queue();
+		int64_t now = k_uptime_get();
+		if (now >= next_maintenance) {
+			next_maintenance = now + ESB_MAINTENANCE_INTERVAL_MS;
+			esb_maintenance(&roster_err, &roster_retry_at);
 		}
 
-		channel_change_poll();
+		int64_t remaining = MIN(next_maintenance, next_monitor) - k_uptime_get();
+		uint32_t membership_ms = tdma_membership_wait_ms(UINT32_MAX);
+		uint32_t wait_ms = MIN((uint32_t)MAX(remaining, 0), membership_ms);
+		bool signaled = k_sem_take(&tdma_membership_wake, K_MSEC(wait_ms)) == 0;
 
-		k_msleep(100);
+		now = k_uptime_get();
+		if (now >= next_monitor) {
+			next_monitor = now + TPS_MONITOR_INTERVAL_MS;
+			esb_stats_monitor(now);
+		} else if (signaled || wait_ms == membership_ms) {
+			esb_update_membership(false);
+		}
 	}
 }
 #if defined(CONFIG_RELAY)

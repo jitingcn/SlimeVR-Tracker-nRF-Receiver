@@ -5,13 +5,13 @@ import sys as _relay_sys
 _relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
 from relay_config import select_relay
 from c_extract import extract_block
+from relay_support import _function
 
 from pathlib import Path
 import os, re, shlex, subprocess, tempfile
 root=Path(__file__).resolve().parents[3]
 src=select_relay((root/'src/connection/esb.c').read_text())
-a=src.index('static void relay_learn_update(uint32_t now)\n{')
-b=src.index('\nstatic void esb_stats_thread(void)\n{',a)
+learning=_function(src, 'relay_learn_update')
 code=r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -49,7 +49,7 @@ void test_learn_tick(struct rc_learn_snapshot *snapshot, uint32_t now) {
  if(change_members) tdma_active_mask ^= 1;
  if(change_pairing) relay_pairing_revision[2]++;
 }
-'''+'\n#define relay_learn_snapshot_tick test_learn_tick\n'+src[a:b]+r'''
+'''+'\n#define relay_learn_snapshot_tick test_learn_tick\n'+learning+r'''
 int main(void) {
  relay_learn_update(10000);
  assert(locks==RC_MAX+2 && !locked);
@@ -114,8 +114,10 @@ print('Learning locks only for expiry candidates, preserves refreshed evidence, 
 
 # A proof update may invalidate both selected helpers between one-second TPS
 # reports. The actual monitor block must refresh choices in that same pass.
-monitor=src[src.index('\t\t/* Relay decisions every window'):src.index('\t\tfor (int i = 0; i < MAX_TRACKERS; i++)', src.index('\t\t/* Relay decisions every window'))]
-policy=extract_block(src, r'^static void relay_auto_policy_update\([^;{}]*\)\s*\{')
+monitor=_function(src, 'esb_stats_monitor')
+tps_loop=extract_block(monitor, r'^[ \t]*for\s*\([^{}]*\)\s*\{(?=\s*packet_stats_monitor\s*\()')
+monitor=monitor[monitor.index('{')+1:monitor.index(tps_loop)]
+policy=_function(src, 'relay_auto_policy_update')
 protocol=(root/'src/connection/relay_protocol.h').read_text()
 constants='\n'.join(
     re.search(r'^#define '+name+r'\b[^\n]*', text, re.M).group()

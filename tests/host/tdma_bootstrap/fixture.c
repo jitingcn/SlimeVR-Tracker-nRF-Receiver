@@ -174,6 +174,8 @@ static uint64_t k_ticks_to_us_floor64(uint64_t ticks) { return ticks * 1000000 /
 static bool esb_get_stats_detailed_enabled(void) { return false; }
 static void test_all_invalidate_tracker(uint8_t id, int64_t at) { (void)id; (void)at; }
 static uint16_t test_all_wire_tps(void) { return 0; }
+static void tdma_loss_controller_tick(int64_t at) { (void)at; assert(0 && "loss tick on membership wake"); }
+static void test_all_reconcile(int64_t at) { (void)at; assert(0 && "reconcile on membership wake"); }
 static void remote_wom_receive(uint8_t id, uint8_t flag, const uint8_t *data, uint8_t counter)
 { (void)id; (void)flag; (void)data; (void)counter; }
 static const char *esb_pong_flag_name(uint8_t flag) { (void)flag; return "command"; }
@@ -248,10 +250,8 @@ static bool ping(uint8_t id, bool valid_crc)
 
 static void service(void)
 {
-    k_mutex_lock(&tracker_store_lock, K_FOREVER);
-    tdma_shadow_update((uint32_t)now_ms);
-    tdma_recalculate(false);
-    k_mutex_unlock(&tracker_store_lock);
+    esb_update_membership(false);
+    assert(!irq_depth && !mutex_depth);
 }
 
 static void force_layout(void)
@@ -536,7 +536,8 @@ static void owner_store_lock_delay(void)
     reset_fixture(1, 1600); assert(tracker_store_restore() == 0);
     assert(ping(0, true));
     mutex_hook = refresh_while_store_locked;
-    host_early_owner_wake(1600, 2000);
+    esb_update_membership(false);
+    assert(!mutex_hook && !mutex_depth && !irq_depth);
     assert(tdma_active_mask == 1 && tdma_last_reconfig_time == 1800);
     assert((uint32_t)atomic_get(&tdma_shadow_last_seen_ms[0]) == 1700);
 
@@ -545,7 +546,8 @@ static void owner_store_lock_delay(void)
     now_ms = 101; service();
     assert(tdma_active_mask == 1);
     now_ms = 14900; mutex_hook = expire_while_store_locked;
-    host_early_owner_wake(14900, 15000);
+    esb_update_membership(false);
+    assert(!mutex_hook && !mutex_depth && !irq_depth);
     assert(!tdma_active_mask && tdma_last_reconfig_time == 15100);
 }
 
@@ -595,8 +597,7 @@ static void staged_publication(void)
     /* Serialized: nothing else is published while the stage is pending. */
     now_ms = 4000; service();
     assert(tdma_staged.valid && tdma_active_mask == 3);
-    /* At the activation tick PONGs already carry the new tuple and wake the
-     * stats thread, which then applies it. */
+    /* At activation PONGs carry the new tuple and wake the ESB thread to apply it. */
     tdma_membership_wake.count = 0;
     uint32_t at = tdma_staged.activation_ticks;
     uint32_t cfg2 = tdma_advertised_config(2, at);

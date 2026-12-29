@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
-"""Replay the linked ARM stats thread, including LTO TDMA and cbprintf code.
+"""Replay linked z_thread_entry and the steady ESB loop on its own ARM stack.
 
 Run with an unstripped receiver zephyr.elf containing DWARF:
     uv run --with unicorn --with pyelftools run_stack.py PATH/zephyr.elf
 
-Only uptime, semaphore/sleep scheduling, uncontended mutex ownership, scheduler
-lock/unlock, and log allocation/finalization are replaced. The semaphore leaf
-models finite tick timeouts, an already-pending signal, and a signal delivered while waiting.
-Tracker cases inject the post-validation queued PING evidence, first-evidence
-deadline and semaphore signal; the linked
-stats owner performs the real merge and layout publication.
+Model successful esb_startup (covered separately by run_startup_stack.py),
+clocks, empty input queues, semaphore scheduling, uncontended mutex ownership,
+scheduler locks and log allocation/finalization. The linked owner runs maintenance,
+monitoring, Relay learning when enabled, and TDMA policy and publication.
+Tracker cases inject post-validation PING evidence, its first-evidence deadline
+and either an already-pending signal or a signal delivered while waiting.
 One additional case supplies sixteen distinct validated PING events 250 ms
 apart, with no unmodeled refreshes, and checks the linked one-second loss and
 TPS-log cadence through all 20 seconds.
-The measured maximum is a LOWER BOUND: thread entry, exception/context frames,
-interrupts, and the replaced leaves are excluded. Passing is not hardware stack
-safety proof; exceeding the linked usable stack budget is a definite failure.
-No source matching, guessed guard size, or added safety margin is used.
+The measured maximum is a LOWER BOUND: interrupts, context frames and modeled
+calls are excluded. A basic exception frame is reserved separately. Passing
+is not hardware stack safety proof.
 """
 
 import argparse
@@ -28,29 +27,33 @@ import struct
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UcError, UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_WRITE, UC_MODE_MCLASS, UC_MODE_THUMB
 from unicorn.arm_const import (
-    UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1,
+    UC_ARM_REG_BASEPRI, UC_ARM_REG_PRIMASK, UC_ARM_REG_LR, UC_ARM_REG_PC,
+    UC_ARM_REG_R0, UC_ARM_REG_R1,
     UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP,
 )
 
 
 DURATION_MS = 20_000
+MAINTENANCE_MS = 100
+MONITOR_MS = 500
 COHORT_DELAY_MS = 101
+RECONFIG_GAP_MS = 1000
+EXCEPTION_RESERVE = 32
 DELAYED_PING_MS = 399
 RECURRING_START_MS = 6_000
 RECURRING_INTERVAL_MS = 250
-INSTRUCTION_LIMIT = 2_000_000
+INSTRUCTION_LIMIT = 8_000_000
 SCRATCH_BASE = 0x21000000
 SCRATCH_SIZE = 0x100000
 
 
-def static_thread_offsets(elf):
-    """Use this ELF's ABI, not the host ABI or a guessed Zephyr struct layout."""
-    required = {'init_stack', 'init_stack_size', 'init_entry'}
+def struct_offsets(elf, tag, required):
+    """Use the linked ABI rather than a guessed struct layout."""
     for unit in elf.get_dwarf_info().iter_CUs():
         for die in unit.iter_DIEs():
             name = die.attributes.get('DW_AT_name')
             if (die.tag != 'DW_TAG_structure_type' or name is None
-                    or name.value != b'_static_thread_data'):
+                    or name.value != tag):
                 continue
             offsets = {}
             for member in die.iter_children():
@@ -60,7 +63,7 @@ def static_thread_offsets(elf):
                     offsets[name.value.decode()] = location.value
             if required <= offsets.keys():
                 return offsets
-    raise ValueError('ELF needs DWARF for _static_thread_data member offsets')
+    raise ValueError(f'ELF needs DWARF for {tag.decode()} member offsets')
 
 def tracker_slot_layout(elf, symbol):
     """Resolve the linked tracker_slots array's element and member types."""
@@ -214,11 +217,12 @@ def load_image(path):
                     for section in elf.iter_sections()
                     if section['sh_flags'] & 2 and section['sh_type'] != 'SHT_NOBITS'
                     and section['sh_size']]
-        return symbols, functions, sections, static_thread_offsets(elf)
+        offsets = struct_offsets(elf, b'_static_thread_data', {'init_stack', 'init_stack_size', 'init_entry'})
+        return symbols, functions, sections, offsets
 
 
 def replay(image, trackers, signal_mode=None):
-    symbols, functions, sections, offsets, log_layout, slot_layout = image
+    symbols, functions, sections, offsets, log_layout, slot_layout, relay_layout = image
     machine = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     # The supported nRF52 receiver image address spaces. Peripheral memory is
     # inert: no RF/USB device emulation or timing claims are made by this test.
@@ -233,20 +237,22 @@ def replay(image, trackers, signal_mode=None):
     def put(name, value, size=4):
         machine.mem_write(symbols[name][0], value.to_bytes(size, 'little'))
 
-    stack, storage = symbols['_k_thread_stack_esb_stats_thread_id']
-    thread_data = symbols['_k_thread_data_esb_stats_thread_id'][0]
+    stack, storage = symbols['_k_thread_stack_esb_thread_id']
+    thread_data = symbols['_k_thread_data_esb_thread_id'][0]
     budget = word(thread_data + offsets['init_stack_size'])
     entry = word(thread_data + offsets['init_entry'])
     if word(thread_data + offsets['init_stack']) != stack:
         raise ValueError('Static thread initializer does not reference its stack')
-    if entry != symbols['esb_stats_thread'][0] or not 0 < budget <= storage:
-        raise ValueError('Inconsistent linked stats thread initializer')
+    if entry != symbols['esb_thread'][0] or budget != 2048 or budget > storage:
+        raise ValueError(f'Invalid linked ESB entry/stack: {entry:#x}, {budget} usable, {storage} storage')
     # Zephyr places the usable downward-growing stack at the top of its storage;
     # init_stack_size already excludes the architecture-reserved guard bytes.
     top = stack + storage
     machine.reg_write(UC_ARM_REG_SP, top)
     machine.reg_write(UC_ARM_REG_LR, 0x80001)
-    put('stored_trackers', trackers, 1)
+    machine.reg_write(UC_ARM_REG_R0, entry)
+    for reg in (UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3):
+        machine.reg_write(reg, 0)
     ticks_per_second = symbols['CONFIG_SYS_CLOCK_TICKS_PER_SEC'][0]
     if ticks_per_second >= 1 << 31:
         raise ValueError('Linked ELF has an invalid system tick frequency')
@@ -260,6 +266,16 @@ def replay(image, trackers, signal_mode=None):
     duration_ticks = (DURATION_MS * ticks_per_second + 999) // 1000
     signal_ticks = (DELAYED_PING_MS * ticks_per_second + 999) // 1000
     now_ticks = 0
+    startup_calls = 0
+    next_maintenance = 0
+    next_monitor = MONITOR_MS
+    membership_due = None
+    last_publication = -RECONFIG_GAP_MS
+    expected_mask = 0
+    maintenance_passes = 0
+    monitor_times = []
+    relay_learning_times = []
+    scheduler_depth = 0
     semaphore_count = 0
     immediate_wakes = 0
     delayed_wakes = 0
@@ -297,7 +313,7 @@ def replay(image, trackers, signal_mode=None):
         machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
 
     def inject_valid_ping(mask):
-        nonlocal semaphore_count, ping_injected, ping_time_ms
+        nonlocal semaphore_count, ping_injected, ping_time_ms, membership_due
         assert trackers > 0 and mask and not mask & ~((1 << trackers) - 1)
         now_ms = uptime_ms()
         desired = word(symbols['tdma_shadow_desired_mask'][0])
@@ -319,17 +335,61 @@ def replay(image, trackers, signal_mode=None):
         if ping_time_ms is None:
             ping_time_ms = now_ms
         ping_events.append((now_ms, mask))
+        if membership_due is None:
+            membership_due = max(now_ms + COHORT_DELAY_MS, last_publication + RECONFIG_GAP_MS)
 
-    if trackers and signal_mode in (None, 'pending'):
-        # The validated PING arrived before the stats owner enters its wait.
-        inject_valid_ping((1 << trackers) - 1)
+    def startup_success():
+        nonlocal startup_calls
+        startup_calls += 1
+        for reg, value in ((UC_ARM_REG_R0, 0), (UC_ARM_REG_R1, uptime_ms() + 1000)):
+            address = machine.reg_read(reg)
+            if not top - budget <= address <= top - 4:
+                raise RuntimeError(f'Invalid esb_startup output pointer: {address:#x}')
+            machine.mem_write(address, struct.pack('<I', value))
+        for tracker_id in range(trackers):
+            machine.mem_write(symbols['stored_tracker_addr'][0] + 8 * tracker_id,
+                              struct.pack('<Q', 0x123456780001 + tracker_id))
+        put('stored_trackers', trackers, 1)
+        put('tracker_store_ready', 1, 1)
+        put('esb_pairing', int(not trackers), 1)
+        put('esb_initialized', 1, 1)
+        put('radio_startup_state', 1)
+        if relay_layout:
+            put('relay_session', 1)
+            put('relay_control_ready', 1, 1)
+            machine.mem_write(symbols['relay_coord'][0] + relay_layout['enabled'], b'\x01')
+        if trackers and signal_mode in (None, 'pending'):
+            inject_valid_ping((1 << trackers) - 1)
+        ret(1)
+
+    def check_deadlines(timeout_ticks):
+        nonlocal membership_due, last_publication, expected_mask
+        now = uptime_ms()
+        if now >= next_maintenance or now >= next_monitor:
+            raise RuntimeError(f'Missed maintenance or monitor before waiting at {now} ms')
+        deadline = min(next_maintenance, next_monitor)
+        if membership_due is not None:
+            if now == membership_due:
+                for _, mask in ping_events:
+                    expected_mask |= mask
+                last_publication = now
+                membership_due = None
+            elif now > membership_due:
+                raise RuntimeError(f'Missed membership deadline {membership_due} ms at {now} ms')
+            else:
+                deadline = min(deadline, membership_due)
+        if word(symbols['tdma_active_mask'][0]) != expected_mask:
+            raise RuntimeError(f'Expected published mask {expected_mask:#x} at {now} ms')
+        expected_ticks = ((deadline - now) * ticks_per_second + 999) // 1000
+        if timeout_ticks != expected_ticks:
+            raise RuntimeError(f'At {now} ms, expected {expected_ticks} ticks to {deadline} ms, got {timeout_ticks}')
 
     def hook(cpu, pc, size, user_data):
         nonlocal now_ticks, lowest, instructions, packages, tdma_packages, finalized
         nonlocal allocated, deepest, completed, semaphore_count, immediate_wakes
         nonlocal delayed_wakes, semaphore_timeouts, semaphore_no_waits, first_layout
-        nonlocal recurring_index
-        nonlocal mutex_locks, mutex_unlocks
+        nonlocal recurring_index, maintenance_passes
+        nonlocal mutex_locks, mutex_unlocks, scheduler_depth, next_maintenance, next_monitor
         instructions += 1
         sp = cpu.reg_read(UC_ARM_REG_SP)
         if sp < lowest:
@@ -343,13 +403,38 @@ def replay(image, trackers, signal_mode=None):
             del trace[:-12]
         if 'assert' in name or 'fatal' in name:
             raise RuntimeError(f'Unexpected firmware failure: {name}')
-        if name.startswith('k_uptime_get'):
+        base = name.split('.', 1)[0]
+        if base == 'esb_startup':
+            startup_success()
+        elif base == 'esb_stats_monitor':
+            now = uptime_ms()
+            if now < next_monitor:
+                raise RuntimeError(f'Early monitor at {now} ms, expected {next_monitor} ms')
+            monitor_times.append(now)
+            next_monitor = now + MONITOR_MS
+        elif base in ('k_msgq_get', 'z_impl_k_msgq_get'):
+            queue = cpu.reg_read(UC_ARM_REG_R0)
+            if cpu.reg_read(UC_ARM_REG_R2) or (timeout_64 and cpu.reg_read(UC_ARM_REG_R3)):
+                raise RuntimeError('Expected a nonblocking input queue read')
+            if queue == symbols['event_rx_queue'][0]:
+                now = uptime_ms()
+                if now < next_maintenance:
+                    raise RuntimeError(f'Early maintenance at {now} ms, expected {next_maintenance} ms')
+                maintenance_passes += 1
+                next_maintenance = now + MAINTENANCE_MS
+            elif queue != symbols['esb_pairing_msgq'][0]:
+                raise RuntimeError(f'Unexpected input queue: {queue:#x}')
+            ret(-errno.ENOMSG)
+        elif name.startswith('k_uptime_get'):
             ret(uptime_ms())
+        elif base in ('k_uptime_ticks', 'sys_clock_tick_get', 'sys_clock_cycle_get_32'):
+            ret(now_ticks)
         elif name.startswith(('k_sem_take', 'z_impl_k_sem_take')) and (
             cpu.reg_read(UC_ARM_REG_R0) == symbols['tdma_membership_wake'][0]
         ):
-            if mutex_depths:
-                raise RuntimeError('Stats thread waited while holding a modeled mutex')
+            if (mutex_depths or scheduler_depth or cpu.reg_read(UC_ARM_REG_BASEPRI)
+                    or cpu.reg_read(UC_ARM_REG_PRIMASK)):
+                raise RuntimeError('ESB thread waited with a mutex, scheduler or IRQ lock held')
             if signal_mode and first_layout is None and machine.mem_read(
                 symbols['tdma_config_epoch'][0], 1
             )[0]:
@@ -370,9 +455,11 @@ def replay(image, trackers, signal_mode=None):
             timeout_ticks = (cpu.reg_read(UC_ARM_REG_R2)
                              | cpu.reg_read(UC_ARM_REG_R3) << 32) if timeout_64 else cpu.reg_read(UC_ARM_REG_R1)
             timeout_ticks_seen.add(timeout_ticks)
-            timeout_limit = (1 << (64 if timeout_64 else 32)) - 1
             if timeout_ticks & (1 << (63 if timeout_64 else 31)):
                 raise RuntimeError(f'Unexpected non-finite/absolute semaphore timeout: {timeout_ticks:#x}')
+            if not timeout_ticks:
+                semaphore_no_waits += 1
+            check_deadlines(timeout_ticks)
             if now_ticks >= duration_ticks:
                 completed = True
                 cpu.emu_stop()
@@ -400,32 +487,18 @@ def replay(image, trackers, signal_mode=None):
                     delayed_wakes += 1
                     ret(0)
                     return
-            if timeout_ticks == 0:
-                semaphore_no_waits += 1
-                ret(-errno.EBUSY)
-                return
-            if timeout_ticks == timeout_limit:
-                raise RuntimeError('Unexpected infinite semaphore wait')
             now_ticks += timeout_ticks
             semaphore_timeouts += 1
             if ping_injected and signal_mode != 'recurring':
                 cpu.mem_write(symbols['tdma_shadow_last_seen_ms'][0], struct.pack(
                     '<16I', *([uptime_ms() + 1] * trackers + [0] * (16 - trackers))))
             ret(-errno.EAGAIN)
-        elif name.startswith('k_msleep'):
-            delay = cpu.reg_read(UC_ARM_REG_R0)
-            if not 0 < delay <= DURATION_MS:
-                raise RuntimeError(f'Unexpected stats sleep: {delay}')
-            if now_ticks >= duration_ticks:
-                completed = True
-                cpu.emu_stop()
-                return
-            now_ticks += (delay * ticks_per_second + 999) // 1000
-            if ping_injected and signal_mode != 'recurring':
-                cpu.mem_write(symbols['tdma_shadow_last_seen_ms'][0], struct.pack(
-                    '<16I', *([uptime_ms() + 1] * trackers + [0] * (16 - trackers))))
-            ret()
-        elif name in ('k_sched_lock', 'k_sched_unlock'):
+        elif base in ('k_msleep', 'k_sleep', 'z_impl_k_sleep'):
+            raise RuntimeError('ESB owner slept instead of waiting on the membership semaphore')
+        elif base in ('k_sched_lock', 'k_sched_unlock'):
+            scheduler_depth += 1 if base == 'k_sched_lock' else -1
+            if scheduler_depth < 0:
+                raise RuntimeError('Unbalanced scheduler unlock')
             ret()
         elif name.startswith('z_impl_k_mutex_lock'):
             # The linked k_mutex_lock wrapper branches here. Model the
@@ -494,6 +567,16 @@ def replay(image, trackers, signal_mode=None):
         if address <= loss_baseline < address + size:
             loss_tick_times.append(uptime_ms())
 
+    def record_learning(cpu, access, address, size, value, user_data):
+        if address <= learn_members < address + size:
+            members = (value >> (8 * (learn_members - address))) & 0xffff
+            if members == 0xffff:
+                relay_learning_times.append(uptime_ms())
+
+    if relay_layout and trackers == 16:
+        learn_members = symbols['relay_coord'][0] + relay_layout['learn_members']
+        machine.hook_add(UC_HOOK_MEM_WRITE, record_learning,
+                         begin=learn_members, end=learn_members + 1)
     if signal_mode == 'recurring':
         loss_baseline = symbols['tracker_slots'][0] + slot_layout['tdma_prev_recv']
         machine.hook_add(UC_HOOK_MEM_WRITE, record_loss_tick,
@@ -501,19 +584,23 @@ def replay(image, trackers, signal_mode=None):
     machine.hook_add(UC_HOOK_CODE, hook)
     error = None
     try:
-        machine.emu_start(entry, 0x80000, count=INSTRUCTION_LIMIT)
+        machine.emu_start(symbols['z_thread_entry'][0], 0x80000, count=INSTRUCTION_LIMIT)
     except (UcError, RuntimeError) as exc:
         error = str(exc)
     used = top - lowest
     failures = []
     if error:
         failures.append(error)
+    if startup_calls != 1:
+        failures.append(f'Expected one esb_startup call, got {startup_calls}')
     if not completed:
-        failures.append('Did not execute the full 20-second startup scenario')
+        failures.append('Did not execute the full 20-second steady scenario')
+    if relay_layout and trackers == 16 and not relay_learning_times:
+        failures.append('Relay learning never published a full 16-member snapshot')
     if uptime_ms() < DURATION_MS:
         failures.append(f'Insufficient elapsed time: {uptime_ms()} ms')
     if not semaphore_timeouts:
-        failures.append('No finite stats semaphore timeout was exercised')
+        failures.append('No finite ESB semaphore timeout was exercised')
     if not mutex_locks or mutex_locks != mutex_unlocks or mutex_depths:
         failures.append(f'Unbalanced modeled mutex calls: {mutex_locks}/{mutex_unlocks}, {mutex_depths}')
     if finalized < DURATION_MS // 1000:
@@ -524,8 +611,8 @@ def replay(image, trackers, signal_mode=None):
         failures.append(f'Stats cadence did not reach the end of the replay: {last_tps_print_ms} ms')
     if trackers and (not tdma_packages or not finalized):
         failures.append('Tracker scenario did not package/finalize a TDMA reconfiguration log')
-    if used > budget:
-        failures.append(f'Measured stack {used} exceeds linked budget {budget}')
+    if used + EXCEPTION_RESERVE > budget:
+        failures.append(f'Measured stack {used} plus basic exception frame {EXCEPTION_RESERVE} exceeds linked budget {budget}')
     active_mask = word(symbols['tdma_active_mask'][0])
     active_count = machine.mem_read(symbols['tdma_dynamic_active_count'][0], 1)[0]
     if active_mask != (1 << trackers) - 1 or active_count != trackers:
@@ -548,9 +635,6 @@ def replay(image, trackers, signal_mode=None):
                 if ((cfg >> 24) != tracker_id or ((cfg >> 16) & 0xff) != first_count
                     or ((cfg >> 8) & 0xff) < 16 or (cfg & 0xff) != first_layout['epoch']):
                     failures.append(f'Invalid first layout tuple for tracker {tracker_id}: {cfg:#x}')
-            cohort_ticks = (COHORT_DELAY_MS * ticks_per_second + 999) // 1000
-            if cohort_ticks not in timeout_ticks_seen:
-                failures.append('The linked owner did not request the finite membership-deadline timeout')
         if signal_mode == 'pending' and (immediate_wakes != 1 or delayed_wakes):
             failures.append('Already-pending semaphore signal was not consumed immediately exactly once')
         if signal_mode == 'delayed' and (delayed_wakes != 1 or immediate_wakes):
@@ -558,6 +642,8 @@ def replay(image, trackers, signal_mode=None):
         if signal_mode == 'recurring':
             if recurring_index != trackers or delayed_wakes != trackers or immediate_wakes:
                 failures.append('Not every distinct modeled admission woke the linked owner')
+            if monitor_times != list(range(MONITOR_MS, DURATION_MS + 1, MONITOR_MS)):
+                failures.append(f'Expected 40 exact half-second monitors: {monitor_times}')
             expected_times = list(range(1000, DURATION_MS + 1, 1000))
             if loss_tick_times != expected_times:
                 failures.append(f'Expected 20 exact one-second loss ticks: {loss_tick_times}')
@@ -569,6 +655,10 @@ def replay(image, trackers, signal_mode=None):
         'trackers': trackers,
         'elapsed_ms': uptime_ms(),
         'last_tps_print_ms': last_tps_print_ms,
+        'maintenance_passes': maintenance_passes,
+        'monitor_times_ms': monitor_times,
+        'relay_enabled': bool(relay_layout),
+        'relay_full_roster_learning_times_ms': relay_learning_times,
         'system_ticks_per_second': ticks_per_second,
         'timeout_bits': 64 if timeout_64 else 32,
         'membership_signal_mode': signal_mode,
@@ -590,8 +680,9 @@ def replay(image, trackers, signal_mode=None):
         'tdma_dynamic_active_count': active_count,
         'linked_stack_budget': budget,
         'stack_storage_bytes': storage,
-        'measured_thread_stack': used,
-        'headroom_excluding_entry_interrupts_and_stubbed_leaves': budget - used,
+        'measured_thread_stack_lower_bound': used,
+        'basic_exception_frame_reserve': EXCEPTION_RESERVE,
+        'headroom_after_basic_exception_frame': budget - used - EXCEPTION_RESERVE,
         'cbprintf_conversion_calls': packages,
         'tdma_reconfig_conversion_calls': tdma_packages,
         'finalized_logs': finalized,
@@ -608,7 +699,11 @@ def main():
     image = load_image(args.elf)
     with args.elf.open('rb') as stream:
         elf = ELFFile(stream)
-        image = (*image, log_package_layout(elf), tracker_slot_layout(elf, image[0]['tracker_slots']))
+        symbols = image[0]
+        relay_layout = None
+        if 'relay_coord' in symbols or symbols.get('CONFIG_RELAY', (0, 0))[0]:
+            relay_layout = struct_offsets(elf, b'relay_coord', {'enabled', 'learn_members'})
+        image = (*image, log_package_layout(elf), tracker_slot_layout(elf, symbols['tracker_slots']), relay_layout)
     # Independent machines preserve linked startup state for every roster size.
     results = [replay(image, trackers) for trackers in (0, 1, 16)]
     results.extend(replay(image, trackers, mode) for trackers, mode in (
