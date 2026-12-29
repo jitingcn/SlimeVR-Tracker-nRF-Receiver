@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 """Exercise remote calibration parser boundaries without USB or radio hardware."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
 
 import importlib.util
 import contextlib
@@ -19,6 +15,10 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE.parent / "harness"))
+from c_extract import console_sources, extract_block, extract_function
+from relay_config import select_relay
+
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.modules.setdefault("hid", types.ModuleType("hid"))
 spec = importlib.util.spec_from_file_location("hid_cmd", ROOT / "scripts/hid_cmd.py")
@@ -162,11 +162,8 @@ if __name__ == "__main__":
         (temporary / "zephyr/sys").mkdir(parents=True)
         (temporary / "esb.h").write_text("struct esb_evt;\n")
         (temporary / "zephyr/sys/printk.h").write_text("int printk(const char *fmt, ...);\n")
-        extract_spec = importlib.util.spec_from_file_location("extract", HERE.parent / "tdma_loss/run.py")
-        extract = importlib.util.module_from_spec(extract_spec)
-        extract_spec.loader.exec_module(extract)
         (temporary / "console_u8.inc").write_text(
-            extract.function((ROOT / "src/console.c").read_text(), "parse_u8_arg"))
+            extract_function(console_sources(ROOT), "parse_u8_arg"))
         binary = temporary / "console-send"
         subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
             "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
@@ -178,16 +175,15 @@ if __name__ == "__main__":
         ], check=True)
         subprocess.run([str(binary)], check=True)
         source = select_relay((ROOT / "src/rcv_cmd.c").read_text())
-        production = "\n".join(extract.function(source, name) for name in (
+        production = "\n".join(extract_function(source, name) for name in (
             "fill_ack", "remote_hid_abort", "remote_hid_begin", "remote_wom_result",
             "remote_wom_poll", "remote_wom_begin", "rcv_cmd_remote_wom_command",
             "on_remote_confirm"))
-        start = source.index("if (opcode == ESB_PONG_FLAG_WOM_CONTROL)")
-        end = source.index("} else if (opcode == ESB_PONG_FLAG_SENS_SET)", start)
+        wom = extract_block(source, r"\bif\s*\(\s*opcode\s*==\s*ESB_PONG_FLAG_WOM_CONTROL\s*\)\s*\{")
         production += ("\nstatic uint8_t hid_wom(const uint8_t *buf, size_t args_len) {\n"
                        "uint8_t seq=buf[1], opcode=buf[2], target=buf[4], status;\n"
-                       "const uint8_t *args = &buf[4];\n" + source[start:end] +
-                       "} else { assert(false); } return status; }\n")
+                       "const uint8_t *args = &buf[4];\n" + wom +
+                       " else { assert(false); } return status; }\n")
         prelude, cases = (HERE / "test_wom_completion.c").read_text().split("/* PRODUCTION BODIES */")
         generated = temporary / "wom.c"
         timeout_def = next(line for line in (ROOT / "src/connection/esb.h").read_text().splitlines()

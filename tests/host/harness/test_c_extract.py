@@ -2,8 +2,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from c_extract import (esb_sources, extract_block, extract_declaration, extract_define,
-                       extract_from_files, extract_function, extract_struct)
+from c_extract import (console_sources, console_unit, esb_sources, extract_block, extract_declaration,
+                       extract_define, extract_from_files, extract_function, extract_struct)
 
 
 class ExtractBlockTests(unittest.TestCase):
@@ -110,6 +110,21 @@ class ExtractFilesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'found 0'):
             extract_declaration(sources, 'record')
 
+    def test_zephyr_message_queue_declarations(self):
+        buf = ('static char __noinit __aligned(4)\n'
+               '    _k_fifo_buf_lines[DEPTH * sizeof(struct line)];')
+        queue = ('static STRUCT_SECTION_ITERABLE(k_msgq, lines) =\n'
+                 '    Z_MSGQ_INITIALIZER(lines, _k_fifo_buf_lines,\n'
+                 '                       sizeof(struct line), DEPTH);')
+        pair = buf + '\n' + queue
+        sources = {'console.c': f'/*\n{pair}\n*/\n' + pair.replace('lines', 'lines_extra') + '\n' + pair}
+        for name, declaration in (('_k_fifo_buf_lines', buf), ('lines', queue)):
+            with self.subTest(name=name):
+                self.assertEqual(extract_declaration(sources, name), declaration)
+                with self.assertRaisesRegex(ValueError, 'semicolon'):
+                    bad = declaration[:-1] + '\nK_SEM_DEFINE(other, 0, 1);'
+                    extract_declaration({'console.c': bad}, name, optional=True)
+
     def test_named_define_with_continuations(self):
         macro = '#define ADD(x) \\\n    ((x) + \\\n     1)'
         sources = {'a.c': '/*\n#define ADD(x) 2\n*/\n#define ADD_MAX 5',
@@ -176,6 +191,53 @@ class EsbSourcesTests(unittest.TestCase):
                 self.assertEqual(extract_function(sources, 'f'), f'int f(void) {{ return {int(relay)}; }}')
         with self.assertRaisesRegex(ValueError, 'found 2'):
             extract_function([self.main, report], 'f')
+
+
+class ConsoleSourcesTests(unittest.TestCase):
+    def test_manifest_and_split_definition(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        src = root / 'src'
+        src.mkdir()
+        main = src / 'console.c'
+        commands = src / 'console_commands.c'
+        header = src / 'console_internal.h'
+        override = src / 'historical.c'
+        dispatch = 'void console_dispatch_line(char *line) { if (*line) run(line); }'
+        override.write_text(dispatch)
+        with self.assertRaises(FileNotFoundError):
+            console_sources(root)
+        main.write_text('/*\n' + dispatch + '\n*/\n')
+        self.assertEqual(list(console_sources(root)), [main])
+        header.write_text('void console_dispatch_line(char *line);')
+        commands.write_text('#if defined(CONFIG_RELAY)\n' + dispatch + '\n#endif\n')
+        self.assertEqual(list(console_sources(root)), [main, commands, header])
+        self.assertEqual(console_sources(override), {override: dispatch})
+        sources = console_sources(main, relay=True)
+        self.assertEqual(extract_function(sources, 'console_dispatch_line'), dispatch)
+        with self.assertRaisesRegex(ValueError, 'found 0'):
+            extract_function(console_sources(root, relay=False), 'console_dispatch_line')
+        main.write_text(dispatch)
+        with self.assertRaisesRegex(ValueError, r'console\.c:1.*console_commands\.c:2'):
+            extract_function(console_sources(root), 'console_dispatch_line')
+
+    def test_unit_requires_one_exact_filename(self):
+        sources = {'other_console.c': '', 'a/console.c': 'int a;', 'b/console.c': 'int b;'}
+        with self.assertRaisesRegex(ValueError, r'found 2.*a/console\.c.*b/console\.c'):
+            console_unit(sources, 'console.c')
+        with self.assertRaisesRegex(ValueError, 'found 0'):
+            console_unit(sources, 'console_commands.c')
+
+    def test_unit_preserves_directives_declarations_and_worker(self):
+        body = ('/*\n#include "comment.h"\n*/\n'
+                'const char *text = "continued\\\n#include <literal.h>";\n'
+                '#if ENABLED\n#define DEPTH 4\n'
+                'static char __noinit __aligned(4)\n    buf[DEPTH];\n'
+                'static STRUCT_SECTION_ITERABLE(k_msgq, queue) =\n'
+                '    Z_MSGQ_INITIALIZER(queue, buf, 1, DEPTH);\n'
+                'static void\nconsole_thread(void) { for (;;) { take(); } }\n#endif\n')
+        sources = {'src/console.c': '#include "console.h"\n# include <device.h>\n' + body,
+                   'src/console_commands.c': 'void run(void) {}'}
+        self.assertEqual(console_unit(sources, 'console.c'), '\n\n' + body)
 
 
 if __name__ == '__main__':

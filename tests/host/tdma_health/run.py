@@ -16,14 +16,16 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / 'harness'))
-from c_extract import esb_sources, extract_declaration, extract_define, extract_function, extract_struct
+from c_extract import (console_sources, esb_sources, extract_declaration, extract_define,
+                       extract_function, extract_struct)
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--source', type=Path, default=ROOT)
 args = parser.parse_args()
-source = esb_sources(args.source, relay=True)
-console = (ROOT / 'src/console.c').read_text()
-header = (ROOT / 'src/connection/esb.h').read_text()
+source = esb_sources(args.source.resolve(), relay=True)
+connection = next(iter(source)).parent
+console = console_sources(connection.parent / 'console.c', relay=True)
+header = (connection / 'esb.h').read_text()
 
 
 def unique(pattern, text):
@@ -39,16 +41,13 @@ health = '\n'.join(extract_function(source, name) for name in (
 export = unique(
     r'^#if defined\(CONFIG_TDMA_DIAGNOSTICS\)\n'
     r'void esb_print_health_snapshot\(void\);\n#endif', header)
-command = unique(
-    r'^#if defined\(CONFIG_TDMA_DIAGNOSTICS\)\n'
-    r'\s*esb_print_health_snapshot\(\);\n#else\n'
-    r'\s*printk\("health requires CONFIG_TDMA_DIAGNOSTICS=y\\n"\);\n#endif', console)
+command = extract_function(console, 'cmd_health')
 constants = '\n'.join(extract_define(source, name) for name in (
     'RX_PHASE_MIN_TICKS', 'RX_PHASE_BUCKETS', 'RX_RSSI_MAX_DBM', 'RX_RSSI_BUCKETS',
     'TDMA_CAP_LEVEL_MAX', 'PING_TIMEOUT_MS'))
 fixture = (HERE / 'fixture.c').read_text()
 fixture = fixture.replace('/* PRODUCTION TYPES */', '\n'.join((
-    f'#include "{ROOT / "src/connection/relay_coord.h"}"',
+    f'#include "{connection / "relay_coord.h"}"',
     constants,
     extract_declaration(source, 'tdma_cap_ladder'),
     extract_struct(source, 'packet_stats'),

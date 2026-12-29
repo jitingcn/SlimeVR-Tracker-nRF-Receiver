@@ -38,6 +38,10 @@ static void printk(const char *format, ...)
 #define __aligned(n) __attribute__((aligned(n)))
 #define STRUCT_SECTION_ITERABLE(type, name) struct type name
 #define CONFIG_CONSOLE_INPUT_MAX_LINE_LEN 128
+#define CONFIG_PAIRING_TIMEOUT 60
+#define DT_NODE_HAS_STATUS(node, status) 1
+#include "console.h"
+#include "connection/auto_channel.h"
 #define CONFIG_SLIMEVR_USB_DEVICE_MANUFACTURER "test"
 #define CONFIG_SLIMEVR_USB_DEVICE_PRODUCT "receiver"
 #define FW_STRING "test"
@@ -337,6 +341,12 @@ static int esb_pop_pair(void)
     return 0;
 }
 static int unexpected(void) { assert(!"unrelated command path"); return -1; }
+#define snprintk snprintf
+#define auto_channel_get_snapshot(...) unexpected()
+#define auto_channel_set_enabled(...) unexpected()
+#define console_handle_send(...) unexpected()
+#define console_print_send_help(...) unexpected()
+#define esb_ota_relay_console_cmd(...) unexpected()
 #define tracker_events_control(...) unexpected()
 #define remote_wom_begin(...) unexpected()
 #define rcv_cmd_remote_sens_set_hid(...) unexpected()
@@ -634,7 +644,6 @@ static void test_timeout(const char *name, struct k_timer *timer)
 #endif
 
 #if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
-static void console_thread(void) {}
 static void run_work(void)
 {
     for (unsigned step = 0; step < 64; step++) {
@@ -703,7 +712,7 @@ static void expect_console(const char *command, const char *expected)
     assert(strlen(command) < sizeof(line));
     strcpy(line, command);
     console_text[0] = '\0';
-    console_command_line(line);
+    console_dispatch_line(line);
     assert(strcmp(console_text, expected) == 0);
 }
 static void remove_last_pairing(void)
@@ -713,6 +722,10 @@ static void remove_last_pairing(void)
 static void test_console_commands(void)
 {
     start_single();
+    expect_console(" \t ", "");
+    expect_console("collectx", "Unknown command\n");
+    expect_console("collect off 1 2 3 4 5 6", "Too many parameters (max 7)\n");
+    expect_console(" \tCoLlEcT ", "Data collection ACTIVE for tracker 2\n");
     expect_console("clear 2", "Usage: clear\n");
     expect_console("remove 2", "Usage: remove\n");
     assert(stored_trackers == 4 && stored_tracker_addr[2] == 0x22 && stored_tracker_addr[3] == 0x33);
@@ -866,6 +879,10 @@ int main(int argc, char **argv)
             sample(3, 11);
             expect_output(two_batch, sizeof(two_batch));
             assert(radio_count == 2);
+            expect_console("collect off", "Batch data collection stopped\n");
+            assert(!data_collect_batch_is_active() && radio_count == 4);
+            expect_radio(2, 2, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0);
+            expect_radio(3, 3, ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, 0);
         } else {
             start_single();
             if (!strcmp(argv[1], "single-console")) {
@@ -881,6 +898,10 @@ int main(int argc, char **argv)
                 sample(2, 12);
                 expect_output(two_single, sizeof(two_single));
                 assert(radio_count == 1);
+                expect_console("CoLlEcT OfF", "Data collection stopped, sent OFF to tracker 2\n");
+                expect_console("collect off", "Data collection is not active\n");
+                assert(!data_collect_is_active() && radio_count == 2);
+                expect_radio(1, 2, ESB_PONG_FLAG_DATA_COLLECT_OFF, 0);
             } else if (!strcmp(argv[1], "raw-reopen")) {
                 receive_raw(2, 11);
                 assert(!output_len && !buf_used() && !crc_calls && !dc_tx_kick_work.queued);

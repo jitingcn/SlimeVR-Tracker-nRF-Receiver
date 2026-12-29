@@ -7,7 +7,8 @@
 #include <string.h>
 #include "console.h"
 
-/* Only Zephyr/UART leaves are modeled; production.inc is extracted verbatim. */
+#define DT_NODE_HAS_STATUS(node, status) 1
+#define LOG_MODULE_REGISTER(...)
 #define CONFIG_CONSOLE_INPUT_MAX_LINE_LEN 128
 #define CONFIG_SLIMEVR_USB_DEVICE_MANUFACTURER "test"
 #define CONFIG_SLIMEVR_USB_DEVICE_PRODUCT "receiver"
@@ -120,10 +121,13 @@ static int uart_fifo_fill(const struct device *dev, const uint8_t *bytes, int si
     return size;
 }
 
-#include "production.inc"
-
 /* Worker scheduling is controlled by dequeue + production admission gate below. */
-static void console_thread(void) {}
+static void console_dispatch_line(char *line)
+{
+    assert(false);
+}
+
+#include "production.inc"
 static void stage(const char *text)
 {
     assert(rx_count == 0);

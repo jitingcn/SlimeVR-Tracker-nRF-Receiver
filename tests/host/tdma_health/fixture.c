@@ -8,6 +8,7 @@
 #define MAX_TRACKERS 16
 #define BIT(n) (1U << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define ARG_UNUSED(x) ((void)(x))
 
 static char output[8192];
 static size_t output_length;
@@ -27,6 +28,7 @@ static void capture(const char *format, ...)
 #define LOG_WRN(...) LOG_INF(__VA_ARGS__)
 
 /* PRODUCTION HEALTH EXPORT */
+/* PRODUCTION HEALTH COMMAND */
 
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
 /* PRODUCTION TYPES */
@@ -75,11 +77,6 @@ static int esb_get_rx_diagnostics(struct esb_rx_diagnostics *diagnostics)
 #endif
 
 /* PRODUCTION HEALTH */
-
-static void health_command(void)
-{
-/* PRODUCTION HEALTH COMMAND */
-}
 
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
 static const char expected_prefix[] =
@@ -165,7 +162,7 @@ static void test_health(void)
 	struct tracker_diag diags_before[MAX_TRACKERS];
 	memcpy(slots_before, tracker_slots, sizeof(slots_before));
 	memcpy(diags_before, tracker_diags, sizeof(diags_before));
-	health_command();
+	cmd_health(1, (char *[8]){"health"});
 	expect_snapshot("HEALTH RADIO crc=1 fifo_full=2 invalid_len=3 dup=4\n",
 		"HEALTH SYNC trk=0 bias=5 skew_ppb=-120 bias_valid=1 skew_valid=1 ping_age_ms=1000 ping_rej=6 extrap_skip=7\n");
 	assert(memcmp(slots_before, tracker_slots, sizeof(slots_before)) == 0);
@@ -177,7 +174,7 @@ static void test_health(void)
 	tracker_diags[0].g_last_ping_isr_rx_ticks_raw = 0;
 	tracker_diags[0].g_last_ping_rx_time_diff_valid = false;
 	tracker_diags[0].g_bias_ppb_valid = 0;
-	health_command();
+	cmd_health(1, (char *[8]){"health"});
 	expect_snapshot("HEALTH RADIO unavailable err=-5\n",
 		"HEALTH SYNC trk=0 bias=5 skew_ppb=0 bias_valid=0 skew_valid=0 ping_age_ms=-1 ping_rej=6 extrap_skip=7\n");
 
@@ -186,7 +183,7 @@ static void test_health(void)
 		.total_received = UINT32_MAX, .total_gaps = UINT32_MAX,
 		.duplicate_packets = UINT32_MAX, .out_of_order = UINT32_MAX,
 	};
-	health_command();
+	cmd_health(1, (char *[8]){"health"});
 	assert(strstr(output, "recv=4294967307 gaps=4294967298 "));
 	output_length = 0;
 	print_tracker_stats(1);
@@ -202,7 +199,7 @@ int main(void)
 	test_health();
 	puts("tdma_health diagnostics-on passed");
 #else
-	health_command();
+	cmd_health(1, (char *[8]){"health"});
 	assert(strcmp(output, "health requires CONFIG_TDMA_DIAGNOSTICS=y\n") == 0);
 	puts("tdma_health diagnostics-off passed");
 #endif

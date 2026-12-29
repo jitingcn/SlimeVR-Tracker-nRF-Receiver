@@ -82,13 +82,12 @@ def extract_block(source, pattern, semicolon=False):
     raise ValueError(f"Unclosed C construct: {pattern}")
 
 
-def esb_sources(root, *, relay=None):
-    """Read the Receiver ESB manifest, or a --source file and its own siblings."""
+def _manifest(root, entry, siblings, relay):
     root = Path(root)
-    main = root / "src/connection/esb.c" if root.is_dir() else root
+    main = root / entry if root.is_dir() else root
     paths = [main]
-    if main.name == "esb.c":
-        for name in ("esb_report.c", "esb_clocks.c", "esb_internal.h"):
+    if main.name == Path(entry).name:
+        for name in siblings:
             sibling = main.with_name(name)
             if sibling.is_file():
                 paths.append(sibling)
@@ -99,6 +98,33 @@ def esb_sources(root, *, relay=None):
         for path, source in sources.items():
             sources[path] = select_relay(source, enabled=relay)
     return sources
+
+
+def esb_sources(root, *, relay=None):
+    """Read the Receiver ESB manifest, or a --source file and its own siblings."""
+    return _manifest(root, "src/connection/esb.c",
+                     ("esb_report.c", "esb_clocks.c", "esb_internal.h"), relay)
+
+
+def console_sources(root, *, relay=None):
+    """Read the console manifest from one receiver tree or an explicit source file."""
+    return _manifest(root, "src/console.c", ("console_commands.c", "console_internal.h"), relay)
+
+
+def console_unit(sources, name):
+    """Keep the production translation unit, with includes supplied by the fixture."""
+    matches = [path for path in sources if Path(path).name == name]
+    if len(matches) != 1:
+        where = ", ".join(map(str, matches or sources))
+        raise ValueError(f"Expected one {name}, found {len(matches)} in {where}")
+    source = sources[matches[0]]
+    parts = []
+    start = 0
+    for include in re.finditer(r"^[ \t]*(#[ \t]*include\b[^\n]*)", _code_mask(source), re.MULTILINE):
+        parts.append(source[start:include.start(1)])
+        start = include.end()
+    parts.append(source[start:])
+    return "".join(parts)
 
 
 def _brace_ends(code):
@@ -219,15 +245,19 @@ def extract_define(sources, name, *, optional=False):
 
 
 def extract_declaration(sources, name, *, optional=False):
-    """Select a file-scope object (first declarator) or a Zephyr *_DEFINE instance."""
+    """Select a file-scope object (first declarator) or a named Zephyr instance."""
     ident = re.escape(name) + r"\b"
     pattern = re.compile(
         rf"^(?:(?!extern\b|typedef\b)(?:[A-Za-z_]\w*[ \t]+)+(?:\*[ \t]*)*{ident}(?=[ \t]*(?:[;=,\[]|$))"
-        rf"|(?P<macro>(?:static[ \t]+)?\w+_DEFINE\s*\(\s*{ident}(?=\s*[,)]))"
+        rf"|static\s+char\s+__noinit\s+__aligned\s*\(\s*\d+\s*\)\s+{ident}(?=\s*\[)"
+        rf"|(?P<macro>(?:static[ \t]+)?\w+_DEFINE\s*\(\s*{ident}(?=\s*[,)])"
+        rf"|static\s+STRUCT_SECTION_ITERABLE\s*\(\s*k_msgq\s*,\s*{ident}\s*\)\s*="
+        r"\s*Z_MSGQ_INITIALIZER\s*\()"
         r"|(?P<aggregate>(?:(?:static|const|typedef)[ \t]+)*(?:struct|union)(?:[ \t]+\w+)?\s*\{))",
         re.MULTILINE)
     instance = re.compile(rf"\s*{ident}")
     tail = re.compile(r"(?:\s*\[[^;{}\]]*\])*\s*(?:[,=]\s*[^;{}\n]*)?")
+    delimiters = re.compile(r"[();{}]")
 
     def declarations(code, ends):
         for match in pattern.finditer(code):
@@ -238,10 +268,16 @@ def extract_declaration(sources, name, *, optional=False):
                     continue
                 end = obj.end()
             if match["macro"]:
-                args = re.compile(r"[^;{}]*\)").match(code, end)
-                if not args or args[0].count(")") != args[0].count("(") + 1:
+                depth = 1
+                for token in delimiters.finditer(code, end):
+                    if token[0] in ";{}":
+                        break
+                    depth += 1 if token[0] == "(" else -1
+                    if not depth:
+                        end = token.end()
+                        break
+                if depth:
                     raise ValueError(f"Unclosed Zephyr declaration at offset {end}")
-                end = args.end()
             else:
                 end = tail.match(code, end).end()
                 if code.startswith("{", end):
