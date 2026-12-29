@@ -307,12 +307,9 @@ static uint32_t hid_stats_snapshot(bool *had_activity)
 
 static uint32_t dropped_reports = 0;
 static uint16_t max_dropped_reports = 0;
-/* Per-tracker drop counters; printed from logging thread when detailed stats on. */
 static uint32_t tracker_drops[MAX_TRACKERS] = {0};
 static uint32_t total_dropped_reports = 0;
 static uint32_t total_tracker_drops[MAX_TRACKERS] = {0};
-/* Only the logging thread uses this snapshot. */
-static uint32_t logged_tracker_drops[MAX_TRACKERS];
 
 uint32_t hid_get_total_drop_count(void)
 {
@@ -402,54 +399,56 @@ static void send_report(struct k_work *work)
 
 #define DROPPED_REPORT_LOG_INTERVAL 1000  // Log every 1 second when stats enabled
 
-static void hid_dropped_reports_logging(void)
+static int64_t hid_stats_last_log_time;
+static void hid_stats_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(hid_stats_work, hid_stats_work_handler);
+
+static void hid_stats_work_handler(struct k_work *work)
 {
-	uint32_t last_logged_tps = UINT32_MAX;
-	int64_t last_log_time = k_uptime_get();
+	static uint32_t last_logged_tps = UINT32_MAX;
+	static uint32_t logged_tracker_drops[MAX_TRACKERS];
 
-	while (1) {
-		k_msleep(HID_STATS_POLL_INTERVAL_MS);
+	ARG_UNUSED(work);
+	k_work_schedule(&hid_stats_work, K_MSEC(HID_STATS_POLL_INTERVAL_MS));
 
-		int64_t now = k_uptime_get();
-		hid_stats_update_idle_if_needed(k_uptime_get_32());
+	int64_t now = k_uptime_get();
+	hid_stats_update_idle_if_needed((uint32_t)now);
 
-		// Only log when detailed stats are enabled
-		if (!esb_get_stats_detailed_enabled()) {
-			last_log_time = now;
-			continue;
-		}
+	if (!esb_get_stats_detailed_enabled()) {
+		hid_stats_last_log_time = now;
+		return;
+	}
+	if (now - hid_stats_last_log_time < DROPPED_REPORT_LOG_INTERVAL) {
+		return;
+	}
+	hid_stats_last_log_time = now;
 
-		if (now - last_log_time >= DROPPED_REPORT_LOG_INTERVAL) {
-			bool had_activity = false;
-			uint32_t current_tps = hid_stats_snapshot(&had_activity);
+	bool had_activity;
+	uint32_t current_tps = hid_stats_snapshot(&had_activity);
 
-			unsigned int key = irq_lock();
-			uint32_t drops = dropped_reports;
-			uint16_t peak = max_dropped_reports;
-			dropped_reports = 0;
-			max_dropped_reports = 0;
-			for (int i = 0; i < MAX_TRACKERS; i++) {
-				logged_tracker_drops[i] = tracker_drops[i];
-				tracker_drops[i] = 0;
-			}
-			irq_unlock(key);
+	unsigned int key = irq_lock();
+	uint32_t drops = dropped_reports;
+	uint16_t peak = max_dropped_reports;
+	dropped_reports = 0;
+	max_dropped_reports = 0;
+	for (int i = 0; i < MAX_TRACKERS; i++) {
+		logged_tracker_drops[i] = tracker_drops[i];
+		tracker_drops[i] = 0;
+	}
+	irq_unlock(key);
 
-			if (drops)
-				LOG_INF("Dropped reports: %u (max: %u)", drops, peak);
-			for (int i = 0; i < MAX_TRACKERS; i++) {
-				if (logged_tracker_drops[i])
-					LOG_INF("HID drops trk %u: %u", i, logged_tracker_drops[i]);
-			}
+	if (drops)
+		LOG_INF("Dropped reports: %u (max: %u)", drops, peak);
+	for (int i = 0; i < MAX_TRACKERS; i++) {
+		if (logged_tracker_drops[i])
+			LOG_INF("HID drops trk %u: %u", i, logged_tracker_drops[i]);
+	}
 
-			if (had_activity && current_tps != last_logged_tps) {
-				LOG_INF("HID TPS: %u", current_tps);
-				last_logged_tps = current_tps;
-			} else if (!had_activity) {
-				last_logged_tps = UINT32_MAX;
-			}
-
-			last_log_time = now;
-		}
+	if (had_activity && current_tps != last_logged_tps) {
+		LOG_INF("HID TPS: %u", current_tps);
+		last_logged_tps = current_tps;
+	} else if (!had_activity) {
+		last_logged_tps = UINT32_MAX;
 	}
 }
 
@@ -500,9 +499,6 @@ void hid_reset_rssi_smooth(uint8_t tracker_id)
 		rssi_states[tracker_id].last_update_ms = 0;
 	}
 }
-
-/* Below ESB_THREAD_PRIORITY; must not compete with radio housekeeping. */
-K_THREAD_DEFINE(hid_dropped_reports_logging_thread, 256, hid_dropped_reports_logging, NULL, NULL, NULL, HID_DROPPED_REPORTS_LOGGING_PRIORITY, 0, 0);
 
 static void handle_output_report(const uint8_t *buf, uint16_t len, uint32_t usb_generation)
 {
@@ -753,6 +749,8 @@ static int composite_pre_init(void)
 	k_timer_start(&event_timer, HID_REGISTRATION_PERIOD, HID_REGISTRATION_PERIOD);
 	receiver_usb_set_state_callback(hid_usb_state_changed);
 	rcv_cmd_set_async_ack(hid_async_cmd_ack);
+	hid_stats_last_log_time = k_uptime_get();
+	k_work_schedule(&hid_stats_work, K_MSEC(HID_STATS_POLL_INTERVAL_MS));
 
 	return 0;
 }

@@ -2,14 +2,14 @@
  * Negative = cooperative; non-negative = preemptible (yields on k_sleep).
  *
  * Fixed outside this file:
- *   RADIO IRQ=1, ESB EVENT IRQ=2, system WQ=-1 (HID submit), main=0
+ *   RADIO IRQ=1, ESB EVENT IRQ=2, system WQ=-1 (HID submit and stats), main=0
  *
  * App preempt ladder (keep gaps small; NUM_PREEMPT_PRIORITIES=15):
  *   1  Relay control — radio deadlines
  *   3  Relay HID and learning
  *   7  ESB housekeeping — above UI / flash / logging
  *   8  UI + light services
- *   9  Background (flash, NVS, long scans, stats logging)
+ *   9  Background (flash, NVS, long scans)
  */
 #define RELAY_CONTROL_THREAD_PRIORITY 1
 #define RELAY_HID_THREAD_PRIORITY 3
@@ -25,5 +25,4 @@
 #define AUTO_CHANNEL_THREAD_PRIORITY 8
 
 #define RCV_OTA_WRITER_PRIORITY 9
-#define HID_DROPPED_REPORTS_LOGGING_PRIORITY 9
 #define RSSI_WQ_PRIORITY 9

@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -151,6 +152,7 @@ static void test_u8_decimal(void)
 static void test_bounded_decimal(void)
 {
     long value = -99;
+    errno = ERANGE;
     assert(parse_long_bounded("+100", 0, 100, &value) && value == 100);
     assert(parse_long_bounded("-0", 0, 255, &value) && value == 0);
     assert(parse_long_bounded("010", 0, 255, &value) && value == 10);
@@ -164,6 +166,18 @@ static void test_bounded_decimal(void)
     }
     assert(!parse_long_bounded("0", 1, 100, &value));
     assert(!parse_long_bounded("101", 1, 100, &value));
+}
+
+static void test_double_triplet(void)
+{
+    double values[3];
+    errno = ERANGE;
+    assert(parse_double_triplet("1.25,-2.5,5e-1", values));
+    assert(values[0] == 1.25 && values[1] == -2.5 && values[2] == 0.5);
+    assert(!parse_double_triplet("1e-1000,2,3", values));
+    assert(!parse_double_triplet("1,1e1000,3", values));
+    assert(!parse_double_triplet("1,2,nan", values));
+    assert(!parse_double_triplet("1,2,-inf", values));
 }
 
 static void test_send_decimal(void)
@@ -237,7 +251,7 @@ static void test_manual_sens_set(void)
     char limits[] = "send 7 sens -327.68,327.67,0";
     run_send_line(limits);
     assert(requests == 3 && last_sens[0] == INT16_MIN && last_sens[1] == INT16_MAX && last_sens[2] == 0);
-    char rounded[] = "send 7 sens 0.53,-0.53,-1e-1000";
+    char rounded[] = "send 7 sens 0.53,-0.53,-0.004";
     run_send_line(rounded);
     assert(requests == 4 && last_sens[0] == 53 && last_sens[1] == -53 && last_sens[2] == 0);
     assert(strstr(console_reply, "(0.53,-0.53,0.00) queued for tracker 7"));
@@ -257,7 +271,7 @@ static void test_manual_sens_set(void)
         "send 7 sens 1,2,3x",      "send 7 sens 1,2,+",
         "send 7 sens nan,2,3",     "send 7 sens 1,inf,3",
         "send 7 sens 1,2,-inf",    "send 7 sens 1e308,2,3",
-        "send 7 sens 1, 2,3",
+        "send 7 sens 1, 2,3",      "send 7 sens 0.53,-0.53,-1e-1000",
         "send 7 sens 1,2,3 extra", "send all sens 1,2,3 extra more",
         "send 7 sens -327.686,0,0", "send 7 sens 0,327.675,0",
         "send all sens 0,0,400",
@@ -304,6 +318,7 @@ static void test_send_failure_output(void)
 int main(void)
 {
     test_bounded_decimal();
+    test_double_triplet();
     test_u8_decimal();
     test_send_decimal();
     test_manual_sens_set();

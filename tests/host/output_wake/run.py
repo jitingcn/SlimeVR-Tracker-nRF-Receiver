@@ -20,6 +20,7 @@ import tempfile
 
 cases = ['hid-idle', 'hid-producer-completion', 'hid-retry', 'hid-ready', 'hid-reserved-head', 'hid-control-reserve', 'hid-registration', 'hid-frame-backlog',
          'hid-event-stale-retry', 'hid-event-valid-retry', 'hid-event-classification', 'hid-drop-interval',
+         'hid-tps-idle', 'hid-tps-stream',
          'cdc-idle', 'cdc-full-zero', 'cdc-disable-race', 'cdc-close-reopen', 'cdc-stop-start', 'cdc-wrap']
 
 parser = argparse.ArgumentParser()
@@ -158,16 +159,17 @@ hid_decls += hid_source[hid_source.index('static uint32_t dropped_reports'):hid_
 split_writer = 'hid_write_packet_n_internal(' in hid_source
 hid_functions = '\n'.join(function(hid_source, name) for name in [
     'packet_device_addr', 'hid_stats_record_reports', 'hid_stats_update_idle_if_needed',
-    'hid_stats_snapshot', 'hid_fill_padding', 'send_report',
+    'hid_stats_snapshot', 'hid_fill_padding', 'send_report'])
+hid_functions += '\n' + hid_source[hid_source.index('#define DROPPED_REPORT_LOG_INTERVAL'):hid_source.index('uint32_t hid_get_current_tps')]
+hid_functions += '\n'.join(function(hid_source, name) for name in [
+    'hid_get_current_tps',
     'int_in_ready_cb', 'input_report_done_cb', 'iface_ready_cb',
     'report_event_handler', 'hid_usb_state_changed', 'composite_pre_init',
     'hid_type_byte1_is_tracker_id', 'hid_type_has_rssi_slot',
     *(['hid_push_packet', 'hid_note_dropped'] if split_writer else []),
     'hid_enqueue_packet', 'hid_write_tracker_event',
     *(['hid_write_packet_n_internal'] if split_writer else []), 'hid_write_packet_n'])
-hid_functions += '\n' + hid_source[hid_source.index('#define DROPPED_REPORT_LOG_INTERVAL'):hid_source.index('uint32_t hid_get_current_tps')]
 hid = common + r'''
-#include <setjmp.h>
 #include <stdarg.h>
 #define RCV_HID_TYPE_CMD_ACK 251
 #define RCV_HID_TYPE_CMD 254
@@ -189,27 +191,21 @@ static const uint8_t hid_report_desc[1];
 static const int ops;
 static uint16_t sent_device_addr;
 static int64_t last_registration_sent;
-static jmp_buf drop_worker_exit;
-static unsigned drop_sleep_ms, drop_log_count;
-static char drop_logs[4][64];
+static bool detailed_stats, inject_drop;
+static unsigned log_count;
+static char logs[4][64];
 static bool publish(unsigned id, uint8_t type);
-static bool esb_get_stats_detailed_enabled(void) { return true; }
-static void k_msleep(unsigned int ms) {
-    assert(!irq_depth && ms > 0);
-    if (drop_sleep_ms >= 2000) longjmp(drop_worker_exit, 1);
-    drop_sleep_ms += ms;
-    now += ms;
-}
+static bool esb_get_stats_detailed_enabled(void) { return detailed_stats; }
 static void hid_log(const char *fmt, ...) {
     assert(!irq_depth);
-    if (!drop_sleep_ms) return;
-    assert(drop_log_count < sizeof(drop_logs) / sizeof(drop_logs[0]));
+    if (!now) return; /* Device registration at boot. */
+    assert(log_count < sizeof(logs) / sizeof(logs[0]));
     va_list args;
     va_start(args, fmt);
-    vsnprintf(drop_logs[drop_log_count++], sizeof(drop_logs[0]), fmt, args);
+    vsnprintf(logs[log_count++], sizeof(logs[0]), fmt, args);
     va_end(args);
     /* An incoming report can be refused while the logger prints its snapshot. */
-    if (drop_log_count == 1) assert(!publish(1, 0));
+    if (inject_drop && log_count == 1) assert(!publish(1, 0));
 }
 #undef LOG_INF
 #define LOG_INF(...) hid_log(__VA_ARGS__)
@@ -285,17 +281,65 @@ int main(int argc, char **argv) {
         assert(submitted[submissions-1][2*16]==RCV_HID_TYPE_CMD_ACK);
         assert(submitted[submissions-1][3*16]==240);
     } else if (!strcmp(argv[1], "hid-drop-interval")) {
+        detailed_stats = inject_drop = true;
+        configured = false;
+        hid_usb_state_changed(false);
         for (unsigned i = 0; i < MAX_REPORTS; i++) assert(publish(i, RCV_HID_TYPE_CMD_ACK));
         assert(!publish(1, 0));
         assert(!publish(1, 0));
         assert(!publish(1, RCV_HID_TYPE_CMD_ACK));
-        if (!setjmp(drop_worker_exit)) hid_dropped_reports_logging();
-        assert(drop_log_count == 4);
-        assert(!strcmp(drop_logs[0], "Dropped reports: 3 (max: 3)"));
-        assert(!strcmp(drop_logs[1], "HID drops trk 1: 2"));
-        assert(!strcmp(drop_logs[2], "Dropped reports: 1 (max: 1)"));
-        assert(!strcmp(drop_logs[3], "HID drops trk 1: 1"));
+        advance(999 - now);
+        assert(log_count == 0);
+        assert(hid_get_total_drop_count() == 3 && hid_get_total_tracker_drop_count(1) == 2);
+        advance(1);
+        assert(log_count == 2);
+        assert(!strcmp(logs[0], "Dropped reports: 3 (max: 3)"));
+        assert(!strcmp(logs[1], "HID drops trk 1: 2"));
         assert(hid_get_total_drop_count() == 4 && hid_get_total_tracker_drop_count(1) == 3);
+        advance(999);
+        assert(log_count == 2);
+        advance(1);
+        assert(log_count == 4);
+        assert(!strcmp(logs[2], "Dropped reports: 1 (max: 1)"));
+        assert(!strcmp(logs[3], "HID drops trk 1: 1"));
+        advance(1000);
+        assert(log_count == 4);
+        assert(hid_get_total_drop_count() == 4 && hid_get_total_tracker_drop_count(1) == 3);
+    } else if (!strcmp(argv[1], "hid-tps-idle")) {
+        advance(250 - now);
+        assert(publish(1, 0) && publish(2, 0));
+        advance(1); done();
+        /* The window expires at 1251 ms, between maintenance ticks. */
+        advance(1399 - now);
+        assert(hid_get_current_tps() == 0);
+        advance(1);
+        assert(hid_get_current_tps() == 2);
+        advance(999);
+        assert(hid_get_current_tps() == 2);
+        advance(1);
+        assert(hid_get_current_tps() == 0);
+        advance(6000 - now);
+        assert(log_count == 0);
+    } else if (!strcmp(argv[1], "hid-tps-stream")) {
+        detailed_stats = true;
+        /* The submission closing each one-second window belongs to that window. */
+        const unsigned expected[] = {0, 21, 20, 40};
+        for (unsigned i = 0; i <= 60; i++) {
+            if (i) advance(49);
+            assert(publish(1, 0));
+            if (i > 40) assert(publish(2, 0));
+            advance(1); done();
+            assert(hid_get_current_tps() == expected[i / 20]);
+            assert(log_count == i / 20);
+        }
+        advance(3999 - now);
+        assert(log_count == 3);
+        advance(1);
+        assert(log_count == 4);
+        assert(!strcmp(logs[0], "HID TPS: 0"));
+        assert(!strcmp(logs[1], "HID TPS: 21"));
+        assert(!strcmp(logs[2], "HID TPS: 20"));
+        assert(!strcmp(logs[3], "HID TPS: 40"));
     } else if (!strcmp(argv[1], "hid-frame-backlog")) {
         k_timer_stop(&event_timer);
         for (unsigned i=0;i<12;i++) publish(i,240);

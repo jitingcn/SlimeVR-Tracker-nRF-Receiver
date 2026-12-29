@@ -103,12 +103,13 @@ bool parse_double_triplet(const char *str, double values[3])
 			return false;
 		}
 		char *end;
+		errno = 0;
 		double parsed = strtod(str, &end);
 		uint64_t bits;
 		memcpy(&bits, &parsed, sizeof(bits));
 		/* Keep fast-math from folding away the exponent check. */
 		volatile uint64_t raw_bits = bits;
-		if (end == str || ((raw_bits >> 52) & 0x7ffU) == 0x7ffU ||
+		if (end == str || errno == ERANGE || ((raw_bits >> 52) & 0x7ffU) == 0x7ffU ||
 		    *end != (i < 2 ? ',' : '\0')) {
 			return false;
 		}

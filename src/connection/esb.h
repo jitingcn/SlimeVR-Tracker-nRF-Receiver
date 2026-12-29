@@ -128,7 +128,8 @@ uint8_t esb_rf_channel_resolve(uint8_t channel);
 #define ESB_WOM_COMMAND_TIMEOUT_MS 5000
 #define ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON 0x34  // Start batch raw data collection (data[8] = target Hz)
 #define ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF 0x35 // Stop batch raw data collection
-#define ESB_PONG_FLAG_METADATA_REQUEST 0x36 // Request selected metadata section/chunk
+#define ESB_PONG_FLAG_DATA_COLLECT_METADATA 0x36 // Request selected metadata section/chunk
+#define ESB_PONG_FLAG_METADATA_REQUEST ESB_PONG_FLAG_DATA_COLLECT_METADATA
 #define ESB_METADATA_MASK_VALID 0x3F
 #define ESB_PONG_FLAG_MAG_AUTO_ON 0x25      // Enable online magnetometer calibration
 #define ESB_PONG_FLAG_MAG_AUTO_OFF 0x26     // Disable online magnetometer calibration
