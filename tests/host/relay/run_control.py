@@ -9,7 +9,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'harness'))
 from c_extract import extract_block
-SDK = Path(os.environ.get('NCS_ROOT', HERE.parents[3])) / 'nrf/subsys/esb/esb.c'
+from nrf_sdk import nrf_root
+SDK = nrf_root() / 'subsys/esb/esb.c'
 s = SDK.read_text()
 body = '\n'.join(extract_block(s, rf'^(?:static void|static int|int|uint8_t \*)\s*{name}\([^;{{]*\)\s*\{{')
                  for name in ('esb_prx_tx_prepare', 'esb_prx_tx_begin', 'on_radio_disabled_prx_tx', 'prx_tx_reset',

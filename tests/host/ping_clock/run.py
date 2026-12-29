@@ -82,10 +82,17 @@ static void relay_hid_packet(uint8_t data[16], uint8_t rssi)
         'esb_receive_composite', 'esb_receive_normal', 'esb_receive_repair',
         'esb_receive_peer_report')))
 
+rssi_defines = re.findall(
+    r'^#define RSSI_EMA_(?:ALPHA|NON_SLOT_INTERVAL_MS)\b[^\n]*', hid_source, re.M)
+for macro in ('RSSI_EMA_ALPHA', 'RSSI_EMA_NON_SLOT_INTERVAL_MS'):
+    count = sum(line.startswith(f'#define {macro}') for line in rssi_defines)
+    if count != 1:
+        raise SystemExit(f'src/hid.c: expected exactly one definition of {macro}, found {count}')
+
 hid_bodies = '\n'.join((
     *re.findall(r'^#define RCV_HID_TYPE_CMD(?:_ACK)?\s+[^\n]+', hid_cmd, re.M),
     hid_source[hid_source.index('#define MAX_REPORTS'):hid_source.index('static bool hid_fifo_is_empty')],
-    *re.findall(r'^#define RSSI_EMA_ALPHA\b[^\n]*', hid_source, re.M),
+    *rssi_defines,
     extract_block(hid_source, r'^struct rssi_ema_state\s*\{', True),
     *re.findall(r'^static [^\n]+\b(?:rssi_states|dropped_reports|max_dropped_reports|'
                 r'total_dropped_reports|tracker_drops|total_tracker_drops)\b[^;\n]*;', hid_source, re.M),

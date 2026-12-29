@@ -638,9 +638,16 @@ static void relay_policy_setup(void)
     host_now=100;
     relay_coord_init(&relay_coord);
     relay_coord_set_enabled(&relay_coord,true);
-    for(unsigned i=0;i<3;i++) relay_coord_note_caps(&relay_coord,i,RELAY_INFO_CAPS);
     tdma_active_mask=POLICY_MEMBERS;
     relay_profile=0;
+    for(unsigned i=0;i<3;i++) {
+        relay_coord_note_caps(&relay_coord,i,RELAY_INFO_CAPS);
+        tdma_shadow_observe(i,TDMA_SHADOW_EVIDENCE_PING);
+    }
+    unsigned key=irq_lock();
+    (void)tdma_shadow_merge_locked(host_now);
+    irq_unlock(key);
+    assert((uint32_t)atomic_get(&tdma_shadow_desired_mask)==POLICY_MEMBERS);
 }
 
 static void relay_policy_step(uint16_t heard)
@@ -715,25 +722,21 @@ static void relay_policy_cancel(void)
 static void relay_policy_query(void)
 {
     relay_policy_warm();
-    tdma_shadow_observe(1,TDMA_SHADOW_EVIDENCE_PING);
-    tdma_shadow_observe(2,TDMA_SHADOW_EVIDENCE_PING);
-    unsigned key=irq_lock();
-    (void)tdma_shadow_merge_locked(host_now);
-    irq_unlock(key);
     /* Engage on an actual outage before a query suspends the active profile. */
     for(unsigned n=0;n<13;n++) relay_policy_step(BIT(0)|BIT(2));
     assert(relay_coord.auto_engaged);
     relay_profile=1;
     relay_query_begin();
-    assert(relay_query_suspending && relay_query_protected_mask==(BIT(1)|BIT(2)));
+    assert(relay_query_suspending && relay_query_protected_mask==POLICY_MEMBERS);
     receive(power(1,POWER_WILL_WOM));
     relay_policy_step(BIT(0));
     assert(relay_coord.auto_engaged && relay_query_suspending);
-    assert(relay_query_protected_mask==BIT(1)); /* Query-only silence stays protected. */
+    assert(relay_query_protected_mask==(BIT(0)|BIT(1))); /* Query-only silence stays protected. */
     relay_query_suspending=false;
     relay_query_protected_mask=0;
+    relay_query_until=host_now;
     relay_query_begin(); /* A new capture also excludes the planned member. */
-    assert(relay_query_suspending && relay_query_protected_mask==BIT(1));
+    assert(relay_query_suspending && relay_query_protected_mask==(BIT(0)|BIT(1)));
     relay_query_suspending=false;
     relay_query_recovering=true;
     relay_query_protected_mask=BIT(1)|BIT(2);
@@ -755,16 +758,19 @@ static void relay_policy_repair(void)
     assert(relay_mask(host_now)==BIT(2));
     unsigned key=irq_lock();
     tracker_slot_reset(2);
+    relay_coord_forget(&relay_coord,2,host_now);
     irq_unlock(key);
     assert(relay_mask(host_now)==0);
-    relay_coord_forget(&relay_coord,2,host_now);
+    assert((uint32_t)atomic_get(&tdma_shadow_desired_mask)==(BIT(0)|BIT(1)));
     relay_coord_note_caps(&relay_coord,2,RELAY_INFO_CAPS);
     tdma_shadow_observe(2,TDMA_SHADOW_EVIDENCE_PING);
     key=irq_lock();
     (void)tdma_shadow_merge_locked(host_now);
     irq_unlock(key);
+    assert((uint32_t)atomic_get(&tdma_shadow_desired_mask)==POLICY_MEMBERS);
+    assert(relay_roster_eligible(POLICY_MEMBERS));
     relay_query_begin(); /* A reused slot must not inherit the cached intent. */
-    assert(relay_query_suspending && relay_query_protected_mask==BIT(2));
+    assert(relay_query_suspending && relay_query_protected_mask==POLICY_MEMBERS);
 }
 
 #endif

@@ -18,8 +18,8 @@ BOARD = "promicro_uf2/nrf52840"
 
 
 def firmware_reports(tracker_id):
-    # The receiver maps ESB bytes 2..65 into 13-byte HID chunks. The sixth
-    # chunk is padding, but is still part of the six-report response.
+    # The receiver maps ESB bytes 2..65 into 13-byte HID chunks.
+    # Indices 0–4 are required; index 5 is optional padding.
     packet = bytearray(66)
     packet[2:5] = bytes((1, 2, 3))
     packed_date = (6 << 25) | (11 << 21) | (13 << 16) | (5 << 11) | (42 << 5) | 15
@@ -105,9 +105,9 @@ class HidDevice:
             reports = firmware_reports(TRACKER_ID)
             self.queue_frame(0.01, [reports[0]] * 4)
             self.queue_frame(0.02, [reports[0]] * 2)
-            # Delay unique chunks past the old collector's first 500 ms read.
-            self.queue_frame(0.80, reports[1:5])
-            self.queue_frame(0.81, reports[5:])
+            # Let a 200 ms HID poll expire within the 500 ms collection window.
+            self.queue_frame(0.30, reports[1:5])
+            self.queue_frame(0.31, reports[5:])
         elif self.scenario == "other_tracker":
             self.queue_complete_reply(TRACKER_ID + 1)
         else:
@@ -177,7 +177,8 @@ class OtaQueryTests(unittest.TestCase):
         self.assert_complete_info(info)
 
     def test_duplicate_chunks_do_not_complete_the_reply(self):
-        info, _ = self.query("duplicates")
+        info, device = self.query("duplicates")
+        self.assertEqual(device.query_count, 1)
         self.assert_complete_info(info)
 
     def test_other_tracker_does_not_satisfy_query(self):

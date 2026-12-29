@@ -5,7 +5,8 @@ import re
 here=Path(__file__).resolve().parent
 sys.path.insert(0,str(here.parent/'harness'))
 from c_extract import extract_block
-sdk=Path(os.environ.get('NCS_ROOT', here.parents[3]))/'nrf'
+from nrf_sdk import nrf_root
+sdk = nrf_root()
 s=(sdk/'subsys/esb/esb.c').read_text()
 push = re.search(r'^static bool rx_fifo_push_rfbuf\([^\n]*uint32_t end_ticks\)$', s, re.MULTILINE)
 if push is None:
