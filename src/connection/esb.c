@@ -24,6 +24,7 @@
 	THE SOFTWARE.
 */
 #include "esb.h"
+#include "esb_internal.h"
 #include "rcv_cmd.h"
 #if defined(CONFIG_RELAY)
 #include "relay_demand.h"
@@ -34,7 +35,6 @@
 #include <zephyr/random/random.h>
 #include <zephyr/logging/log_ctrl.h>
 #endif
-#include <zephyr/drivers/clock_control/nrf_clock_control.h>
 #include <zephyr/kernel.h>
 #if defined(CONFIG_RELAY)
 #include <zephyr/drivers/timer/nrf_rtc_timer.h>
@@ -134,23 +134,6 @@ static const uint16_t tdma_cap_ladder[] = {220, 180, 150, 130, 115};
 #define TDMA_LOSS_RECONFIG_MIN_MS 15000 /* min spacing between ladder steps */
 #define TDMA_SYNC_EXTRAP_MAX_TICKS (10u * 32768u) /* skip frozen-skew extrapolation beyond this PING age */
 #define PING_CLEAN_REACQUIRE_STREAK 8u            /* consecutive dirty PINGs before re-baselining */
-
-struct packet_stats {
-	uint32_t total_received;    // Total number of packets received (excluding duplicates)
-	uint32_t normal_packets;    // Number of packets received in normal sequence
-	uint32_t out_of_order;      // Number of out-of-order packets
-	uint32_t duplicate_packets; // Number of duplicate packets
-	uint32_t restart_events;    // Number of restart events
-	uint32_t total_gaps;        // Total number of gaps (estimated packet loss)
-	uint64_t last_packet_time;  // Timestamp of the last received packet
-	// TPS calculation related
-	uint64_t last_tps_time;          // Last TPS calculation timestamp
-	uint32_t packets_in_last_second; // Number of packets in the last second
-	uint32_t current_tps;            // Current TPS (packets per second)
-	/* Cumulative cursor for counts already admitted in type-3 records. */
-	uint32_t status_reported_received;
-	uint32_t status_reported_gaps;
-};
 
 /* High bit marks a receiver-owned publication with a HID subscriber. */
 #define ESB_REMOTE_CMD_RETAIN_BIT BIT(15)
@@ -1939,10 +1922,6 @@ void esb_auto_loss_rebase(struct esb_auto_loss_snapshot *out)
 #define TPS_MONITOR_INTERVAL_MS 500
 #define ESB_MAINTENANCE_INTERVAL_MS 100
 
-// Statistics display control
-static struct k_spinlock stats_display_lock;
-static bool stats_detailed_enabled;
-static int64_t stats_detailed_end_time; // 0 = no auto-disable
 static int64_t last_tps_print_time = 0; // Last time total TPS was printed
 
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
@@ -2505,8 +2484,6 @@ static void remote_wom_receive(uint8_t id, uint8_t flag, const uint8_t data[4], 
 	irq_unlock(key);
 }
 
-static const char *esb_pong_flag_name(uint8_t flag);
-
 /* ISR-safe roster snapshot; mutations publish address/count under irq_lock. */
 static inline int esb_find_tracker(uint64_t addr)
 {
@@ -2668,47 +2645,11 @@ static int check_packet_sequence(uint8_t tracker_id, uint8_t received_seq)
 	return 4;
 }
 
-// Prints statistics for a specific tracker
-// Prints statistics for a single tracker
-static void print_tracker_stats(uint8_t tracker_id)
-{
-	struct packet_stats *stats = &tracker_slots[tracker_id].stats;
-
-	if (stats->total_received == 0 && stats->duplicate_packets == 0) {
-		return;
-	}
-
-	uint64_t total_receives = (uint64_t)stats->total_received + stats->duplicate_packets + stats->out_of_order;
-	uint64_t estimated_sent = (uint64_t)stats->total_received + stats->total_gaps;
-	uint32_t duplicate_rate = total_receives ? stats->duplicate_packets * 1000ULL / total_receives : 0;
-	uint32_t out_of_order_rate = total_receives ? stats->out_of_order * 1000ULL / total_receives : 0;
-	uint32_t estimated_loss_rate = estimated_sent ? stats->total_gaps * 1000ULL / estimated_sent : 0;
-
-	LOG_INF(
-		"Tracker %d: Recv=%u(+%u dup +%u ooo), Normal=%u, EstLoss=%u.%u%% (%u gaps), "
-		"Dup=%u.%u%%, OOO=%u.%u%%, Restart=%u, TPS=%u",
-		tracker_id,
-		stats->total_received,
-		stats->duplicate_packets,
-		stats->out_of_order,
-		stats->normal_packets,
-		estimated_loss_rate / 10,
-		estimated_loss_rate % 10,
-		stats->total_gaps,
-		duplicate_rate / 10,
-		duplicate_rate % 10,
-		out_of_order_rate / 10,
-		out_of_order_rate % 10,
-		stats->restart_events,
-		stats->current_tps
-	);
-}
-
 static void print_tracker_stats_batch(void)
 {
 	for (int i = 0; i < MAX_TRACKERS; i++) {
 		if (tracker_slots[i].stats.total_received > 0 || tracker_slots[i].stats.duplicate_packets > 0) {
-			print_tracker_stats(i);
+			esb_print_tracker_stats(i, &tracker_slots[i].stats);
 		}
 	}
 }
@@ -2868,17 +2809,7 @@ static __attribute__((noinline)) void esb_stats_monitor(int64_t now)
 		packet_stats_monitor(&tracker_slots[i].stats);
 	}
 
-	bool display_expired = false;
-	k_spinlock_key_t display_key = k_spin_lock(&stats_display_lock);
-	if (stats_detailed_enabled && stats_detailed_end_time > 0 && now >= stats_detailed_end_time) {
-		stats_detailed_enabled = false;
-		stats_detailed_end_time = 0;
-		display_expired = true;
-	}
-	k_spin_unlock(&stats_display_lock, display_key);
-	if (display_expired) {
-		LOG_INF("Detailed stats auto-disabled");
-	}
+	esb_stats_expire(now);
 
 	bool policy_due = now - last_tps_print_time >= TPS_CALCULATION_INTERVAL_MS;
 	if (policy_due) {
@@ -5040,50 +4971,6 @@ static void event_handler(struct esb_evt const *event)
 	}
 }
 
-#define HFXO_START_TIMEOUT_MS 100
-static K_SEM_DEFINE(clocks_start_sem, 0, 1);
-static struct onoff_client clocks_start_client;
-static int clocks_start_result;
-
-static void clocks_start_complete(struct onoff_manager *mgr, struct onoff_client *cli,
-				  uint32_t state, int res)
-{
-	ARG_UNUSED(mgr);
-	ARG_UNUSED(cli);
-	clocks_start_result = res < 0 ? res : (state == ONOFF_STATE_ON ? 0 : -EIO);
-	k_sem_give(&clocks_start_sem);
-}
-
-/* Single attempt, owned by the ESB startup thread. On success the receiver
- * keeps this reference until reset, including between ESB/scanner modes. */
-static __attribute__((noinline)) int clocks_start(void)
-{
-	struct onoff_manager *mgr = z_nrf_clock_control_get_onoff(CLOCK_CONTROL_NRF_SUBSYS_HF);
-	if (!mgr) {
-		return -ENXIO;
-	}
-
-	/* Completion may run inside request, or even after a timeout if the
-	 * manager already detached the notification. Never reuse this client. */
-	sys_notify_init_callback(&clocks_start_client.notify, clocks_start_complete);
-	int err = onoff_request(mgr, &clocks_start_client);
-	if (err < 0) {
-		return err;
-	}
-
-	if (k_sem_take(&clocks_start_sem, K_MSEC(HFXO_START_TIMEOUT_MS)) == 0) {
-		return clocks_start_result;
-	}
-
-	/* Cancels a queued request, or releases the ref already assigned at
-	 * transition completion, even if our callback hasn't run yet. For a
-	 * raced failed transition the manager is in ERROR and grants no ref. */
-	err = onoff_cancel_or_release(mgr, &clocks_start_client);
-	if (err < 0 && err != -EIO) {
-		LOG_ERR("HFXO timeout cleanup failed: %d", err);
-	}
-	return -ETIMEDOUT;
-}
 /* ESB pipe addresses (base addresses big-endian). */
 static const uint8_t discovery_base_addr_0[4] = {0x62, 0x39, 0x8A, 0xF2};
 static const uint8_t discovery_addr_prefix[8] = {0xFE, 0xFF, 0x29, 0x27, 0x09, 0x02, 0xB2, 0xD6};
@@ -6150,110 +6037,6 @@ uint32_t esb_send_remote_command_test_off_all(void)
 	return esb_send_remote_command_test_off_all_tx(0);
 }
 
-static const char *esb_pong_flag_name(uint8_t flag)
-{
-	switch (flag) {
-	case ESB_PONG_FLAG_NORMAL:
-		return "NORMAL";
-	case ESB_PONG_FLAG_WOM_CONTROL:
-		return "WOM_CONTROL";
-	case ESB_PONG_FLAG_SHUTDOWN:
-		return "SHUTDOWN";
-	case ESB_PONG_FLAG_CALIBRATE:
-		return "CALIBRATE";
-	case ESB_PONG_FLAG_CALIBRATE_ACC:
-		return "CALIBRATE_ACC";
-	case ESB_PONG_FLAG_MEOW:
-		return "MEOW";
-	case ESB_PONG_FLAG_SCAN:
-		return "SCAN";
-	case ESB_PONG_FLAG_MAG_CLEAR:
-		return "MAG_CLEAR";
-	case ESB_PONG_FLAG_MAG_CAL:
-		return "MAG_CAL";
-	case ESB_PONG_FLAG_MAG_ON:
-		return "MAG_ON";
-	case ESB_PONG_FLAG_MAG_OFF:
-		return "MAG_OFF";
-	case ESB_PONG_FLAG_MAG_AUTO_ON:
-		return "MAG_AUTO_ON";
-	case ESB_PONG_FLAG_MAG_AUTO_OFF:
-		return "MAG_AUTO_OFF";
-	case ESB_PONG_FLAG_REBOOT:
-		return "REBOOT";
-	case ESB_PONG_FLAG_CLEAR:
-		return "CLEAR";
-	case ESB_PONG_FLAG_DFU:
-		return "DFU";
-	case ESB_PONG_FLAG_DFU_OTA:
-		return "DFU_OTA";
-	case ESB_PONG_FLAG_SET_CHANNEL:
-		return "SET_CHANNEL";
-	case ESB_PONG_FLAG_CLEAR_CHANNEL:
-		return "CLEAR_CHANNEL";
-	case ESB_PONG_FLAG_SENS_SET:
-		return "SENS_SET";
-	case ESB_PONG_FLAG_SENS_RESET:
-		return "SENS_RESET";
-	case ESB_PONG_FLAG_SENS_AUTO:
-		return "SENS_AUTO";
-	case ESB_PONG_FLAG_RESET_ZRO:
-		return "RESET_ZRO";
-	case ESB_PONG_FLAG_RESET_ACC:
-		return "RESET_ACC";
-	case ESB_PONG_FLAG_RESET_BAT:
-		return "RESET_BAT";
-	case ESB_PONG_FLAG_PING:
-		return "PING";
-	case ESB_PONG_FLAG_RESET_TCAL:
-		return "RESET_TCAL";
-	case ESB_PONG_FLAG_TCAL_AUTO_ON:
-		return "TCAL_AUTO_ON";
-	case ESB_PONG_FLAG_TCAL_AUTO_OFF:
-		return "TCAL_AUTO_OFF";
-	case ESB_PONG_FLAG_TCAL_HEATED_START:
-		return "TCAL_HEATED_START";
-	case ESB_PONG_FLAG_FUSION_RESET:
-		return "FUSION_RESET";
-	case ESB_PONG_FLAG_TCAL_BOOT_ON:
-		return "TCAL_BOOT_ON";
-	case ESB_PONG_FLAG_TCAL_BOOT_OFF:
-		return "TCAL_BOOT_OFF";
-	case ESB_PONG_FLAG_TCAL_ON:
-		return "TCAL_ON";
-	case ESB_PONG_FLAG_TCAL_OFF:
-		return "TCAL_OFF";
-	case ESB_PONG_FLAG_TDMA_ON:
-		return "TDMA_ON";
-	case ESB_PONG_FLAG_TDMA_OFF:
-		return "TDMA_OFF";
-	case ESB_PONG_FLAG_TEST_MODE_ON:
-		return "TEST_MODE_ON";
-	case ESB_PONG_FLAG_TEST_MODE_OFF:
-		return "TEST_MODE_OFF";
-	case ESB_PONG_FLAG_DATA_COLLECT_ON:
-		return "DATA_COLLECT_ON";
-	case ESB_PONG_FLAG_DATA_COLLECT_OFF:
-		return "DATA_COLLECT_OFF";
-	case ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON:
-		return "DATA_COLLECT_BATCH_ON";
-	case ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF:
-		return "DATA_COLLECT_BATCH_OFF";
-	case ESB_PONG_FLAG_METADATA_REQUEST:
-		return "METADATA_REQUEST";
-	case ESB_PONG_FLAG_OTA_QUERY_INFO:
-		return "OTA_QUERY_INFO";
-	case ESB_PONG_FLAG_OTA_ABORT:
-		return "OTA_ABORT";
-	case ESB_PONG_FLAG_OTA_SUPPRESS:
-		return "OTA_SUPPRESS";
-	case ESB_PONG_FLAG_OTA_UNSUPPRESS:
-		return "OTA_UNSUPPRESS";
-	default:
-		return "UNKNOWN";
-	}
-}
-
 bool esb_request_metadata(uint8_t tracker_id, uint8_t mask, uint8_t chunk)
 {
 	if (tracker_id >= MAX_TRACKERS || mask == 0 || (mask & ~ESB_METADATA_MASK_VALID) != 0) {
@@ -6645,43 +6428,6 @@ void esb_reset_all_stats(void)
 		tracker_slots[i].tdma_prev_restarts = 0;
 	}
 	LOG_INF("All packet statistics have been reset");
-}
-// Toggle detailed statistics display on/off
-bool esb_toggle_stats_detailed(void)
-{
-	k_spinlock_key_t key = k_spin_lock(&stats_display_lock);
-	stats_detailed_enabled = !stats_detailed_enabled;
-	stats_detailed_end_time = 0;
-	bool enabled = stats_detailed_enabled;
-	k_spin_unlock(&stats_display_lock, key);
-	return enabled;
-}
-
-// Enable detailed statistics display for a specified duration (0 = toggle on/off permanently)
-void esb_set_stats_detailed(uint32_t duration_seconds)
-{
-	int64_t end_time = duration_seconds
-		? k_uptime_get() + (int64_t)duration_seconds * 1000 : 0;
-	k_spinlock_key_t key = k_spin_lock(&stats_display_lock);
-	if (duration_seconds == 0) {
-		// Toggle mode
-		stats_detailed_enabled = !stats_detailed_enabled;
-		stats_detailed_end_time = 0;
-	} else {
-		// Timed mode
-		stats_detailed_enabled = true;
-		stats_detailed_end_time = end_time;
-	}
-	k_spin_unlock(&stats_display_lock, key);
-}
-
-// Get current detailed stats status
-bool esb_get_stats_detailed_enabled(void)
-{
-	k_spinlock_key_t key = k_spin_lock(&stats_display_lock);
-	bool enabled = stats_detailed_enabled;
-	k_spin_unlock(&stats_display_lock, key);
-	return enabled;
 }
 
 void esb_set_channel_change_done_cb(esb_channel_change_done_cb_t cb)
