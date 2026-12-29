@@ -7588,10 +7588,7 @@ static void relay_control_plan(struct relay_control *control, struct rc_grant_pl
 	for (unsigned i = 0; i < RC_MAX; i++) {
 		unsigned key = irq_lock();
 		IRQ_PROBE_BEGIN(plan);
-		snapshot.learn.t[i].direct_permille = relay_coord.t[i].direct_permille;
-		snapshot.learn.t[i].rssi = relay_coord.t[i].rssi;
-		memcpy(snapshot.learn.peer[i], relay_coord.peer[i], sizeof(snapshot.learn.peer[i]));
-		memcpy(snapshot.learn.choice[i], relay_coord.choice[i], sizeof(snapshot.learn.choice[i]));
+		relay_plan_copy_row(&snapshot.learn, &relay_coord, i);
 		snapshot.maintenance_ms[i] = relay_coord.maintenance_ms[i];
 		snapshot.report_ms[i] = relay_coord.report_ms[i];
 		IRQ_PROBE_END(plan);

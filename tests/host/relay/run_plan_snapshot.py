@@ -14,10 +14,14 @@ code=r'''
 #define IRQ_PROBE_END(name)
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include "relay_coord.h"
 #include "relay_demand.h"
+_Static_assert(sizeof(struct rc_plan_snapshot)==1988, "control snapshot size");
+_Static_assert(sizeof(struct rc_learn_snapshot)==1348, "learning snapshot size");
+_Static_assert(sizeof(struct relay_coord)==4224 && offsetof(struct relay_coord, receipt)==3152, "coordinator layout");
 struct esb_payload {uint8_t data[72];};
 static struct relay_coord relay_coord;
 static struct relay_runtime_settings relay_applied_settings={16,RELAY_REPAIR_SLOTS,16,100,120,RELAY_REPAIR_SLOTS,0};
@@ -41,8 +45,13 @@ static void plan_watch(struct rc_plan_snapshot *snapshot,struct relay_control *c
  assert(!locked);assert(snapshot->learn.t[15].direct_permille==987);
  assert(snapshot->learn.peer[15][14].heard==(plans ? 88 : 77));
  assert(snapshot->watch[0].frame==12 && snapshot->receipt[0].received==8);
+ for(unsigned i=0;i<RC_MAX;i++)for(unsigned k=0;k<2;k++){
+  assert(snapshot->learn.choice[i][k].helper==relay_coord.choice[i][k].helper);
+  assert(snapshot->learn.choice[i][k].valid==relay_coord.choice[i][k].valid);
+ }
  /* Learning can run while control frame still holds its captured input. */
- struct rc_plan_snapshot before = *snapshot;
+ static struct rc_plan_snapshot before;
+ memcpy(&before, snapshot, sizeof(before));
  relay_learn_update(learn_now);
  assert(!memcmp(snapshot, &before, sizeof(before)));
  relay_plan_snapshot_watch(snapshot,c);plans++;
@@ -63,12 +72,15 @@ int main(void){
  relay_coord.t[2].direct_permille=1000;
  relay_coord_observe(&relay_coord,2,0,30,0,0,0);
  relay_coord.choice[0][0]=(struct rc_choice){.helper=2,.valid=true};
+ relay_coord.t[3].direct_permille=1000;
+ relay_coord.choice[0][1]=(struct rc_choice){.helper=3,.challenger=4,.streak=2,.valid=true};
  relay_coord.watch[0].frame=12;relay_coord.receipt[0].received=8;
  struct relay_control c={.profile=1,.session=42,.epoch=2,.members=0x7ff,.expected=0x7ff,.repair_count=RELAY_REPAIR_SLOTS};
  struct rc_grant_plan p;struct esb_payload wire;
  relay_control_plan(&c,&p,&wire,relay_origin,relay_layout_generation);
  assert(plans==3 && !locked && locks==2*RC_MAX+RELAY_CACHE_MAX_FRAMES+4);
  assert(!(c.primary_valid&1));
+ assert((c.backup_valid&1) && (c.helpers[0]>>4)==3);
  assert(relay_coord.peer[15][14].heard==88);
  /* Crossing 10 s doesn't age a frame's captured plan; learning ages live evidence. */
  learn_now=10000;

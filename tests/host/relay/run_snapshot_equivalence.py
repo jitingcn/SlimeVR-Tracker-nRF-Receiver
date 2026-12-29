@@ -67,6 +67,9 @@ source = source.encode()
 with tempfile.TemporaryDirectory() as directory:
     p = Path(directory)
     (p / 'old.c').write_bytes(source)
+    header = (root / 'src/connection/relay_coord.h').read_text()
+    assert header.count('struct rc_plan_learn learn;') == 1
+    (p / 'relay_coord.h').write_text(header.replace('struct rc_plan_learn learn;', 'struct rc_learn_snapshot learn;'))
     names = sorted(set(re.findall(rb'\brelay_(?:coord|learn_snapshot|plan_snapshot|stage)_\w+\b', source)))
     (p / 'rename.h').write_text('\n'.join('#define '+n.decode()+' baseline_'+n.decode() for n in names)+'\n')
     cc = shlex.split(os.environ.get('CC', 'cc'))

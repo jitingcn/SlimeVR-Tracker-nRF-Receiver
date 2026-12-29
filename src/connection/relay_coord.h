@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "relay_protocol.h"
 
@@ -207,8 +208,29 @@ struct rc_learn_snapshot {
 	struct rc_link_input t[RC_MAX];
 	uint16_t learn_members;
 };
+struct rc_plan_choice {
+	uint8_t helper;
+	uint8_t valid;
+};
+_Static_assert(sizeof(struct rc_plan_choice) == 2, "control only needs helper and validity");
+struct rc_plan_learn {
+	struct rc_peer peer[RC_MAX][RC_MAX];
+	struct rc_plan_choice choice[RC_MAX][2];
+	struct rc_link_input t[RC_MAX];
+	uint16_t learn_members;
+};
+static inline void relay_plan_copy_row(struct rc_plan_learn *s, const struct relay_coord *rc, unsigned i)
+{
+	s->t[i].direct_permille = rc->t[i].direct_permille;
+	s->t[i].rssi = rc->t[i].rssi;
+	memcpy(s->peer[i], rc->peer[i], sizeof(s->peer[i]));
+	for (unsigned k = 0; k < 2; k++) {
+		s->choice[i][k].helper = rc->choice[i][k].helper;
+		s->choice[i][k].valid = rc->choice[i][k].valid;
+	}
+}
 struct rc_plan_snapshot {
-	struct rc_learn_snapshot learn;
+	struct rc_plan_learn learn;
 	struct rc_watch watch[RELAY_CACHE_MAX_FRAMES];
 	struct rc_receipt receipt[RELAY_CACHE_MAX_FRAMES];
 	uint32_t maintenance_ms[RC_MAX], report_ms[RC_MAX];

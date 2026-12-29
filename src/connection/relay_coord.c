@@ -585,26 +585,32 @@ void relay_coord_observe(struct relay_coord *rc, uint8_t helper, uint8_t child,
 	p->heard = (uint8_t)total_heard;
 }
 
-static bool rc_listener(const struct rc_learn_snapshot *rc, uint8_t child, uint8_t h)
+static bool rc_link_listener(const struct rc_peer peer[][RC_MAX], const struct rc_link_input *t,
+	uint16_t members, uint8_t child, uint8_t h)
 {
 	if ((unsigned)h >= RC_MAX || (unsigned)child >= RC_MAX) return false;
-	const struct rc_peer *p = &rc->peer[h][child];
+	const struct rc_peer *p = &peer[h][child];
 	/* Unknown peers may collect provisional evidence. A measured silent
 	 * link must yield its repair slots; surveys can establish recovery. */
-	return relay_can_overhear(rc->learn_members, h, child) && rc->t[h].direct_permille >= RC_HEAD_MIN_PERMILLE &&
+	return relay_can_overhear(members, h, child) && t[h].direct_permille >= RC_HEAD_MIN_PERMILLE &&
 		!(p->expected >= 30U && p->heard == 0);
 }
 
-static bool rc_better(const struct rc_learn_snapshot *rc, uint8_t child, uint8_t a, uint8_t b,
-	const uint8_t *load)
+static bool rc_listener(const struct rc_plan_learn *rc, uint8_t child, uint8_t h)
 {
-	const struct rc_peer *pa = &rc->peer[a][child], *pb = &rc->peer[b][child];
+	return rc_link_listener(rc->peer, rc->t, rc->learn_members, child, h);
+}
+
+static bool rc_better(const struct rc_peer peer[][RC_MAX], const struct rc_link_input *t,
+	uint8_t child, uint8_t a, uint8_t b, const uint8_t *load)
+{
+	const struct rc_peer *pa = &peer[a][child], *pb = &peer[b][child];
 	int diff = (int)relay_coord_peer_ratio(pa) - relay_coord_peer_ratio(pb);
 	if (diff > 50 || diff < -50) {
 		return diff > 0;
 	}
-	unsigned ra = pa->rssi_x8 ? pa->rssi_x8 : (rc->t[a].rssi ? 8U * rc->t[a].rssi : 2040U);
-	unsigned rb = pb->rssi_x8 ? pb->rssi_x8 : (rc->t[b].rssi ? 8U * rc->t[b].rssi : 2040U);
+	unsigned ra = pa->rssi_x8 ? pa->rssi_x8 : (t[a].rssi ? 8U * t[a].rssi : 2040U);
+	unsigned rb = pb->rssi_x8 ? pb->rssi_x8 : (t[b].rssi ? 8U * t[b].rssi : 2040U);
 	if (ra != rb) {
 		return ra < rb;
 	}
@@ -617,7 +623,7 @@ static int rc_best_listener(const struct rc_learn_snapshot *rc, uint8_t child,
 {
 	int best = -1;
 	for (uint8_t h = 0; h < RC_MAX; h++) {
-		if ((excluded & RC_BIT(h)) || !rc_listener(rc, child, h)) continue;
+		if ((excluded & RC_BIT(h)) || !rc_link_listener(rc->peer, rc->t, rc->learn_members, child, h)) continue;
 		if (best >= 0) {
 			const struct rc_peer *a = &rc->peer[h][child], *b = &rc->peer[best][child];
 			/* With reports pending, a returned repair proves the directed
@@ -627,7 +633,7 @@ static int rc_best_listener(const struct rc_learn_snapshot *rc, uint8_t child,
 				continue;
 			}
 		}
-		if (best < 0 || rc_better(rc, child, h, best, load)) best = h;
+		if (best < 0 || rc_better(rc->peer, rc->t, child, h, best, load)) best = h;
 	}
 	return best;
 }
@@ -638,7 +644,7 @@ static void rc_learn_preferences(struct rc_learn_snapshot *rc, uint32_t now)
 		uint8_t load[RC_MAX] = {0};
 		for (unsigned k = 0; k < 2; k++) {
 			struct rc_choice *q = &rc->choice[c][k];
-			q->valid = q->valid && rc_listener(rc, c, q->helper);
+			q->valid = q->valid && rc_link_listener(rc->peer, rc->t, rc->learn_members, c, q->helper);
 			if (q->valid) load[q->helper]++;
 		}
 		for (unsigned k = 0; k < 2; k++) {
@@ -700,7 +706,7 @@ static bool rc_cover(struct rc_learn_snapshot *rc, struct rc_choice preferred[RC
 			int best = rc_best_listener(rc, c, load, visited | excluded);
 			const struct rc_choice *want = &preferred[c][k];
 			if (!n && want->valid && !(visited & RC_BIT(want->helper)) &&
-			    rc_listener(rc, c, want->helper) &&
+			    rc_link_listener(rc->peer, rc->t, rc->learn_members, c, want->helper) &&
 			    !(rc->choice[c][1U-k].valid && rc->choice[c][1U-k].helper == want->helper)) best = want->helper;
 			if (best < 0) break;
 			visited |= RC_BIT(best);
@@ -755,7 +761,7 @@ void relay_plan_snapshot_watch(struct rc_plan_snapshot *rc, struct relay_control
 	memset(c->helpers, 0, sizeof(c->helpers));
 	for (uint8_t child = 0; child < RC_MAX; child++) {
 		for (unsigned k = 0; k < 2; k++) {
-			struct rc_choice *q = &rc->learn.choice[child][k];
+			const struct rc_plan_choice *q = &rc->learn.choice[child][k];
 			if (!q->valid || !rc_listener(&rc->learn, child, q->helper)) {
 				continue;
 			}
@@ -862,7 +868,7 @@ static bool rc_rescue_better(
 			return candidate > previous;
 		}
 	}
-	return rc_better(&rc->learn, child, h, incumbent, load);
+	return rc_better(rc->learn.peer, rc->learn.t, child, h, incumbent, load);
 }
 
 /* Capture history is permission to listen, not proof of capture. Try up to two eligible
@@ -949,7 +955,7 @@ static void rc_plan_emergency(const struct rc_plan_snapshot *rc, const struct re
 			|| !rc_listener(&rc->learn, child, h)) {
 			continue;
 		}
-		if (retry < 0 || rc_better(&rc->learn, child, h, retry, load)) {
+		if (retry < 0 || rc_better(rc->learn.peer, rc->learn.t, child, h, retry, load)) {
 			retry = h;
 		}
 	}
@@ -1632,7 +1638,10 @@ static void rc_copy_learn(struct rc_learn_snapshot *s, const struct relay_coord 
 }
 static void rc_copy_plan(struct rc_plan_snapshot *s, const struct relay_coord *rc)
 {
-	rc_copy_learn(&s->learn, rc);
+	for (unsigned i = 0; i < RC_MAX; i++) {
+		relay_plan_copy_row(&s->learn, rc, i);
+	}
+	s->learn.learn_members = rc->learn_members;
 	memcpy(s->watch, rc->watch, sizeof(s->watch));
 	memcpy(s->receipt, rc->receipt, sizeof(s->receipt));
 	memcpy(s->maintenance_ms, rc->maintenance_ms, sizeof(s->maintenance_ms));
