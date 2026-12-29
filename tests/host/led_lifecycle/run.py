@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix="receiver-led-lifecycle-") as directory:
     for variant in range(6):  # no LED, GPIO, single PWM, SPI, pixel PWM normal/inverted
         binary = tmp / f"led-{variant}"
         subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
-            "-std=gnu11", "-Wall", "-Wextra", "-Wno-unused-function",
+            "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
             "-Wno-unused-variable", "-Wno-unused-parameter", "-g", "-O1",
             "-fsanitize=undefined", "-fno-omit-frame-pointer", f"-DVARIANT={variant}",
             "-I", str(tmp), "-I", str(ROOT / "src"),

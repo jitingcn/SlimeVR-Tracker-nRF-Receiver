@@ -316,7 +316,8 @@ static void init_case(enum sys_led_pattern request, int priority)
 #if LED_PIXEL_PWM
     missing_event = PWM_OK;
     pause_at_stop = false;
-    regs.EVENTS_LOOPSDONE = 1;
+    regs.MODE = regs.PRESCALER = 1;
+    regs.EVENTS_SEQEND[0] = regs.EVENTS_STOPPED = regs.EVENTS_LOOPSDONE = 1;
     CHECK(led_pin_init() == 0);
     CHECK(pwm_calls == 1 && last_frame_black && logged_errors == 0);
     check_pixel_idle();
@@ -520,6 +521,12 @@ static void test_bounded_force_off(void)
 #if LED_PIXEL_PWM
 static void test_pixel_frames(void)
 {
+    if (VARIANT == 4) {
+        memset(pixel_words, 0, sizeof(pixel_words));
+        led_pixel_pwm_init();
+        CHECK(pin_ready && ARRAY_SIZE(pixel_words) == 256);
+        for (size_t i = 0; i < ARRAY_SIZE(pixel_words); i++) CHECK(pixel_words[i] == 0x8000);
+    }
     init_case(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_BOOT);
     current = &worker;
     led_pin_set(SYS_LED_COLOR_DEFAULT, 5000, 8000);
@@ -529,6 +536,7 @@ static void test_pixel_frames(void)
         missing_event = fault;
         CHECK(led_pixel_pwm_set_rgb(0, 0, 0) == -ETIMEDOUT);
         CHECK(last_frame_black);
+        CHECK(regs.EVENTS_STOPPED == (fault != NO_STOPPED));
         check_pixel_idle();
         missing_event = PWM_OK;
         CHECK(led_pixel_pwm_set_rgb(0x81, 0x52, 0x0b) == 0);
@@ -544,6 +552,7 @@ static void test_pixel_shutdown(bool supersede)
     CHECK(run_thread(&caller) == EV_MSLEEP);
     pause_at_stop = true;
     CHECK(run_thread(&worker) == EV_PWM_STOP);
+    CHECK(regs.EVENTS_SEQEND[0] && !regs.EVENTS_STOPPED && !regs.TASKS_STOP);
     CHECK(last_frame_black && led_off_generation == 0);
     expire_sleep(&caller);
     CHECK(run_thread(&caller) == EV_MSLEEP);
