@@ -182,6 +182,8 @@ static int k_msgq_get(struct k_msgq *queue, void *message, int timeout)
 }
 
 static bool raw_device_ready = true, raw_dtr, raw_tx_enabled, console_tx_enabled;
+static bool console_dtr, serial_active;
+static unsigned raw_reads, console_reads;
 static int raw_callback_error;
 static void (*raw_callback)(const struct device *, void *);
 static void (*console_callback)(const struct device *, void *);
@@ -205,8 +207,15 @@ static int uart_irq_callback_user_data_set(const struct device *dev,
 }
 static int uart_line_ctrl_get(const struct device *dev, int command, uint32_t *value)
 {
-    assert(dev == &cdc_acm_uart1 && command == UART_LINE_CTRL_DTR);
-    *value = raw_dtr;
+    assert(command == UART_LINE_CTRL_DTR);
+    if (dev == &cdc_acm_uart1) {
+        raw_reads++;
+        *value = raw_dtr;
+    } else {
+        assert(dev == &zephyr_console);
+        console_reads++;
+        *value = console_dtr;
+    }
     return 0;
 }
 static void uart_irq_rx_disable(const struct device *dev) {}
@@ -372,8 +381,6 @@ struct raw_payload { uint8_t data[64]; uint8_t length, rssi; };
 #else
 static unsigned forbidden_initializations;
 static int data_collect_init(void) { forbidden_initializations++; return -EIO; }
-static void console_serial_close(void) {}
-static void console_serial_stop(void) {}
 #endif
 
 static void k_mutex_lock(int *mutex, int timeout)
@@ -389,18 +396,23 @@ static void k_mutex_lock(int *mutex, int timeout)
     *mutex = 1;
 }
 static void k_mutex_unlock(int *mutex) { assert(*mutex); *mutex = 0; }
-static int usb_serial_transition_lock, usb_ctrl_start_sem;
-static int64_t usb_start_time_ms;
-static void k_sem_give(int *sem) { (*sem)++; }
-static bool usb_enabled;
-static atomic_t usb_configured, usb_config_epoch;
-static void (*receiver_usb_state_callback)(bool);
+#include "usb.h"
+#define K_MUTEX_DEFINE(name) int name
+#define RECEIVER_EVENT_USB BIT(0)
+static unsigned receiver_events;
+static void k_event_post(unsigned *events, unsigned bits) { *events |= bits; }
+#define CONFIG_UART_CONSOLE 1
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+#define DT_NODE_HAS_COMPAT(node, compat) 1
+#else
+#define DT_NODE_HAS_COMPAT(node, compat) 0
+#endif
 struct usbd_context { int unused; };
 struct usbd_msg { int type; union { int status; const struct device *dev; }; };
 typedef void (*usbd_msg_cb_t)(struct usbd_context *, const struct usbd_msg *);
 enum {
     USBD_MSG_RESET, USBD_MSG_CONFIGURATION, USBD_MSG_VBUS_READY, USBD_MSG_VBUS_REMOVED,
-    USBD_MSG_CDC_ACM_CONTROL_LINE_STATE,
+    USBD_MSG_CDC_ACM_CONTROL_LINE_STATE, USBD_MSG_CDC_ACM_LINE_CODING,
 };
 #define USBD_SPEED_FS 0
 #define USB_BCC_MISCELLANEOUS 0xef
@@ -441,17 +453,25 @@ static int usbd_enable(struct usbd_context *ctx)
 {
     enable_had_raw_callback = raw_callback != NULL;
     device_enabled = true;
+    if (early_vbus) {
+        const struct usbd_msg config = {.type = USBD_MSG_CONFIGURATION, .status = 1};
+        registered_callback(ctx, &config);
+    }
     return 0;
 }
 static int usbd_disable(struct usbd_context *ctx) { device_enabled = false; return 0; }
-static bool get_status(int status) { return false; }
-static void set_status(int status, bool value) {}
-struct log_backend { int unused; };
-static struct log_backend backend;
+static bool get_status(int status) { return serial_active; }
+static void set_status(int status, bool value) { serial_active = value; }
+#define CONFIG_LOG_MAX_LEVEL 4
+struct log_backend_control { void *ctx; };
+struct log_backend { struct log_backend_control *cb; };
+static struct log_backend_control control;
+static struct log_backend backend = {&control};
+static bool logging;
 static const struct log_backend *log_backend_get_by_name(const char *name) { return &backend; }
-static void log_backend_disable(const struct log_backend *value) {}
-
-bool receiver_usb_is_configured(void);
+static void log_backend_disable(const struct log_backend *value) { logging = false; }
+static void log_backend_enable(const struct log_backend *value, void *ctx, int level) { logging = true; }
+static void sys_request_system_reboot(void) { assert(false); }
 
 #include "production.inc"
 
@@ -636,15 +656,35 @@ static void configure_usb(void)
     assert(device_enabled && registered_callback);
     const struct usbd_msg configured = {.type = USBD_MSG_CONFIGURATION, .status = 1};
     registered_callback(&slimevr_usbd, &configured);
-    assert(usb_configured == 1);
+    assert(receiver_usb_is_configured());
+}
+static void service_usb_event(void)
+{
+    assert(receiver_events == RECEIVER_EVENT_USB);
+    receiver_events = 0;
+    assert(usb_service() == uptime_ms + 1000);
+}
+static void console_line_state_changed(bool dtr)
+{
+    const struct usbd_msg msg = {
+        .type = USBD_MSG_CDC_ACM_CONTROL_LINE_STATE, .dev = &zephyr_console,
+    };
+    unsigned reads = raw_reads;
+    console_dtr = dtr;
+    registered_callback(&slimevr_usbd, &msg);
+    service_usb_event();
+    assert(raw_reads == reads);
+    assert(console_input.active == dtr && serial_active == dtr && logging == dtr);
 }
 static void raw_line_state_changed(bool dtr)
 {
+    unsigned reads = console_reads;
     raw_dtr = dtr;
     const struct usbd_msg msg = {
         .type = USBD_MSG_CDC_ACM_CONTROL_LINE_STATE, .dev = &cdc_acm_uart1,
     };
     registered_callback(&slimevr_usbd, &msg);
+    assert(!receiver_events && console_reads == reads);
 }
 static void start_single(void)
 {
@@ -741,10 +781,8 @@ static void test_raw_reconfigure(bool delayed_reset)
     assert(!usb_configured && !buf_used() && dc_discarded_bytes_total == 15);
     receive_raw(2, 10);
     configure_usb();
-    const struct usbd_msg console_dtr = {
-        .type = USBD_MSG_CDC_ACM_CONTROL_LINE_STATE, .dev = &zephyr_console,
-    };
-    registered_callback(&slimevr_usbd, &console_dtr);
+    service_usb_event();
+    console_line_state_changed(true);
     if (!delayed_reset) {
         receive_raw(2, 11);
         assert(dc_frames_queued == 1 && dc_frames_dropped == 2 && !buf_used());
@@ -782,13 +820,16 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "device-not-ready")) raw_device_ready = false;
     if (!strcmp(argv[1], "callback-failure")) raw_callback_error = -EIO;
     if (!strcmp(argv[1], "early-vbus")) detect_vbus = early_vbus = true;
-    usb_init_thread();
+    int result = start_usb();
     if (!strcmp(argv[1], "device-not-ready") || !strcmp(argv[1], "callback-failure")) {
-        assert(!setup_entered && !registered_callback && !device_enabled && !usb_enabled);
-        assert(usb_ctrl_start_sem == 0 && !dc_timer.active && !cdc_ready);
+        assert(result == (raw_device_ready ? -EIO : -ENODEV));
+        assert(!setup_entered && !registered_callback && !device_enabled && !receiver_usb_is_enabled());
+        assert(!dc_timer.active && !cdc_ready);
     } else {
-        assert(setup_entered && device_enabled && usb_enabled && usb_ctrl_start_sem == 1);
-        configure_usb();
+        assert(result == 0 && setup_entered && device_enabled && receiver_usb_is_enabled());
+        assert(setup_had_raw_callback && enable_had_raw_callback);
+        if (!early_vbus) configure_usb();
+        service_usb_event();
         raw_dtr = strcmp(argv[1], "raw-reopen") != 0;
         if (!strcmp(argv[1], "raw-reconfigure") || !strcmp(argv[1], "raw-delayed-reset")) {
             test_raw_reconfigure(!strcmp(argv[1], "raw-delayed-reset"));
@@ -798,15 +839,15 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[1], "batch-console")) {
             start_batch();
             void (*saved_callback)(const struct device *, void *) = raw_callback;
-            console_serial_start();
+            console_line_state_changed(true);
             assert(console_input.active && console_callback && data_collect_batch_is_active());
             assert(data_collect_batch_is_target(2) && data_collect_batch_is_target(3));
             sample(1, 11);
             assert(output_len == 0 && radio_count == 2);
             sample(2, 11);
             expect_output(frame2_11, sizeof(frame2_11));
-            console_serial_close();
-            console_serial_start();
+            console_line_state_changed(false);
+            console_line_state_changed(true);
             assert(console_input.active && console_threads == 1 && raw_callback == saved_callback);
             assert(data_collect_batch_is_target(2) && data_collect_batch_is_target(3));
             sample(3, 11);
@@ -816,12 +857,12 @@ int main(int argc, char **argv)
             start_single();
             if (!strcmp(argv[1], "single-console")) {
                 void (*saved_callback)(const struct device *, void *) = raw_callback;
-                console_serial_start();
+                console_line_state_changed(true);
                 assert(console_input.active && console_callback && data_collect_is_target(2));
                 sample(2, 11);
                 expect_output(frame2_11, sizeof(frame2_11));
-                console_serial_close();
-                console_serial_start();
+                console_line_state_changed(false);
+                console_line_state_changed(true);
                 assert(console_input.active && console_threads == 1 && raw_callback == saved_callback);
                 assert(data_collect_is_target(2));
                 sample(2, 12);
@@ -843,6 +884,14 @@ int main(int argc, char **argv)
                 receive_raw(2, 14);
                 assert(dc_frames_queued == 2 && dc_frames_dropped == 2);
                 assert(radio_count == 1);
+                raw_line_state_changed(true);
+                receive_raw(2, 15);
+                assert(buf_used() == 15);
+                raw_line_state_changed(false);
+                assert(!buf_used() && dc_discarded_bytes_total == 30);
+                raw_line_state_changed(true);
+                run_work();
+                expect_output(frame2_12, sizeof(frame2_12));
             } else {
                 assert(!strcmp(argv[1], "raw-only") || !strcmp(argv[1], "early-vbus"));
                 assert(!console_input.active && !console_callback);
@@ -850,14 +899,21 @@ int main(int argc, char **argv)
                 expect_output(frame2_11, sizeof(frame2_11));
                 assert(radio_count == 1 && data_collect_is_target(2));
             }
-            assert(setup_had_raw_callback && enable_had_raw_callback);
         }
     }
 #else
     assert(!strcmp(argv[1], "disabled") || !strcmp(argv[1], "dedicated-hid"));
-    usb_init_thread();
-    assert(setup_entered && registered_callback && device_enabled && usb_enabled);
-    assert(usb_ctrl_start_sem == 1 && forbidden_initializations == 0);
+    assert(start_usb() == 0);
+    assert(setup_entered && registered_callback && device_enabled && receiver_usb_is_enabled());
+    assert(forbidden_initializations == 0);
+    const struct usbd_msg configured = {.type = USBD_MSG_CONFIGURATION, .status = 1};
+    registered_callback(&slimevr_usbd, &configured);
+    assert(receiver_events == RECEIVER_EVENT_USB);
+    receiver_events = 0;
+    assert(usb_service() == uptime_ms + 1000);
+    const struct usbd_msg line = {.type = USBD_MSG_CDC_ACM_CONTROL_LINE_STATE, .dev = &zephyr_console};
+    registered_callback(&slimevr_usbd, &line);
+    assert(!receiver_events && !console_reads && !raw_reads);
 #endif
     puts(argv[1]);
     return 0;

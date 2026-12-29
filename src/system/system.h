@@ -8,6 +8,7 @@
 #include "led.h"
 #include "status.h"
 
+#define ADAFRUIT_BOOTLOADER (CONFIG_BUILD_OUTPUT_UF2 && !CONFIG_BOOTLOADER_MCUBOOT)
 #define DFU_EXISTS (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT)
 
 #define STORED_TRACKERS 1
@@ -25,6 +26,13 @@ void sys_read(uint16_t id, void* data, size_t len);
 /* Raw NVS record length or negative errno; never clears the destination. */
 int sys_read_checked(uint16_t id, void *data, size_t len);
 
+extern struct k_event receiver_events;
+#define RECEIVER_EVENT_USB BIT(0)
+#define RECEIVER_EVENT_BUTTON BIT(1)
+
+void button_boot_init(void);
+/* Next absolute uptime deadline in ms, or INT64_MAX until a button event. */
+int64_t button_service(void);
 bool button_read(void);
 bool button_read_filtered(void);
 void sys_request_system_reboot(void);

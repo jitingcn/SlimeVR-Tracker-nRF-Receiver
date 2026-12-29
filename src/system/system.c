@@ -1,5 +1,6 @@
 #include "globals.h"
 #include "connection/esb.h"
+#include "rcv_cmd.h"
 #include "system/led.h"
 #include "system/status.h"
 
@@ -37,9 +38,13 @@ static const struct gpio_dt_spec button0 = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios
 #define BUTTON_SEQUENCE_MS 1000
 #define BUTTON_BLINK_MS 1000
 #define BUTTON_DFU_MS 10000
-static K_SEM_DEFINE(button_wake_sem, 0, 1);
-/* The GPIO IRQ records releases even while the button thread scans for trackers. */
-static int64_t press_time = 0;
+#define BUTTON_CLEAR_MS 5000
+#define BUTTON_DEBOUNCE_MS 50
+static int64_t press_time = -1;
+static int64_t button_last_press = -1;
+static int64_t boot_start = -1;
+static int64_t boot_release_at;
+static bool boot_long;
 static struct button_release {
 	int64_t at;
 	int64_t duration;
@@ -48,9 +53,6 @@ static uint8_t button_release_head, button_release_count;
 static bool button_releases_lost;
 static int64_t button_dropped_at;
 bool button_held_from_init;
-static void button_thread(void);
-/* Equal with the LED worker; below ESB. */
-K_THREAD_DEFINE(button_thread_id, 2048, button_thread, NULL, NULL, NULL, BUTTON_THREAD_PRIORITY, 0, 0);
 #else
 #define BUTTON_EXISTS false
 #pragma message "Button GPIO does not exist"
@@ -63,7 +65,7 @@ K_THREAD_DEFINE(button_thread_id, 2048, button_thread, NULL, NULL, NULL, BUTTON_
 #define ADAFRUIT_RECOVERY_WDT_SECOND 0xE2
 #define ADAFRUIT_RECOVERY_FATAL 0xE3
 #define ADAFRUIT_RECOVERY_CAPABILITY 0x52435631u
-#define ADAFRUIT_RECOVERY_ENABLED (CONFIG_SOC_SERIES_NRF52 && CONFIG_BUILD_OUTPUT_UF2 && !CONFIG_BOOTLOADER_MCUBOOT)
+#define ADAFRUIT_RECOVERY_ENABLED (CONFIG_SOC_SERIES_NRF52 && ADAFRUIT_BOOTLOADER)
 
 static uint32_t boot_reset_reason;
 #if ADAFRUIT_RECOVERY_ENABLED
@@ -269,10 +271,15 @@ static void button_pressed(const struct device *dev, struct gpio_callback *cb, u
 	if (!pressed && button_held_from_init) { // after first depress, now allow events that need unambiguous button hold
 		button_held_from_init = false;
 	}
-	if (press_time && pressed) // unusual press event on button already pressed
-		return;
-	if (press_time && current_time - press_time > 50) // debounce
-	{
+	if (boot_release_at == INT64_MAX) {
+		if (pressed)
+			return;
+		boot_release_at = current_time;
+	} else if (pressed) {
+		if (press_time >= 0)
+			return;
+		button_last_press = current_time;
+	} else if (press_time >= 0 && current_time - press_time > BUTTON_DEBOUNCE_MS) {
 		/* After overflow, discard the rest of that sequence as well. */
 		if (button_dropped_at && current_time - button_dropped_at <= BUTTON_SEQUENCE_MS) {
 			button_dropped_at = current_time;
@@ -287,8 +294,8 @@ static void button_pressed(const struct device *dev, struct gpio_callback *cb, u
 			button_release_count++;
 		}
 	}
-	press_time = pressed ? current_time : 0;
-	k_sem_give(&button_wake_sem);
+	press_time = pressed ? current_time : -1;
+	k_event_post(&receiver_events, RECEIVER_EVENT_BUTTON);
 }
 
 static struct gpio_callback button_cb_data;
@@ -345,179 +352,263 @@ void sys_request_system_reboot(void)
 }
 
 #if BUTTON_EXISTS
-static void button_thread(void)
-{
-	int num_presses = 0;
-	int64_t last_release = 0;
-	int64_t press_start_time = 0;
-#if DFU_EXISTS
-	bool long_press_10s_handled = false;
-#endif
-	int64_t last_blink_time = 0;
-	bool led_state = false;
-	bool clear_feedback = false;
+enum button_action {
+	BUTTON_SHUTDOWN,
+	BUTTON_EXIT_PAIR,
+	BUTTON_PAIR,
+	BUTTON_CLEAR,
+	BUTTON_BOOT_CLEAR,
+};
 
-	while (1)
-	{
-		struct button_release release = {0};
-		unsigned int key = irq_lock();
-		int64_t current_time = k_uptime_get();
-		int64_t pressed_at = press_time;
-		bool releases_lost = button_releases_lost;
-		button_releases_lost = false;
-		if (releases_lost) {
-			num_presses = 0;
-			last_release = 0;
+/* Main owns the FIFO. The worker borrows its head until it posts completion. */
+static struct {
+	uint8_t actions[8];
+	uint8_t head, count;
+	bool done;
+	int feedback;
+	int64_t feedback_at;
+} button_jobs;
+
+static struct {
+	int64_t pressed_at;
+	int64_t last_release;
+	int64_t next_blink;
+	int clicks;
+	bool led_on;
+#if DFU_EXISTS
+	bool dfu_requested;
+#endif
+} gesture = {.pressed_at = -1};
+
+static void button_action_handler(struct k_work *work)
+{
+	(void)work;
+	enum button_action action = button_jobs.actions[button_jobs.head];
+	int feedback = -1;
+	switch (action) {
+	case BUTTON_SHUTDOWN:
+		esb_request_all_shutdown();
+		feedback = SYS_LED_PATTERN_ONESHOT_POWEROFF;
+		break;
+	case BUTTON_EXIT_PAIR:
+		esb_finish_pair();
+		feedback = SYS_LED_PATTERN_ONESHOT_PROGRESS;
+		break;
+	case BUTTON_PAIR:
+		esb_start_pairing();
+		break;
+	case BUTTON_CLEAR:
+	case BUTTON_BOOT_CLEAR:
+		if (esb_clear() == 0)
+			feedback = SYS_LED_PATTERN_ONESHOT_COMPLETE;
+		else if (action == BUTTON_BOOT_CLEAR)
+			feedback = SYS_LED_PATTERN_ONESHOT_POWERON;
+		break;
+	}
+	unsigned int key = irq_lock();
+	button_jobs.feedback = feedback;
+	button_jobs.done = true;
+	irq_unlock(key);
+	k_event_post(&receiver_events, RECEIVER_EVENT_BUTTON);
+}
+
+static K_WORK_DEFINE(button_action_work, button_action_handler);
+
+static void button_submit_head(void)
+{
+	int err = rcv_cmd_submit_button_work(&button_action_work);
+	if (err < 0) {
+		LOG_ERR("Button work submission failed: %d", err);
+		button_jobs.feedback = -1;
+		button_jobs.done = true;
+		k_event_post(&receiver_events, RECEIVER_EVENT_BUTTON);
+	}
+}
+
+static void button_enqueue(enum button_action action, int64_t at)
+{
+	if (button_jobs.count == ARRAY_SIZE(button_jobs.actions)) {
+		LOG_ERR("Button action queue full");
+		return;
+	}
+	uint8_t tail = (button_jobs.head + button_jobs.count) % ARRAY_SIZE(button_jobs.actions);
+	button_jobs.actions[tail] = action;
+	button_jobs.feedback_at = at;
+	if (++button_jobs.count == 1)
+		button_submit_head();
+}
+
+static void button_complete(void)
+{
+	unsigned int key = irq_lock();
+	bool done = button_jobs.done;
+	button_jobs.done = false;
+	bool current = button_last_press < button_jobs.feedback_at;
+	irq_unlock(key);
+	if (!done)
+		return;
+
+	button_jobs.head = (button_jobs.head + 1) % ARRAY_SIZE(button_jobs.actions);
+	if (--button_jobs.count)
+		button_submit_head();
+	else if (current && button_jobs.feedback >= 0)
+		set_led(button_jobs.feedback, SYS_LED_PRIORITY_HIGHEST);
+}
+
+static int64_t button_boot_service(void)
+{
+	unsigned int key = irq_lock();
+	int64_t released = boot_release_at;
+	int64_t now = k_uptime_get();
+	irq_unlock(key);
+	int64_t held = MIN(released, now) - boot_start;
+	if (held > BUTTON_CLEAR_MS || released != INT64_MAX) {
+		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_BOOT);
+		if (held > BUTTON_CLEAR_MS) {
+			LOG_INF("Boot-time pairing reset requested");
+			button_enqueue(BUTTON_BOOT_CLEAR, boot_start + BUTTON_CLEAR_MS + 1);
+		} else if (held > BUTTON_DEBOUNCE_MS) {
+			set_led(SYS_LED_PATTERN_ONESHOT_POWERON, SYS_LED_PRIORITY_HIGHEST);
 		}
-		/* A queued release can still join the sequence after its wall-clock deadline. */
-		int64_t next_at = button_release_count ? button_releases[button_release_head].at : current_time;
-		bool sequence_complete = last_release && next_at - last_release > BUTTON_SEQUENCE_MS;
-		if (button_release_count && !sequence_complete) {
+		boot_start = -1;
+		return INT64_MAX;
+	}
+	if (held <= BUTTON_BLINK_MS)
+		return boot_start + BUTTON_BLINK_MS + 1;
+	if (!boot_long) {
+		set_led(SYS_LED_PATTERN_LONG, SYS_LED_PRIORITY_HIGHEST);
+		boot_long = true;
+	}
+	return boot_start + BUTTON_CLEAR_MS + 1;
+}
+
+static void button_finish_sequence(void)
+{
+	switch (gesture.clicks) {
+	case 1:
+		LOG_INF("Shutdown all trackers requested");
+		button_enqueue(BUTTON_SHUTDOWN, gesture.last_release);
+		break;
+	case 2:
+		LOG_INF("Exit pairing mode requested");
+		button_enqueue(BUTTON_EXIT_PAIR, gesture.last_release);
+		break;
+	case 3:
+		LOG_INF("Enter pairing mode requested");
+		button_enqueue(BUTTON_PAIR, gesture.last_release);
+		break;
+	default:
+		LOG_WRN("Unknown button sequence: %d presses", gesture.clicks);
+		break;
+	}
+	gesture.clicks = 0;
+}
+
+static int64_t button_hold_service(int64_t pressed_at, int64_t now)
+{
+	if (pressed_at != gesture.pressed_at) {
+		gesture.pressed_at = pressed_at;
+		gesture.led_on = pressed_at >= 0;
+		set_status(SYS_STATUS_BUTTON_PRESSED, gesture.led_on);
+		set_led(gesture.led_on ? SYS_LED_PATTERN_ON : SYS_LED_PATTERN_OFF,
+			SYS_LED_PRIORITY_HIGHEST);
+		gesture.next_blink = pressed_at + BUTTON_BLINK_MS;
+#if DFU_EXISTS
+		gesture.dfu_requested = false;
+#endif
+	}
+	if (pressed_at < 0 || !button_read())
+		return INT64_MAX;
+	if (now >= gesture.next_blink) {
+		gesture.led_on = !gesture.led_on;
+		set_led(gesture.led_on ? SYS_LED_PATTERN_ON : SYS_LED_PATTERN_OFF,
+			SYS_LED_PRIORITY_HIGHEST);
+		gesture.next_blink = now + BUTTON_BLINK_MS;
+	}
+#if DFU_EXISTS
+	if (!gesture.dfu_requested) {
+		int64_t dfu_at = pressed_at + BUTTON_DFU_MS;
+		if (now < dfu_at)
+			return MIN(gesture.next_blink, dfu_at);
+		gesture.dfu_requested = true;
+		LOG_INF("DFU mode requested (10s)");
+		sys_enter_dfu(false);
+	}
+#endif
+	return gesture.next_blink;
+}
+#endif
+
+void button_boot_init(void)
+{
+#if BUTTON_EXISTS
+	unsigned int key = irq_lock();
+	if (button_read()) {
+		boot_start = k_uptime_get();
+		boot_release_at = INT64_MAX;
+		boot_long = false;
+		press_time = -1;
+		irq_unlock(key);
+		LOG_INF("Button detected during boot");
+		return;
+	}
+	irq_unlock(key);
+#endif
+	set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_BOOT);
+}
+
+int64_t button_service(void)
+{
+#if BUTTON_EXISTS
+	if (boot_start >= 0) {
+		int64_t deadline = button_boot_service();
+		if (deadline != INT64_MAX)
+			return deadline;
+	}
+	while (1) {
+		unsigned int key = irq_lock();
+		int64_t now = k_uptime_get();
+		int64_t pressed_at = press_time;
+		bool lost = button_releases_lost;
+		button_releases_lost = false;
+		bool queued = button_release_count != 0;
+		struct button_release release = {0};
+		if (queued) {
 			release = button_releases[button_release_head];
 			button_release_head = (button_release_head + 1) % ARRAY_SIZE(button_releases);
 			button_release_count--;
 		}
 		irq_unlock(key);
-		if (releases_lost)
+		if (lost) {
 			LOG_WRN("Button release queue overflow");
-
-		int64_t press_duration = release.duration;
-
-		// A debounced release counts even if the thread missed the press.
-		if (press_duration)
-		{
-			// Check for long press (execute 5s function only on release)
-			if (press_duration >= 5000 && press_duration < BUTTON_DFU_MS)
-			{
-				LOG_INF("Clear all pairings requested (5s) - triggered on release");
-				if (esb_clear() == 0) {
-					set_led(SYS_LED_PATTERN_ONESHOT_COMPLETE, SYS_LED_PRIORITY_HIGHEST);
-					clear_feedback = true;
-				} else {
-					LOG_ERR("Pairings were not cleared");
-				}
-				// Reset counters
-				num_presses = 0;
-				last_release = 0;
-			}
-			else if (press_duration < 5000) // Only short presses count for press sequences
-			{
-				num_presses++;
-				LOG_INF("Button pressed %d times (duration: %lldms)", num_presses, press_duration);
-				last_release = release.at;
-			}
-			else
-			{
-				LOG_INF("Long press completed (duration: %lldms)", press_duration);
-				// Reset counters
-				num_presses = 0;
-				last_release = 0;
-			}
-			continue;
+			gesture.clicks = 0;
 		}
-
-		if (pressed_at != press_start_time)
-		{
-			press_start_time = pressed_at;
-			set_status(SYS_STATUS_BUTTON_PRESSED, pressed_at != 0);
-			/* The release must not replace the clear-pairings one-shot. */
-			if (pressed_at || !clear_feedback) {
-				set_led(pressed_at ? SYS_LED_PATTERN_ON : SYS_LED_PATTERN_OFF,
-					SYS_LED_PRIORITY_HIGHEST);
-			}
-			clear_feedback = false;
-			if (pressed_at)
-			{
-#if DFU_EXISTS
-				long_press_10s_handled = false;
-#endif
-				last_blink_time = current_time;
-				led_state = true;
-				LOG_INF("Button press started");
-			}
+		/* A queued release can still join the sequence after its wall-clock deadline. */
+		int64_t next_at = queued ? release.at : now;
+		if (gesture.clicks && next_at - gesture.last_release > BUTTON_SEQUENCE_MS)
+			button_finish_sequence();
+		if (!queued) {
+			int64_t deadline = button_hold_service(pressed_at, now);
+			button_complete();
+			if (gesture.clicks)
+				deadline = MIN(deadline, gesture.last_release + BUTTON_SEQUENCE_MS + 1);
+			return deadline;
 		}
-
-		int64_t deadline = 0;
-		if (pressed_at && button_read())
-		{
-			int64_t hold_duration = current_time - press_start_time;
-
-			// Blink every second to confirm timing
-			if (current_time - last_blink_time >= BUTTON_BLINK_MS)
-			{
-				led_state = !led_state;
-				if (led_state)
-					set_led(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_HIGHEST);
-				else
-					set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
-				last_blink_time = current_time;
-				LOG_INF("Button held for %lld seconds", hold_duration / 1000);
-			}
-			deadline = last_blink_time + BUTTON_BLINK_MS;
-
-#if DFU_EXISTS
-			if (!long_press_10s_handled) {
-				int64_t dfu_deadline = press_start_time + BUTTON_DFU_MS;
-				if (current_time >= dfu_deadline) {
-					long_press_10s_handled = true;
-					LOG_INF("DFU mode requested (10s)");
-					sys_enter_dfu(false);
-				} else {
-					deadline = MIN(deadline, dfu_deadline);
-				}
-			}
-#endif
-		}
-
-		// Handle multiple press patterns (only for short presses)
-		if (sequence_complete)
-		{
-			LOG_INF("Button sequence completed: %d presses", num_presses);
-
-			switch (num_presses)
-			{
-			case 1: // Shutdown all active trackers
-				LOG_INF("Shutdown all trackers requested");
-				esb_request_all_shutdown();
-				set_led(SYS_LED_PATTERN_ONESHOT_POWEROFF, SYS_LED_PRIORITY_HIGHEST);
-				break;
-
-			case 2: // Exit pairing mode
-				LOG_INF("Exit pairing mode requested");
-				esb_finish_pair();
-				set_led(SYS_LED_PATTERN_ONESHOT_PROGRESS, SYS_LED_PRIORITY_HIGHEST);
-				break;
-
-			case 3: // Enter pairing mode (non-blocking)
-				LOG_INF("Enter pairing mode requested");
-				esb_start_pairing();
-				break;
-
-			default:
-				LOG_WRN("Unknown button sequence: %d presses", num_presses);
-				break;
-			}
-
-			num_presses = 0;
-			last_release = 0;
-			continue;
-		}
-
-		if (last_release) {
-			int64_t sequence_deadline = last_release + BUTTON_SEQUENCE_MS + 1;
-			deadline = deadline ? MIN(deadline, sequence_deadline) : sequence_deadline;
-		}
-		if (!deadline) {
-			(void)k_sem_take(&button_wake_sem, K_FOREVER);
+		if (release.duration < BUTTON_CLEAR_MS) {
+			gesture.clicks++;
+			gesture.last_release = release.at;
 		} else {
-			int64_t remaining = deadline - k_uptime_get();
-			if (remaining > 0) {
-				(void)k_sem_take(&button_wake_sem, K_MSEC(remaining));
+			gesture.clicks = 0;
+			if (release.duration < BUTTON_DFU_MS) {
+				LOG_INF("Clear all pairings requested on release (5s)");
+				button_enqueue(BUTTON_CLEAR, release.at);
 			}
 		}
 	}
-}
+#else
+	return INT64_MAX;
 #endif
+}
 
 int sys_write_checked(uint16_t id, const void *data, size_t len)
 {

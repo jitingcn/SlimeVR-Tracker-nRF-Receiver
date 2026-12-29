@@ -24,9 +24,12 @@
 #define SLIMENRF_USB
 
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef void (*receiver_usb_state_cb_t)(bool configured);
 
+int usb_init(void);
+int64_t usb_service(void);
 bool receiver_usb_is_enabled(void);
 bool receiver_usb_is_configured(void);
 void receiver_usb_set_state_callback(receiver_usb_state_cb_t callback);

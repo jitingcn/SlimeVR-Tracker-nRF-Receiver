@@ -65,6 +65,11 @@ static int rssi_wq_init(void)
 
 SYS_INIT(rssi_wq_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
 
+int rcv_cmd_submit_button_work(struct k_work *work)
+{
+	return k_work_submit_to_queue(&rssi_wq, work);
+}
+
 static void reset_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);

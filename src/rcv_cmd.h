@@ -11,6 +11,9 @@
 
 #include "rcv_hid_cmd.h"
 
+struct k_work;
+int rcv_cmd_submit_button_work(struct k_work *work);
+
 #if defined(CONFIG_RELAY)
 /* Called once per new stage under irq_lock. */
 void rcv_cmd_hid_stage_started(void);

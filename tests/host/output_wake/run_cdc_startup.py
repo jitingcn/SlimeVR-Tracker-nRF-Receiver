@@ -120,11 +120,8 @@ production += '''\nstatic void receive_raw(uint8_t tracker, uint16_t sequence)
 #endif
 '''
 production += '\n#ifndef TEST_RAW_HID\n'
-production += '\n'.join(function(usb, name) for name in (
-    'receiver_usb_set_configured', 'usbd_add_string_descriptors', 'usbd_setup',
-    'receiver_usb_is_configured',
-    'usb_vbus_present', 'usb_enable_device', 'usb_close_serial', 'status_cb',
-    'usb_init_thread'))
+production += usb[usb.index('#define ADAFRUIT_DFU_MAGIC_SERIAL_ONLY_RESET'):]
+production += function((src / 'main.c').read_text(), 'start_usb')
 production += '\n#endif\n'
 
 cases = {
