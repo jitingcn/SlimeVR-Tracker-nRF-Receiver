@@ -137,9 +137,15 @@ void data_collect_batch_stop(void)
 	dc_stop(true);
 }
 
-static void dc_start(uint8_t tracker_id, uint32_t mask, uint16_t rate_hz, bool batch)
+static bool dc_start(uint8_t tracker_id, uint32_t mask, uint16_t rate_hz, bool batch)
 {
 	unsigned int key = irq_lock();
+#ifndef CONFIG_DATA_COLLECT_HID
+	if (dc_owner != DC_OTA_NONE) {
+		irq_unlock(key);
+		return false;
+	}
+#endif
 	struct dc_stopped stopped = dc_stop_locked(data_collect_batch_is_active());
 	if (stopped.mask == 0) {
 		dc_reset_output_locked();
@@ -162,18 +168,22 @@ static void dc_start(uint8_t tracker_id, uint32_t mask, uint16_t rate_hz, bool b
 	}
 	irq_unlock(key);
 	dc_log_stop(stopped);
+	if (batch) {
+		LOG_INF("Batch data collection STARTED mask=0x%08x rate=%u Hz", (unsigned int)mask, rate_hz);
+	} else {
+		LOG_INF("Data collection STARTED for tracker %u", tracker_id);
+	}
+	return true;
 }
 
-void data_collect_start(uint8_t tracker_id)
+bool data_collect_start(uint8_t tracker_id)
 {
-	dc_start(tracker_id, 0, 0, false);
-	LOG_INF("Data collection STARTED for tracker %u", tracker_id);
+	return dc_start(tracker_id, 0, 0, false);
 }
 
-void data_collect_batch_start(uint32_t mask, uint16_t rate_hz)
+bool data_collect_batch_start(uint32_t mask, uint16_t rate_hz)
 {
-	dc_start(0, mask, rate_hz, true);
-	LOG_INF("Batch data collection STARTED mask=0x%08x rate=%u Hz", (unsigned int)mask, rate_hz);
+	return dc_start(0, mask, rate_hz, true);
 }
 
 static bool dc_expired_locked(void)

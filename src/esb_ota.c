@@ -44,6 +44,9 @@
 #include "connection/esb.h"
 #include "ota_workspace.h"
 #include "receiver_ota.h"
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+#include "data_collect.h"
+#endif
 
 #include <zephyr/kernel.h>
 #include <zephyr/sys/byteorder.h>
@@ -98,6 +101,9 @@ static struct k_spinlock ota_relay_lock;
 
 static struct {
 	bool active;
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+	uint8_t admitting; /* First target ID + 1 while raw OFF and CDC handoff can sleep. */
+#endif
 	uint8_t num_targets;
 	uint8_t target_ids[OTA_MAX_PARALLEL]; /* List of participating tracker IDs */
 
@@ -287,12 +293,14 @@ static void unsuppress_all_trackers(void)
 /* Keep the native hold continuous when the last target releases the session. */
 static inline void finish_radio_hold_locked(bool ended)
 {
-#if defined(CONFIG_RELAY)
-	if (ended) {
-		esb_relay_ota_end();
+	if (!ended) {
+		return;
 	}
-#else
-	(void)ended;
+#if defined(CONFIG_RELAY)
+	esb_relay_ota_end();
+#endif
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+	data_collect_ota_release(DC_OTA_TRACKER);
 #endif
 }
 
@@ -301,6 +309,9 @@ static inline void finish_radio_hold_locked(bool ended)
 static void reset_session_locked(void)
 {
 	ota_relay.active = false;
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+	ota_relay.admitting = 0;
+#endif
 	ota_relay.num_targets = 0;
 	ota_relay.ring_head = 0;
 	ota_relay.begin_expired_mask = 0;
@@ -319,6 +330,11 @@ static void reset_session_locked(void)
 /* Caller holds ota_relay_lock. */
 static bool remove_target_locked(uint8_t tracker_id)
 {
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+	if (ota_relay.admitting == tracker_id + 1) {
+		ota_relay.admitting = 0;
+	}
+#endif
 	if (tracker_id >= MAX_TRACKERS || !ota_relay.tracker[tracker_id].participating) {
 		return false;
 	}
@@ -394,6 +410,7 @@ static void cancel_target(uint8_t tracker_id, bool require_participant)
 	uint32_t now = k_uptime_ticks();
 	k_spinlock_key_t key = k_spin_lock(&ota_relay_lock);
 	if (require_participant && !ota_relay.tracker[tracker_id].participating) {
+		remove_target_locked(tracker_id);
 		k_spin_unlock(&ota_relay_lock, key);
 		irq_unlock(irq_key);
 		return;
@@ -531,6 +548,18 @@ static void begin_target(const uint8_t *data, size_t len)
 		uint32_t now = k_uptime_ticks();
 		k_spinlock_key_t key = k_spin_lock(&ota_relay_lock);
 		struct ota_per_tracker *t = &ota_relay.tracker[tracker_id];
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+		if (acquired_radio && (!ota_relay.admitting || status != OTA_STATUS_IDLE)) {
+			ota_relay.admitting = 0;
+			k_spin_unlock(&ota_relay_lock, key);
+			if (status == OTA_STATUS_IDLE) {
+				data_collect_ota_release(DC_OTA_TRACKER);
+				status = OTA_STATUS_ERROR;
+			}
+			irq_unlock(irq_key);
+			break;
+		}
+#endif
 		bool first = !ota_relay.active;
 		bool same_image = !first && !memcmp(ota_relay.begin_body, &pkt[2],
 						   sizeof(ota_relay.begin_body));
@@ -569,9 +598,20 @@ static void begin_target(const uint8_t *data, size_t len)
 				break;
 			}
 			acquired_radio = true;
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+			key = k_spin_lock(&ota_relay_lock);
+			ota_relay.admitting = tracker_id + 1;
+			k_spin_unlock(&ota_relay_lock, key);
+#endif
 			if (esb_ota_stop_collection()) {
 				status = OTA_STATUS_TIMEOUT;
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+			} else if (!data_collect_ota_claim(DC_OTA_TRACKER)) {
+				status = OTA_STATUS_ERROR;
+				detail = OTA_BEGIN_DETAIL_BUSY;
+#else
 				break;
+#endif
 			}
 			continue;
 		}

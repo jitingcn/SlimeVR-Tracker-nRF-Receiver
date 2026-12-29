@@ -45,6 +45,7 @@ static unsigned engine_launches;
 bool rcv_ota_ram_engine_run(const struct rcv_ota_ram_params *params) {
     assert(params->flash_base == 0x1000 && params->settings_addr == MODEL_SETTINGS_ADDR);
     assert(params->in_ep == 1 && params->out_ep == 2);
+    assert(receiver_ota_is_active() && dc_owner == DC_OTA_RECEIVER);
     engine_launches++;
     return false; /* Only the ARM takeover launcher is outside the host probe. */
 }
@@ -66,6 +67,11 @@ static void ram_acl(void) {
         } else {
             assert(last_status[2] == OTA_STATUS_ERROR);
             assert(raw_stop_calls == 1 && engine_launches == 1 && endpoint_checks == 1);
+            assert(dc_owner == DC_OTA_NONE && releases == 1);
+            dc_pending = true;
+            receiver_ota_process_hid(report, sizeof(report));
+            assert(last_status[2] == OTA_STATUS_ERROR && last_status[11] == OTA_BEGIN_DETAIL_BUSY);
+            assert(!receiver_ota_is_active() && !radio_owned && engine_launches == 1);
         }
     }
 }
@@ -175,6 +181,16 @@ static void ram_bl_cases(bool reject_case) {
         /* Matching board target, mismatched staged Board-ID rejected at VERIFY. */
         memset(begin_pkt + 13, 0, 48);
         memcpy(begin_pkt + 13, CONFIG_BOARD, sizeof(CONFIG_BOARD));
+        dc_pending = true;
+        receiver_ota_process_hid(begin_pkt, sizeof(begin_pkt));
+        assert(last_status[2] == OTA_STATUS_ERROR && last_status[11] == OTA_BEGIN_DETAIL_BUSY);
+        assert(!receiver_ota_is_active() && !erases && !engine_launches);
+        dc_pending = false;
+        receiver_ota_process_hid(begin_pkt, sizeof(begin_pkt));
+        assert(dc_owner == DC_OTA_RECEIVER);
+        now_ms += 60000;
+        run_due_work(&rcv_ota_idle_work);
+        assert(!receiver_ota_is_active() && dc_owner == DC_OTA_NONE && releases == 1);
         receiver_ota_process_hid(begin_pkt, sizeof(begin_pkt));
         assert(last_status[2] == OTA_STATUS_READY && receiver_ota_is_active() && rcv_ota.is_bootloader);
         assert(engine_launches == 0);
@@ -193,7 +209,7 @@ static void ram_bl_cases(bool reject_case) {
         assert(bl_activates == 0);
         uint8_t abort_pkt[2] = {HID_OTA_ABORT, RECEIVER_OTA_ID};
         receiver_ota_process_hid(abort_pkt, sizeof(abort_pkt));
-        assert(!receiver_ota_is_active());
+        assert(!receiver_ota_is_active() && dc_owner == DC_OTA_NONE && releases == 2);
         return;
     }
 
@@ -244,6 +260,7 @@ static void ram_bl_cases(bool reject_case) {
     /* ABORT once ACTIVATING has committed must be ignored. */
     uint8_t late_abort[2] = {HID_OTA_ABORT, RECEIVER_OTA_ID};
     receiver_ota_process_hid(late_abort, sizeof(late_abort));
+    assert(receiver_ota_is_active() && dc_owner == DC_OTA_RECEIVER && !releases);
     assert(rcv_ota.state == RCV_OTA_ACTIVATING && last_status[2] == OTA_STATUS_ACTIVATING);
 }
 

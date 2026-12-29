@@ -65,6 +65,11 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
         # Model the absolute linker symbol on hosts with 64-bit pointers.
         info = info.replace('extern char _flash_used[];', 'const uint32_t _flash_used = 0x12345;')
         (root / 'receiver_info.inc').write_text(info)
+        cdc = (source_root / 'src/data_collect.c').read_text()
+        (root / 'cdc_owner.inc').write_text('\n\n'.join(
+            extract_block(cdc, rf'^(?:bool|void) data_collect_ota_{name}\([^)]*\)\s*\{{')
+            for name in ('claim', 'release')
+        ))
     for name in ('esb.h', 'zephyr/kernel.h', 'zephyr/sys/byteorder.h',
                  'zephyr/sys/crc.h', 'zephyr/logging/log.h', 'zephyr/toolchain.h'):
         stub = root / name
@@ -80,6 +85,7 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
         instrumented_path.write_text(instrumented)
         builds = [('production', source_path, 0, True),
                   ('store-instrumented', instrumented_path, 1, True),
+                  ('hid', source_path, 0, True),
                   ('native', source_path, 0, False),
                   ('ram-engine', source_path, 0, False)]
     if args.fw_info is not None:
@@ -88,6 +94,7 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
         executable = root / name
         subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + [
             *(['-DCONFIG_RELAY=1', '-DCONFIG_DATA_COLLECT=1'] if relay else []),
+            *(['-DCONFIG_DATA_COLLECT_HID=1'] if name == 'hid' else []),
             *(['-DCONFIG_RECEIVER_OTA_RAM_ENGINE=1'] if name == 'ram-engine' else []),
             '-std=c11', '-O0', '-g', '-Wall', '-Wextra',
             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',

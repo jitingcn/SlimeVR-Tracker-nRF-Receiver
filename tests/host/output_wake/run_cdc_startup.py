@@ -7,6 +7,7 @@ from pathlib import Path as _RelayPath
 import sys as _relay_sys
 _relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
 from relay_config import select_relay
+from cdc_workspace import cdc_workspace
 
 import argparse
 import importlib.util
@@ -26,7 +27,7 @@ parser.add_argument('--case', choices=(
     'raw-only', 'single-console', 'batch-console', 'raw-reopen', 'early-vbus',
     'raw-reconfigure', 'raw-delayed-reset',
     'device-not-ready', 'callback-failure', 'disabled', 'dedicated-hid',
-    'console-commands',
+    'console-commands', 'ota-admission',
 ) + timeout_cases)
 args = parser.parse_args()
 src = args.source_root.resolve() / 'src'
@@ -90,6 +91,7 @@ else:
 production = '#if defined(TEST_RAW_HID)\n'
 production += collect_hid[collect_hid.index('LOG_MODULE_REGISTER'):]
 production += '\n#elif defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)\n'
+production += cdc_workspace(src)
 production += collect[collect.index('LOG_MODULE_REGISTER'):]
 production += '\n#endif\n#if defined(TEST_RAW_HID) || (defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID))\n'
 production += function(esb, 'esb_start_collection')
@@ -127,7 +129,7 @@ production += '\n#endif\n'
 cases = {
     'cdc': ('raw-only', 'single-console', 'batch-console', 'raw-reopen',
             'raw-reconfigure', 'raw-delayed-reset', 'early-vbus', 'device-not-ready',
-            'callback-failure', 'console-commands') + timeout_cases,
+            'callback-failure', 'console-commands', 'ota-admission') + timeout_cases,
     'disabled': ('disabled',),
     'hid': ('dedicated-hid',),
     'raw-hid': timeout_cases,

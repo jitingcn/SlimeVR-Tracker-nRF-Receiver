@@ -159,7 +159,8 @@ static void check_membership(void) {
 }
 '''
 cdc = (args.source_root / 'src/data_collect.c').read_text()
-cdc_fixture = collection_common + re.search(r'^#define DATA_COLLECT_BUF_SIZE \d+$', cdc, re.M)[0] + r'''
+workspace = (args.source_root / 'src/ota_workspace.h').read_text()
+cdc_fixture = collection_common + re.search(r'^#define DATA_COLLECT_BUF_SIZE \d+$', workspace, re.M)[0] + r'''
 static volatile uint32_t dc_buf_head, dc_buf_tail;
 static uint32_t dc_discarded_bytes_total;
 ''' + '\n'.join(function(cdc, name) for name in (

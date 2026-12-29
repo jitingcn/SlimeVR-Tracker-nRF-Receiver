@@ -8,6 +8,7 @@ from pathlib import Path as _RelayPath
 import sys as _relay_sys
 _relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
 from relay_config import select_relay
+from cdc_workspace import cdc_workspace
 
 import argparse
 import os
@@ -21,7 +22,8 @@ import tempfile
 cases = ['hid-idle', 'hid-producer-completion', 'hid-retry', 'hid-ready', 'hid-reserved-head', 'hid-control-reserve', 'hid-registration', 'hid-frame-backlog',
          'hid-event-stale-retry', 'hid-event-valid-retry', 'hid-event-classification', 'hid-drop-interval',
          'hid-tps-idle', 'hid-tps-stream',
-         'cdc-idle', 'cdc-full-zero', 'cdc-disable-race', 'cdc-close-reopen', 'cdc-stop-start', 'cdc-wrap']
+         'cdc-idle', 'cdc-full-zero', 'cdc-disable-race', 'cdc-close-reopen', 'cdc-stop-start', 'cdc-wrap',
+         'cdc-ota-drain', 'cdc-ota-discard', 'cdc-ota-before-init']
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--source-root', type=Path, default=Path(os.environ.get('SOURCE_ROOT', Path(__file__).resolve().parents[3])))
@@ -390,7 +392,7 @@ int main(int argc, char **argv) {
 cdc_body = cdc_crc = ''
 if any(case.startswith('cdc-') for case in selected):
     cdc_source = (src / 'data_collect.c').read_text()
-    cdc_body = cdc_source[cdc_source.index('LOG_MODULE_REGISTER'):]
+    cdc_body = cdc_workspace(src) + cdc_source[cdc_source.index('LOG_MODULE_REGISTER'):]
     try:
         function(cdc_body, 'crc8_ccitt')
     except ValueError:
@@ -404,6 +406,8 @@ if any(case.startswith('cdc-') for case in selected):
         crc_function = function(crc_source, 'crc8_ccitt').replace('__weak ', '', 1)
         cdc_crc = crc_source[crc_table_start:crc_table_end] + '\n' + crc_function
 cdc = common + r'''
+#define CONFIG_DATA_COLLECT 1
+#include "data_collect.h"
 #define UART_LINE_CTRL_DTR 1
 #define ESB_PONG_FLAG_DATA_COLLECT_OFF 1
 #define ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF 2
@@ -419,34 +423,58 @@ static bool receiver_usb_is_configured(void) { return true; }
 static void k_sched_lock(void) {}
 static void k_sched_unlock(void) {}
 static void (*disable_hook)(void);
+static void (*fill_hook)(void);
 static int uart_line_ctrl_get(const struct device *d, int cmd, uint32_t *v) { *v=dtr; return 0; }
 static int uart_irq_callback_user_data_set(const struct device *d, void (*cb)(const struct device *,void*), void *ctx) { uart_callback=cb; return 0; }
 static int uart_irq_update(const struct device *d) { return 1; }
 static int uart_irq_is_pending(const struct device *d) { return tx_enabled && space>0; }
 static int uart_irq_tx_ready(const struct device *d) { return tx_enabled && space>0; }
 static void uart_irq_tx_enable(const struct device *d) { tx_enabled=true; }
-static void uart_irq_tx_disable(const struct device *d) { if (disable_hook) { void (*fn)(void)=disable_hook; disable_hook=NULL; fn(); } tx_enabled=false; }
+static void uart_irq_tx_disable(const struct device *d) {
+    assert(d==&device);
+    if (disable_hook) { void (*fn)(void)=disable_hook; disable_hook=NULL; fn(); }
+    tx_enabled=false;
+}
 static int uart_fifo_fill(const struct device *d, const uint8_t *p, int n) {
+    assert(!irq_depth);
+    if (fill_hook) { void (*fn)(void)=fill_hook; fill_hook=NULL; fn(); }
     if (zero_once) { zero_once=false; return 0; }
     unsigned count=MIN((unsigned)n,space); assert(output_len+count<=sizeof(output_bytes));
     memcpy(output_bytes+output_len,p,count); output_len+=count; space-=count; return (int)count;
 }
 static void sys_put_be32(uint32_t v, uint8_t *p) { p[0]=v>>24; p[1]=v>>16; p[2]=v>>8; p[3]=v; }
-static unsigned off_commands;
+static unsigned off_commands, on_commands;
 static void esb_send_remote_command(uint8_t id, int flag) {
     if (flag==ESB_PONG_FLAG_DATA_COLLECT_OFF || flag==ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF) off_commands++;
+    else on_commands++;
 }
 static void esb_publish_remote_command_locked(uint8_t id, uint8_t flag, uint8_t arg) {
     esb_send_remote_command(id, flag);
 }
-void data_collect_stop(void);
-void data_collect_batch_stop(void);
 ''' + cdc_crc + cdc_body + r'''
 static const uint8_t payload[]={0x12,3,0x55,0xaa,0x19};
 static void publish(void) { data_collect_write(payload,sizeof(payload),0x91); }
 static void irq(void) { if (uart_ready && tx_enabled && space) uart_callback(&device,NULL); }
 static void drain(unsigned n) { for (unsigned i=0;i<n;i++) { advance(1); irq(); } }
 static void publish_before_disable(void) { publish(); advance(0); /* Kick wins before the stale disable. */ }
+static void blocked_starts(void) {
+    unsigned before=on_commands;
+    assert(!data_collect_start(3));
+    assert(!data_collect_is_active());
+    assert(!data_collect_batch_start(BIT(3),400));
+    assert(!data_collect_batch_is_active() && on_commands==before && !irq_depth);
+}
+static void finish_running_kick(void) {
+    blocked_starts();
+    uart_irq_tx_enable(&device);
+}
+static void discard_during_fill(void) {
+    data_collect_cdc_usb_reset();
+    assert(!buf_used());
+    assert(!data_collect_ota_claim(DC_OTA_TRACKER));
+    assert(!data_collect_ota_claim(DC_OTA_RECEIVER));
+    assert(!sync_cancels);
+}
 static void verify_frame(size_t offset) {
     assert(output_len>=offset+sizeof(payload)+9);
     assert(output_bytes[offset]==0xaa && output_bytes[offset+1]==0x55);
@@ -456,7 +484,16 @@ static void verify_frame(size_t offset) {
     assert(crc8_ccitt(0x07,output_bytes+offset+2,sizeof(payload)+6)==output_bytes[offset+sizeof(payload)+8]);
 }
 int main(int argc, char **argv) {
-    assert(argc==2); assert(data_collect_init()==0);
+    assert(argc==2);
+    if (!strcmp(argv[1],"cdc-ota-before-init")) {
+        assert(data_collect_ota_claim(DC_OTA_TRACKER));
+        assert(data_collect_init()==0);
+        blocked_starts();
+        data_collect_ota_release(DC_OTA_TRACKER);
+        data_collect_start(3); publish(); drain(1); verify_frame(0);
+        puts(argv[1]); return 0;
+    }
+    assert(data_collect_init()==0);
     if (!strcmp(argv[1],"cdc-idle")) {
         advance(1000); assert(dc_tx_kick_work.runs==0 && output_len==0);
     } else if (!strcmp(argv[1],"cdc-full-zero")) {
@@ -489,6 +526,49 @@ int main(int argc, char **argv) {
         space=65536; drain(3); assert(output_len==2*(sizeof(payload)+9) && buf_used()==0); verify_frame(0); verify_frame(sizeof(payload)+9);
         unsigned before=off_commands;
         data_collect_start(3); advance(61000); assert(!data_collect_is_active() && off_commands==before+1);
+    } else if (!strcmp(argv[1],"cdc-ota-drain")) {
+        assert(data_collect_start(3));
+        assert(!data_collect_ota_claim(DC_OTA_TRACKER));
+        assert(data_collect_batch_start(BIT(3),400));
+        assert(!data_collect_ota_claim(DC_OTA_RECEIVER));
+        publish(); space=0; advance(1); data_collect_batch_stop();
+        assert(tx_enabled && dc_tx_kick_work.queued);
+        assert(!data_collect_ota_claim(DC_OTA_TRACKER));
+        assert(!data_collect_ota_claim(DC_OTA_RECEIVER));
+        assert(!sync_cancels && tx_enabled && dc_tx_kick_work.queued);
+        space=64; irq(); verify_frame(0);
+        assert(dc_tx_kick_work.queued && !buf_used() && !dc_discarded_bytes_total);
+        cancel_hook=finish_running_kick;
+        assert(data_collect_ota_claim(DC_OTA_TRACKER));
+        cancel_hook=NULL;
+        assert(sync_cancels==1 && !tx_enabled && !dc_tx_kick_work.queued);
+        assert(data_collect_ota_claim(DC_OTA_TRACKER));
+        data_collect_ota_release(DC_OTA_RECEIVER);
+        assert(!data_collect_ota_claim(DC_OTA_RECEIVER));
+        blocked_starts();
+        memset(&ota_workspace,0xa5,sizeof(ota_workspace));
+        publish();
+        dc_tx_kick_work.handler(&dc_tx_kick_work);
+        tx_enabled=true; irq();
+        assert(!buf_used() && !tx_enabled && !dc_tx_kick_work.queued && output_len==sizeof(payload)+9);
+        for (size_t i=0;i<sizeof(ota_workspace);i++) assert(((uint8_t *)&ota_workspace)[i]==0xa5);
+        data_collect_ota_release(DC_OTA_TRACKER);
+        assert(data_collect_ota_claim(DC_OTA_RECEIVER));
+        blocked_starts();
+        assert(!data_collect_ota_claim(DC_OTA_TRACKER));
+        data_collect_ota_release(DC_OTA_RECEIVER);
+        data_collect_batch_start(BIT(3),400);
+        assert(data_collect_batch_is_target(3));
+        publish(); drain(1); verify_frame(sizeof(payload)+9);
+    } else if (!strcmp(argv[1],"cdc-ota-discard")) {
+        data_collect_start(3); publish(); data_collect_stop();
+        fill_hook=discard_during_fill;
+        space=5; drain(1);
+        assert(!fill_hook && output_len==5 && !buf_used());
+        assert(data_collect_ota_claim(DC_OTA_RECEIVER));
+        data_collect_ota_release(DC_OTA_RECEIVER);
+        data_collect_start(3); publish(); space=64; drain(1);
+        assert(output_len==5+sizeof(payload)+9); verify_frame(5);
     } else if (!strcmp(argv[1],"cdc-wrap")) {
         dc_buf_head=DATA_COLLECT_BUF_SIZE-4; dc_buf_tail=dc_buf_head;
         publish(); drain(3); assert(buf_used()==0 && output_len==sizeof(payload)+9); verify_frame(0);

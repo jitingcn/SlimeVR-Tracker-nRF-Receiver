@@ -24,6 +24,7 @@
 #include "data_collect.h"
 #include "connection/esb.h"
 #include "globals.h"
+#include "ota_workspace.h"
 #include "usb.h"
 
 #include <zephyr/kernel.h>
@@ -42,8 +43,8 @@ static bool cdc_ready;
 
 /* Ring buffer for CDC output to decouple ISR-context writes from USB.
  * 16 KB holds ~284 frames (57 bytes each) ≈ 716 ms at 400 Hz. */
-#define DATA_COLLECT_BUF_SIZE 16384
-static uint8_t dc_buf[DATA_COLLECT_BUF_SIZE];
+static enum dc_ota_owner dc_owner;
+static bool dc_fifo_reading;
 static volatile uint32_t dc_buf_head;
 static volatile uint32_t dc_buf_tail;
 
@@ -80,7 +81,7 @@ static inline uint32_t buf_free(void)
 
 static void buf_put(uint8_t byte)
 {
-	dc_buf[dc_buf_head] = byte;
+	ota_workspace.dc_buf[dc_buf_head] = byte;
 	dc_buf_head = (dc_buf_head + 1) % DATA_COLLECT_BUF_SIZE;
 }
 
@@ -99,15 +100,16 @@ static void dc_discard_buffer_locked(void)
 	dc_buf_tail = dc_buf_head;
 }
 
-static bool dc_check_host_or_discard(void)
+static bool dc_check_host_or_discard_locked(void)
 {
-	unsigned int key = irq_lock();
-	bool open = cdc_host_is_open();
-	if (!open) {
-		dc_discard_buffer_locked();
+	if (dc_owner != DC_OTA_NONE) {
+		return false;
 	}
-	irq_unlock(key);
-	return open;
+	if (!cdc_host_is_open()) {
+		dc_discard_buffer_locked();
+		return false;
+	}
+	return true;
 }
 
 void data_collect_cdc_usb_reset(void)
@@ -120,7 +122,9 @@ void data_collect_cdc_usb_reset(void)
 void data_collect_cdc_line_state_changed(const struct device *dev)
 {
 	if (cdc_ready && dev == cdc_dev) {
-		dc_check_host_or_discard();
+		unsigned int key = irq_lock();
+		dc_check_host_or_discard_locked();
+		irq_unlock(key);
 	}
 }
 
@@ -143,6 +147,39 @@ static uint32_t dc_contiguous_len(void)
 static void dc_tx_kick_work_handler(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(dc_tx_kick_work, dc_tx_kick_work_handler);
 
+bool data_collect_ota_claim(enum dc_ota_owner owner)
+{
+	unsigned int key = irq_lock();
+	if (dc_owner != DC_OTA_NONE) {
+		bool replacing = dc_owner == owner;
+		irq_unlock(key);
+		return replacing;
+	}
+	if (owner == DC_OTA_NONE || dc_active || dc_batch_mask || dc_fifo_reading || dc_buf_tail != dc_buf_head) {
+		irq_unlock(key);
+		return false;
+	}
+	dc_owner = owner;
+	irq_unlock(key);
+
+	if (cdc_ready) {
+		/* A running kick can enable TX until cancellation completes. */
+		struct k_work_sync sync;
+		k_work_cancel_delayable_sync(&dc_tx_kick_work, &sync);
+		uart_irq_tx_disable(cdc_dev);
+	}
+	return true;
+}
+
+void data_collect_ota_release(enum dc_ota_owner owner)
+{
+	unsigned int key = irq_lock();
+	if (dc_owner == owner) {
+		dc_owner = DC_OTA_NONE;
+	}
+	irq_unlock(key);
+}
+
 /* IRQ callbacks and producer kicks may run on different workqueues. Disable
  * first, then recheck: a producer before the disable must not lose its enable.
  * A producer after the recheck schedules its own kick.
@@ -150,9 +187,11 @@ static K_WORK_DELAYABLE_DEFINE(dc_tx_kick_work, dc_tx_kick_work_handler);
 static void dc_tx_pause(const struct device *dev)
 {
 	uart_irq_tx_disable(dev);
+	unsigned int key = irq_lock();
 	if (dc_buf_tail != dc_buf_head) {
 		k_work_schedule(&dc_tx_kick_work, K_MSEC(1));
 	}
+	irq_unlock(key);
 }
 
 static void dc_uart_irq_callback(const struct device *dev, void *user_data)
@@ -168,16 +207,22 @@ static void dc_uart_irq_callback(const struct device *dev, void *user_data)
 			continue;
 		}
 
-		/* The cooperative CDC workqueue cannot be preempted by other tail writers. */
+		unsigned int key = irq_lock();
+		uint32_t len = dc_check_host_or_discard_locked() ? dc_contiguous_len() : 0;
+		uint32_t tail = dc_buf_tail;
+		dc_fifo_reading = len != 0;
+		irq_unlock(key);
+
 		int accepted = 0;
-		if (dc_check_host_or_discard()) {
-			uint32_t len = dc_contiguous_len();
-			if (len != 0) {
-				accepted = uart_fifo_fill(dev, &dc_buf[dc_buf_tail], len);
-				if (accepted > 0) {
-					dc_buf_tail = (dc_buf_tail + (uint32_t)accepted) % DATA_COLLECT_BUF_SIZE;
-				}
+		if (len != 0) {
+			accepted = uart_fifo_fill(dev, &ota_workspace.dc_buf[tail], len);
+			key = irq_lock();
+			/* A reset or slot removal may have discarded this range. */
+			if (accepted > 0 && dc_buf_tail == tail) {
+				dc_buf_tail = (tail + (uint32_t)accepted) % DATA_COLLECT_BUF_SIZE;
 			}
+			dc_fifo_reading = false;
+			irq_unlock(key);
 		}
 		if (accepted <= 0 || dc_buf_tail == dc_buf_head) {
 			dc_tx_pause(dev);
@@ -189,15 +234,10 @@ static void dc_tx_kick_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
-	if (!cdc_dev) {
-		return;
-	}
-
-	if (!dc_check_host_or_discard()) {
-		return;
-	}
-
-	if (dc_buf_tail != dc_buf_head) {
+	unsigned int key = irq_lock();
+	bool pending = cdc_ready && dc_check_host_or_discard_locked() && dc_buf_tail != dc_buf_head;
+	irq_unlock(key);
+	if (pending) {
 		uart_irq_tx_enable(cdc_dev);
 		/* The CDC driver normally advances TX from completion/enable/resume.
 		 * Keep a bounded fallback only while app bytes remain: FIFO-full can
@@ -261,7 +301,7 @@ void data_collect_forget_tracker(uint8_t tracker_id)
 
 void data_collect_write(const uint8_t *data, uint8_t len, uint8_t rssi)
 {
-	if (!cdc_ready) return;
+	if (!cdc_ready || dc_owner != DC_OTA_NONE) return;
 
 	dc_note_rx();
 

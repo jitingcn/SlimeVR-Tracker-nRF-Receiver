@@ -834,6 +834,19 @@ int main(int argc, char **argv)
         if (!strcmp(argv[1], "raw-reconfigure") || !strcmp(argv[1], "raw-delayed-reset")) {
             test_raw_reconfigure(!strcmp(argv[1], "raw-delayed-reset"));
             expect_output(frame2_12, sizeof(frame2_12));
+        } else if (!strcmp(argv[1], "ota-admission")) {
+            assert(data_collect_ota_claim(DC_OTA_RECEIVER));
+            expect_console("collect 3", "Data collection failed (status 3)\n");
+            const uint8_t command[16] = {254, 0x42, 221, 0, 200, 0};
+            const uint8_t ack[16] = {251, 0x42, 221, 3};
+            assert(set_report_cb(hdev, HID_REPORT_TYPE_OUTPUT, 0, sizeof(command), command) == 0);
+            run_work();
+            assert(ack_count == 1 && memcmp(last_ack, ack, sizeof(ack)) == 0);
+            assert(!data_collect_is_active() && !data_collect_batch_is_active());
+            assert(!tracker_store_lock && !collection_radio_owned && !radio_count);
+            data_collect_ota_release(DC_OTA_RECEIVER);
+            expect_console("collectall 120", "Batch data collection started at 120 Hz\n");
+            assert(data_collect_batch_is_target(2) && data_collect_batch_is_target(3));
         } else if (!strcmp(argv[1], "console-commands")) {
             test_console_commands();
         } else if (!strcmp(argv[1], "batch-console")) {

@@ -251,7 +251,7 @@ static void slot_invalid_begin(void)
     receiver_ota_process_hid(report, sizeof(report));
 }
 
-static void slot_queue_failure(void)
+static void slot_queue_failure(bool fail_join)
 {
     slot_begin_checked(8193, SLOT_CRC_8193);
     memset(ota_workspace.pages[1].data, 0x6c, sizeof(ota_workspace.pages[1].data));
@@ -270,16 +270,25 @@ static void slot_queue_failure(void)
     slot_expect_status(OTA_STATUS_FLASH_ERROR, 68, 4080);
     assert(rcv_ota.page_buf_offset == 4096);
 
-    join_failures = 1;
-    command(HID_OTA_ABORT);
-    slot_expect_status(OTA_STATUS_TIMEOUT, 68, 4080);
-    assert(rcv_ota.page_buf_offset == 4096);
-    slot_expect_count(0, 0);
+    if (fail_join) {
+        join_failures = 1;
+        command(HID_OTA_ABORT);
+        wait_for_exit();
+        slot_invalid_begin();
+        slot_expect_status(OTA_STATUS_TIMEOUT, 68, 4080);
+        assert_pinned();
+        assert(rcv_ota.page_buf_offset == 4096);
+        slot_expect_count(0, 0);
+        slot_expect_bytes(ota_workspace.pages[0].data, 0, 4096);
+        return;
+    }
+
     unsigned old_erases = erases;
     slot_invalid_begin();
     slot_expect_status(OTA_STATUS_ERROR, 68, 4080);
     assert(rcv_ota.page_buf_offset == 0);
     assert(!writer_created && erases == old_erases);
+    assert(!receiver_ota_is_active() && dc_owner == DC_OTA_NONE && releases == 1);
     slot_expect_count(0, 1);
     slot_expect_bytes(ota_workspace.pages[0].data, 0, 4096);
 
@@ -376,7 +385,7 @@ static void slot_join_timeout(void)
     slot_expect_count(0, 0);
     slot_expect_count(1, 0);
 
-    join_failures = 2;
+    join_failures = 1;
     command(HID_OTA_ABORT);
     slot_expect_status(OTA_STATUS_TIMEOUT, 69, 4140);
     assert(!memcmp(&saved, &rcv_ota, sizeof(saved)));
@@ -396,15 +405,9 @@ static void slot_join_timeout(void)
     slot_expect_count(0, 1);
     slot_expect_count(1, 0);
     slot_expect_bytes(staging, 0, 4096);
-    slot_begin_checked(4096, SLOT_CRC_4096);
-    slot_expect_count(0, 1);
-    slot_expect_count(1, 1);
-    slot_send_range(0, 69, 4096, false);
-    wait_slot_free(0);
-    slot_start_verify();
-    slot_wait_verify(69, 4096);
-    slot_expect_image(4096);
-    command(HID_OTA_ABORT);
+    assert_pinned();
+    slot_expect_count(1, 0);
+    assert(!memcmp(partial, ota_workspace.pages[1].data, sizeof(partial)));
 }
 
 static bool slot_immediate_done;
@@ -465,7 +468,8 @@ static bool slot_case(const char *name)
     else if (!strcmp(name, "slot_tail_padded")) slot_tail(true);
     else if (!strcmp(name, "slot_exact_page")) slot_exact_page();
     else if (!strcmp(name, "slot_blocked")) slot_blocked();
-    else if (!strcmp(name, "slot_queue_failure")) slot_queue_failure();
+    else if (!strcmp(name, "slot_queue_failure")) slot_queue_failure(false);
+    else if (!strcmp(name, "slot_queue_timeout")) slot_queue_failure(true);
     else if (!strcmp(name, "slot_erase_failure")) slot_flash_failure(true);
     else if (!strcmp(name, "slot_write_failure")) slot_flash_failure(false);
     else if (!strcmp(name, "slot_abort_partial")) slot_abort_partial();

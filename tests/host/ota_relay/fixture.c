@@ -8,6 +8,7 @@
 #include <string.h>
 
 #define CONFIG_ESB_MAX_PAYLOAD_LENGTH 72
+#define BUILD_ASSERT _Static_assert
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define __DMB() ((void)0)
 #define __ramfunc
@@ -244,8 +245,39 @@ void esb_relay_ota_end(void)
     relay_ends++;
 }
 bool receiver_ota_is_active(void) { return receiver_ota_active; }
-static bool data_collect_is_active(void) { return collect_active; }
-static bool data_collect_batch_is_active(void) { return collect_batch_active; }
+bool data_collect_is_active(void) { return collect_active; }
+bool data_collect_batch_is_active(void) { return collect_batch_active; }
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID) && !EXPECT_UNSAFE
+#include "data_collect.h"
+#define dc_active collect_active
+#define dc_batch_mask collect_batch_active
+static enum dc_ota_owner dc_owner;
+static bool dc_fifo_reading;
+static uint32_t dc_buf_head, dc_buf_tail;
+static const bool cdc_ready = true;
+static const struct device *cdc_dev;
+static struct k_work_delayable dc_tx_kick_work;
+struct k_work_sync { int unused; };
+static unsigned kick_cancels, tx_disables;
+static void (*cancel_hook)(void);
+static bool k_work_cancel_delayable_sync(struct k_work_delayable *work, struct k_work_sync *sync)
+{
+    external_call();
+    assert(!irq_mask && radio_owned && dc_owner == DC_OTA_TRACKER);
+    assert(work == &dc_tx_kick_work && sync && !collect_active && !collect_batch_active);
+    kick_cancels++;
+    if (cancel_hook) cancel_hook();
+    return false;
+}
+static void uart_irq_tx_disable(const struct device *dev)
+{
+    assert(dev == cdc_dev && dc_owner == DC_OTA_TRACKER);
+    tx_disables++;
+}
+#include "cdc_owner.inc"
+#undef dc_active
+#undef dc_batch_mask
+#endif
 #ifdef CONFIG_DATA_COLLECT
 int esb_ota_stop_collection(void)
 {
@@ -406,11 +438,13 @@ static void test_after_store(void *address)
 
 #if !EXPECT_UNSAFE
 _Static_assert(sizeof(ota_workspace.ring) == 8576, "tracker DATA ring size");
-#if CONFIG_RECEIVER_OTA_RAM_ENGINE
-_Static_assert(sizeof(ota_workspace) == 8576, "RAM engine has no staging slots");
-#else
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 _Static_assert(sizeof(ota_workspace.pages) == 8208, "receiver staging slots size");
-_Static_assert(sizeof(ota_workspace) == 8576, "shared staging workspace size");
+#endif
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+_Static_assert(sizeof(ota_workspace) == 16384, "CDC and OTA share one buffer");
+#else
+_Static_assert(sizeof(ota_workspace) == 8576, "OTA-only workspace size");
 #endif
 #endif
 
@@ -459,6 +493,12 @@ static void reset_world(void)
 #if !EXPECT_UNSAFE
     memset(&ota_workspace, 0, sizeof(ota_workspace));
     memset(&ota_relay_lock, 0, sizeof(ota_relay_lock));
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+    dc_owner = DC_OTA_NONE;
+    dc_fifo_reading = false;
+    dc_buf_head = dc_buf_tail = kick_cancels = tx_disables = 0;
+    cancel_hook = NULL;
+#endif
 #endif
     now_ticks = 100;
     stored_trackers = 4;
@@ -841,6 +881,63 @@ static void fill_capacity(void)
 }
 static void begin_one(void) { begin(1, begin_a); }
 static void begin_two(void) { begin(2, begin_a); }
+
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+static void cancel_admission(void) { esb_ota_relay_console_cmd(0xff, "abort"); }
+static void forget_admission(void) { esb_ota_forget_tracker(0); }
+
+static void test_cdc_handoff(void)
+{
+    for (unsigned batch = 0; batch < 2; batch++) {
+        reset_world();
+        collect_active = !batch;
+        collect_batch_active = batch;
+        memset(ota_workspace.dc_buf, 0x5a, sizeof(ota_workspace.dc_buf));
+        dc_buf_head = sizeof(ota_workspace.dc_buf) - 1;
+        begin(0, begin_a);
+        expect_begin_status(0, 0, OTA_STATUS_ERROR, OTA_BEGIN_DETAIL_BUSY);
+        assert(raw_stops == 1 && !radio_owned && !esb_ota_relay_is_active());
+        assert(!dc_buf_tail && dc_buf_head == sizeof(ota_workspace.dc_buf) - 1);
+        dc_buf_tail = dc_buf_head;
+        dc_fifo_reading = true;
+        begin(0, begin_a);
+        expect_begin_status(1, 0, OTA_STATUS_ERROR, OTA_BEGIN_DETAIL_BUSY);
+        assert(!kick_cancels && !tx_disables && dc_owner == DC_OTA_NONE);
+        for (size_t i = 0; i < sizeof(ota_workspace.dc_buf); i++) assert(ota_workspace.dc_buf[i] == 0x5a);
+        dc_fifo_reading = false;
+        setup_ready(0);
+        setup_ready(1);
+        assert(kick_cancels == 1 && tx_disables == 1 && dc_owner == DC_OTA_TRACKER);
+        simple(HID_OTA_ABORT, 2);
+        assert(dc_owner == DC_OTA_TRACKER && esb_ota_relay_is_target(0));
+        simple(HID_OTA_ABORT, 0);
+        assert(dc_owner == DC_OTA_TRACKER && esb_ota_relay_is_target(1));
+        status(1, OTA_STATUS_COMPLETE, 0, 0);
+        assert(dc_owner == DC_OTA_NONE && !esb_ota_relay_is_active());
+    }
+
+    reset_world();
+    begin(0, begin_a);
+    now_ticks += OTA_BEGIN_TIMEOUT_MS;
+    run_begin_expiry();
+    assert(dc_owner == DC_OTA_NONE);
+    begin(0, begin_a);
+    esb_ota_forget_tracker(0);
+    assert(dc_owner == DC_OTA_NONE);
+    begin(0, begin_a);
+    simple(HID_OTA_ABORT, 0xff);
+    assert(dc_owner == DC_OTA_NONE);
+
+    void (*interruptions[])(void) = {cancel_admission, cancel_zero, forget_admission};
+    for (size_t i = 0; i < sizeof(interruptions) / sizeof(interruptions[0]); i++) {
+        reset_world();
+        cancel_hook = interruptions[i];
+        begin(0, begin_a);
+        expect_begin_status(0, 0, OTA_STATUS_ERROR, 0);
+        assert(!radio_owned && !esb_ota_relay_is_active() && dc_owner == DC_OTA_NONE);
+    }
+}
+#endif
 
 static void test_reservation(void)
 {
@@ -1546,6 +1643,9 @@ int main(int argc, char **argv)
     test_data_crc32_negotiation();
     test_batch_begin();
     test_reservation();
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+    test_cdc_handoff();
+#endif
     test_begin_duplicate_and_late();
     test_cancellation();
     test_forwarding_and_external_calls();

@@ -1772,12 +1772,12 @@ int esb_start_collection(uint8_t tracker_id, uint8_t rate_hz)
 	if (mask != 0) {
 		err = esb_radio_collection_begin();
 		if (err == 0) {
-			if (batch) {
-				data_collect_batch_start(mask, rate_hz);
-			} else {
-				data_collect_start(tracker_id);
-			}
+			bool started = batch ? data_collect_batch_start(mask, rate_hz)
+					     : data_collect_start(tracker_id);
 			esb_radio_operation_end();
+			if (!started) {
+				err = -EBUSY;
+			}
 		}
 	}
 	k_mutex_unlock(&tracker_store_lock);

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -16,6 +17,8 @@
 #define LOG_ERR(...)
 #define ARG_UNUSED(x) (void)(x)
 #define __ASSERT_NO_MSG(x) assert(x)
+#define BUILD_ASSERT(cond, msg) _Static_assert(cond, msg)
+#define CONFIG_DATA_COLLECT 1
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define MAX(a,b) ((a)>(b)?(a):(b))
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
@@ -54,6 +57,25 @@ static volatile struct { uint32_t RUNSTATUS, RREN, RR[8]; } watchdog;
 #define __ramfunc
 #define FUNC_NORETURN
 #define K_MSEC(x) (x)
+#define K_MUTEX_DEFINE(name) pthread_mutex_t name = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
+static int k_mutex_lock(pthread_mutex_t *m, int timeout) {
+    return timeout == K_NO_WAIT ? -pthread_mutex_trylock(m) : -pthread_mutex_lock(m);
+}
+#define k_mutex_unlock pthread_mutex_unlock
+struct k_work { void (*fn)(struct k_work *); };
+struct k_work_delayable { struct k_work work; int64_t due; };
+#define K_WORK_DELAYABLE_DEFINE(name, handler) struct k_work_delayable name = {{handler}, 0}
+static int64_t now_ms = 123;
+static void k_work_reschedule(struct k_work_delayable *w, int delay) { w->due = now_ms + delay; }
+static void k_work_schedule(struct k_work_delayable *w, int delay) {
+    if (!w->due) k_work_reschedule(w, delay);
+}
+static void k_work_cancel_delayable(struct k_work_delayable *w) { w->due = 0; }
+static void run_due_work(struct k_work_delayable *w) {
+    assert(w->due && now_ms >= w->due);
+    w->due = 0;
+    w->work.fn(&w->work);
+}
 #define K_THREAD_STACK_DEFINE(n,s) char n[s]
 #define K_SEM_DEFINE(n,c,m) struct k_sem n = {PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,c}
 #define __noinit
@@ -78,6 +100,24 @@ static bool data_collect_batch_is_active(void) { return false; }
 static void esb_auto_loss_invalidate(void) {}
 static bool raw_off_timeout;
 static unsigned raw_stop_calls;
+static void (*reset_hook)(void);
+enum dc_ota_owner { DC_OTA_NONE, DC_OTA_TRACKER, DC_OTA_RECEIVER };
+static enum dc_ota_owner dc_owner;
+static bool dc_pending;
+static unsigned claims, releases;
+static bool data_collect_ota_claim(enum dc_ota_owner owner) {
+    assert(owner == DC_OTA_RECEIVER && raw_stop_calls > claims);
+    assert(radio_owned || receiver_ota_is_active());
+    claims++;
+    if (dc_pending || (dc_owner != DC_OTA_NONE && dc_owner != owner)) return false;
+    dc_owner = owner;
+    return true;
+}
+static void data_collect_ota_release(enum dc_ota_owner owner) {
+    assert(owner == DC_OTA_RECEIVER && dc_owner == owner);
+    releases++;
+    dc_owner = DC_OTA_NONE;
+}
 static int esb_ota_stop_collection(void) {
     raw_stop_calls++;
     return raw_off_timeout ? -ETIMEDOUT : 0;
@@ -85,7 +125,7 @@ static int esb_ota_stop_collection(void) {
 struct device { int unused; } device;
 #define DEVICE_DT_GET(x) (&device)
 static bool device_is_ready(const struct device *d) { return true; }
-static int64_t k_uptime_get(void) { return 123; }
+static int64_t k_uptime_get(void) { return now_ms; }
 static void k_msleep(int ms) {}
 static uint16_t sys_get_be16(const uint8_t *p) { return (p[0]<<8)|p[1]; }
 static uint32_t sys_get_le32(const uint8_t *p) { return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
@@ -173,6 +213,7 @@ static void k_thread_create(struct k_thread *t,void *stack,int size,void (*fn)(v
 }
 static void k_thread_name_set(struct k_thread *t,const char *name) {}
 static int k_thread_join(struct k_thread *t,int timeout) {
+    assert(receiver_ota_is_active() && dc_owner == DC_OTA_RECEIVER);
     assert(timeout>0 && timeout<=5000); joins++;
     if(join_failures) { join_failures--; return -EAGAIN; }
     assert(!pthread_join(t->id,NULL)); t->joined=true; return 0;
@@ -230,6 +271,7 @@ static int flash_erase(const struct device *d,uint32_t addr,size_t size) {
     return 0;
 }
 static int flash_flatten(const struct device *d,uint32_t addr,size_t size) {
+    assert(dc_owner == DC_OTA_RECEIVER);
     assert(addr>=SECONDARY_FLASH_BASE && addr<=SECONDARY_FLASH_BASE+SECONDARY_FLASH_SIZE);
     assert(size<=SECONDARY_FLASH_SIZE-(addr-SECONDARY_FLASH_BASE));
     if (fail_flatten) return -EIO;
@@ -324,6 +366,18 @@ static void pending_admission(void) {
     uint8_t p[64]={HID_OTA_DATA,RECEIVER_OTA_ID};
     receiver_ota_process_hid(p,sizeof(p)); command(HID_OTA_VERIFY); command(HID_OTA_ACTIVATE);
 }
+static void assert_pinned(void) {
+    unsigned old_creates = creates, old_stops = raw_stop_calls;
+    command(HID_OTA_ABORT);
+    assert(last_status[2] == OTA_STATUS_TIMEOUT);
+    begin(2048);
+    assert(last_status[2] == OTA_STATUS_TIMEOUT);
+    now_ms += 60000;
+    rcv_ota_idle_work.work.fn(&rcv_ota_idle_work.work);
+    assert(joins == 1 && creates == old_creates && raw_stop_calls == old_stops);
+    assert(receiver_ota_is_active() && dc_owner == DC_OTA_RECEIVER && !releases);
+    assert(!rcv_ota_writer_thread.joined && radio_operation_begin(false, true) == -EBUSY);
+}
 static void timeout_case(bool aborting) {
     start_busy_write();
     if(!aborting) {
@@ -338,16 +392,15 @@ static void timeout_case(bool aborting) {
     typeof(rcv_ota) saved=rcv_ota;
     struct page_write_req saved_reqs[2]; memcpy(saved_reqs,ota_workspace.pages,sizeof(saved_reqs));
     unsigned old_erases=erases,old_resets=slot_resets,old_purges=purges,old_creates=creates;
-    join_failures=2;
+    join_failures=1;
     if(aborting) command(HID_OTA_ABORT); else begin(2048);
     assert(last_status[2]==OTA_STATUS_TIMEOUT);
     assert(!memcmp(&saved,&rcv_ota,sizeof(saved)));
     assert(esb_radio_tracker_ota_begin()==-EBUSY && !radio_owned);
     pending_admission();
     assert(!memcmp(&saved,&rcv_ota,sizeof(saved)));
-    /* A second BEGIN must retry join even after the cooperative flag is off. */
     begin(2048);
-    assert(joins==2 && last_status[2]==OTA_STATUS_TIMEOUT);
+    assert(joins==1 && last_status[2]==OTA_STATUS_TIMEOUT);
     assert(!memcmp(&saved,&rcv_ota,sizeof(saved)));
     assert(!memcmp(saved_reqs,ota_workspace.pages,sizeof(saved_reqs)));
     assert(k_sem_take(slot_sems[saved.next_write_slot],K_NO_WAIT)==-EBUSY);
@@ -356,34 +409,29 @@ static void timeout_case(bool aborting) {
     for(uint32_t i=0;i<4096;i++) assert(staging[i]==data_image_byte(i));
     assert(staging[4096]==0xff);
     assert(esb_radio_tracker_ota_begin()==-EBUSY && !radio_owned);
-    if(aborting) {
-        command(HID_OTA_ABORT); assert(rcv_ota.state==RCV_OTA_IDLE);
-        assert(!k_sem_take(slot_sems[saved.next_write_slot],K_NO_WAIT));
-        k_sem_give(slot_sems[saved.next_write_slot]);
-    }
-    else { begin(2048); assert(rcv_ota.state==RCV_OTA_READY && rcv_ota.image_size==2048); command(HID_OTA_ABORT); }
-    assert(rcv_ota_writer_thread.joined);
-    assert(esb_radio_tracker_ota_begin()==0);
-    ota_workspace.ring[0].length=5;
-    esb_radio_operation_end();
+    assert_pinned();
+    assert(!memcmp(saved_reqs,ota_workspace.pages,sizeof(saved_reqs)));
+    assert(k_sem_take(slot_sems[saved.next_write_slot],K_NO_WAIT)==-EBUSY);
 }
 static void verify_timeout(void) {
     begin(256); memset(staging,0x33,256); hold_read=true;
     rcv_ota.image_crc32=crc32_ieee_update(0,staging,256); rcv_ota.bytes_written=256;
     command(HID_OTA_VERIFY); wait_leaf(); typeof(rcv_ota) saved=rcv_ota;
-    join_failures=2; command(HID_OTA_ABORT);
+    join_failures=1; command(HID_OTA_ABORT);
     assert(last_status[2]==OTA_STATUS_TIMEOUT && !memcmp(&saved,&rcv_ota,sizeof(saved)));
     begin(512); assert(!memcmp(&saved,&rcv_ota,sizeof(saved)));
     release_and_wait(); assert(reads==1 && rcv_ota.state==RCV_OTA_VERIFIED && rcv_ota.error_code==0);
     /* The finishing verifier must not replace the outstanding stop error. */
     assert(last_status[2]==OTA_STATUS_TIMEOUT);
-    begin(512); assert(rcv_ota.state==RCV_OTA_READY && rcv_ota.image_size==512); command(HID_OTA_ABORT);
+    assert_pinned();
 }
+static void complete_before_return(uint8_t cmd);
 static void activation(bool error) {
     begin(256); rcv_ota.state=RCV_OTA_VERIFIED;
     upgrade_error=error?-EIO:0;
+    after_put=complete_before_return;
     command(HID_OTA_ACTIVATE);
-    pthread_mutex_lock(&gate_lock); while(!thread_exited) pthread_cond_wait(&gate_cond,&gate_lock); pthread_mutex_unlock(&gate_lock);
+    after_put=NULL;
     assert(rcv_ota.state==(error?RCV_OTA_ERROR:RCV_OTA_COMPLETE)); assert(reboots==!error);
     begin(512); assert(joins==1 && creates==2 && rcv_ota.state==RCV_OTA_READY); command(HID_OTA_ABORT);
 }
@@ -443,8 +491,9 @@ static void admission_race(bool error) {
     pthread_mutex_unlock(&gate_lock);
     command(HID_OTA_VERIFY);
     assert(command_puts[WRITER_CMD_VERIFY]==1 && last_status[2]==OTA_STATUS_VERIFY_OK);
-    before_put=pending_interleave; after_put=complete_before_return; upgrade_error=error?-EIO:0;
+    before_put=pending_interleave; upgrade_error=error?-EIO:0;
     command(HID_OTA_ACTIVATE);
+    wait_for_exit();
     assert(activation_entries==1 && command_puts[WRITER_CMD_ACTIVATE]==1);
     assert(rcv_ota.state==(error?RCV_OTA_ERROR:RCV_OTA_COMPLETE));
     assert(last_status[2]==(error?OTA_STATUS_FLASH_ERROR:OTA_STATUS_COMPLETE));
@@ -475,6 +524,85 @@ static void activation_eligibility(void) {
     assert(last_status[2]==OTA_STATUS_RECEIVING);
     command(HID_OTA_ABORT);
 }
+static void *timeout_thread(void *unused) {
+    run_due_work(&rcv_ota_idle_work);
+    return NULL;
+}
+
+static void timeout_during_dispatch(void) {
+    pthread_t worker;
+    now_ms = rcv_ota_idle_work.due;
+    assert(!pthread_create(&worker, NULL, timeout_thread, NULL));
+    assert(!pthread_join(worker, NULL));
+    assert(rcv_ota_idle_work.due > now_ms);
+    assert(receiver_ota_is_active() && dc_owner == DC_OTA_RECEIVER && !releases);
+}
+
+static void try_collection_during_reset(void) {
+    reset_hook = NULL;
+    assert(!radio_owned && radio_operation_begin(false, true) == -EBUSY);
+    timeout_during_dispatch();
+}
+
+static void replacement(void) {
+    begin(256);
+    data_report(1, 60, 60);
+    assert(rcv_ota.state == RCV_OTA_ERROR);
+    reset_hook = try_collection_during_reset;
+    begin(512);
+    assert(!reset_hook && creates == 2 && joins == 1 && claims == 2 && !releases);
+    assert(rcv_ota.state == RCV_OTA_READY && rcv_ota.image_size == 512);
+    rcv_ota_idle_work.work.fn(&rcv_ota_idle_work.work);
+    assert(receiver_ota_is_active() && dc_owner == DC_OTA_RECEIVER);
+    now_ms += 60000;
+    run_due_work(&rcv_ota_idle_work);
+    assert(!receiver_ota_is_active() && dc_owner == DC_OTA_NONE && joins == 2 && releases == 1);
+    assert(radio_operation_begin(false, true) == 0);
+    esb_radio_operation_end();
+}
+
+static void idle_dispatch(void) {
+    uint8_t image[120];
+    for (size_t i = 0; i < sizeof(image); i++) image[i] = data_image_byte(i);
+    begin_with_crc(sizeof(image), crc32_ieee_update(0, image, sizeof(image)));
+    assert(rcv_ota_idle_work.due == now_ms + 60000);
+    now_ms += 59000;
+    status_entry_hook = timeout_during_dispatch;
+    data_report(0, 60, 60);
+    status_entry_hook = NULL;
+    assert(rcv_ota.state == RCV_OTA_RECEIVING && rcv_ota.bytes_written == 60);
+    assert(rcv_ota_idle_work.due > now_ms && rcv_ota_idle_work.due < now_ms + 60000);
+    data_report(1, 60, 60);
+    now_ms += 59000;
+    rcv_ota_idle_work.work.fn(&rcv_ota_idle_work.work);
+    assert(rcv_ota.bytes_written == sizeof(image) && !joins);
+    hold_read = true;
+    command(HID_OTA_VERIFY);
+    wait_leaf();
+    now_ms += 1000;
+    rcv_ota_idle_work.work.fn(&rcv_ota_idle_work.work);
+    assert(rcv_ota_idle_work.due == now_ms + 59000);
+    now_ms += 59000;
+    run_due_work(&rcv_ota_idle_work);
+    assert(rcv_ota.state == RCV_OTA_VERIFYING && !joins);
+    release_leaf_gate();
+    wait_writer_idle();
+    assert(rcv_ota.state == RCV_OTA_VERIFIED && dc_owner == DC_OTA_RECEIVER);
+    now_ms += 60000;
+    run_due_work(&rcv_ota_idle_work);
+    assert(joins == 1 && releases == 1 && !receiver_ota_is_active() && !rcv_ota_idle_work.due);
+}
+
+static void idle_join_timeout(void) {
+    start_busy_write();
+    join_failures = 1;
+    now_ms += 60000;
+    run_due_work(&rcv_ota_idle_work);
+    assert(last_status[2] == OTA_STATUS_TIMEOUT && !rcv_ota_idle_work.due);
+    release_and_wait();
+    assert_pinned();
+}
+
 static void raw_stop_admission(void) {
     command(HID_OTA_QUERY_INFO);
     assert(raw_stop_calls == 0);
@@ -483,7 +611,8 @@ static void raw_stop_admission(void) {
     memset(ota_workspace.ring, 0x5a, sizeof(ota_workspace.ring));
     esb_radio_operation_end();
     begin(2048);
-    assert(last_status[2]==OTA_STATUS_IDLE && !receiver_ota_is_active());
+    assert(last_status[2]==OTA_STATUS_ERROR && last_status[11]==OTA_BEGIN_DETAIL_BUSY);
+    assert(!receiver_ota_is_active());
     data_report(0, 60, 60);
     command(HID_OTA_VERIFY);
     command(HID_OTA_ACTIVATE);
@@ -500,10 +629,22 @@ static void raw_stop_admission(void) {
     for(size_t i=0; i<sizeof(ota_workspace.ring); i++) assert(ring[i]==0x5a);
     esb_radio_operation_end();
     raw_off_timeout = false;
+    assert(!claims);
+    dc_pending = true;
+    memset(ota_workspace.dc_buf, 0xa5, sizeof(ota_workspace.dc_buf));
     begin(2048);
-    assert(raw_stop_calls == 2 && creates == 1 && rcv_ota.state == RCV_OTA_READY);
-    assert(esb_radio_tracker_ota_begin()==-EBUSY && !radio_owned);
+    assert(last_status[2] == OTA_STATUS_ERROR && last_status[11] == OTA_BEGIN_DETAIL_BUSY);
+    assert(!receiver_ota_is_active() && !creates && !erases && !releases);
+    for (size_t i=0; i<sizeof(ota_workspace.dc_buf); i++) assert(ota_workspace.dc_buf[i]==0xa5);
+    dc_pending = false;
+    begin(2048);
+    assert(raw_stop_calls == 3 && creates == 1 && rcv_ota.state == RCV_OTA_READY);
+    assert(dc_owner == DC_OTA_RECEIVER && esb_radio_tracker_ota_begin()==-EBUSY && !radio_owned);
     command(HID_OTA_ABORT);
+    assert(dc_owner == DC_OTA_NONE && releases == 1 && !receiver_ota_is_active());
+    assert(esb_radio_tracker_ota_begin()==0);
+    ota_workspace.ring[0].length=5;
+    esb_radio_operation_end();
 }
 static void acl_admission(void) {
     const uint32_t size=4097;
@@ -548,6 +689,7 @@ static void mcuboot_offset(void) {
     fail_flatten=true;
     begin_with_crc(image_size,crc);
     assert(last_status[2]==OTA_STATUS_FLASH_ERROR && !creates && !erases);
+    assert(!receiver_ota_is_active() && dc_owner == DC_OTA_NONE && releases == 1);
     fail_flatten=false;
     begin_with_crc(image_size,crc);
     assert(last_status[2]==OTA_STATUS_READY && creates==1 && erases==1);
@@ -590,6 +732,12 @@ static void bl_writer_cases(bool reject_case) {
         begin_with_base(img_size, crc, RCV_OTA_BL_REGION_START, CONFIG_BOARD);
         assert(last_status[2] == OTA_STATUS_FLASH_ERROR && !receiver_ota_is_active());
         acl.ACL[0].SIZE = 0;
+
+        dc_pending = true;
+        begin_with_base(img_size, crc, RCV_OTA_BL_REGION_START, CONFIG_BOARD);
+        assert(last_status[2] == OTA_STATUS_ERROR && last_status[11] == OTA_BEGIN_DETAIL_BUSY);
+        assert(!receiver_ota_is_active() && !creates);
+        dc_pending = false;
 
         /* Mismatched Board-ID inside staged image rejected at VERIFY. */
         begin_with_base(img_size, crc, RCV_OTA_BL_REGION_START, CONFIG_BOARD);
@@ -682,6 +830,9 @@ int main(int argc,char **argv) {
     else if(!strcmp(argv[1],"admission_error")) admission_race(true);
     else if(!strcmp(argv[1],"activation_eligibility")) activation_eligibility();
     else if(!strcmp(argv[1],"raw_stop_admission")) raw_stop_admission();
+    else if(!strcmp(argv[1],"replacement")) replacement();
+    else if(!strcmp(argv[1],"idle_dispatch")) idle_dispatch();
+    else if(!strcmp(argv[1],"idle_join_timeout")) idle_join_timeout();
     else if(!strcmp(argv[1],"acl_admission")) acl_admission();
     else if(!strcmp(argv[1],"mcuboot_offset")) mcuboot_offset();
     else if(!strcmp(argv[1],"wdt_reload")) {

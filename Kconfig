@@ -218,7 +218,7 @@ source "Kconfig.zephyr"
 
 config RELAY
     bool "Receiver-coordinated peer relay"
-    default y if SRAM_SIZE >= 128 && !(SOC_NRF52833 && DATA_COLLECT)
+    default y if SRAM_SIZE >= 128 && !(SOC_NRF52833 && DATA_COLLECT_HID)
     depends on ESB_HAS_PRX_TX && ESB_HAS_RX_METADATA
     select ESB_PRX_TX
     select ESB_RX_METADATA
@@ -226,8 +226,9 @@ config RELAY
         Receiver-coordinated peer relay. On by default wherever the SDK
         supports it; the runtime relay mode (auto/force/off, default auto)
         controls it. The SDK PRX TX API is nRF52-only for now; nRF54L
-        receivers (DPPI, GRTC) are WIP. On nRF52833, relay and DATA_COLLECT
-        do not fit together, so DataCollect builds there go without relay.
+        receivers (DPPI, GRTC) are WIP. On nRF52833, CDC DataCollect shares
+        its buffer with OTA, so relay defaults on. HID DataCollect keeps a
+        separate FIFO and defaults to relay off.
 
 if RELAY
 

@@ -20,8 +20,9 @@ CASES = [
     'activate_enqueue_error', 'admission_complete', 'admission_error',
     'activation_eligibility', 'slot_boundary', 'slot_reuse_crc',
     'raw_stop_admission', 'acl_admission', 'wdt_reload',
+    'replacement', 'idle_dispatch', 'idle_join_timeout',
     'slot_tail_short', 'slot_tail_padded', 'slot_exact_page', 'slot_blocked',
-    'slot_queue_failure', 'slot_erase_failure', 'slot_write_failure',
+    'slot_queue_failure', 'slot_queue_timeout', 'slot_erase_failure', 'slot_write_failure',
     'slot_abort_partial', 'slot_join_timeout', 'slot_immediate',
     'slot_verify_fifo', 'bl_writer_ok', 'bl_writer_reject',
 ]
@@ -71,6 +72,8 @@ radio_admission = '\n'.join([
                                         'esb_radio_self_ota_begin', 'esb_radio_operation_end')),
 ])
 receiver = without_includes((src / 'receiver_ota.c').read_text())
+receiver = receiver.replace('memset(&rcv_ota, 0, sizeof(rcv_ota));',
+                            'memset(&rcv_ota, 0, sizeof(rcv_ota)); if (reset_hook) reset_hook();')
 receiver = receiver.replace(function(receiver, 'rcv_ota_send_fw_info'),
                             'static void rcv_ota_send_fw_info(void) {}')
 receiver = receiver.replace(

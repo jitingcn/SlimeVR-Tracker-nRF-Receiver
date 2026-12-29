@@ -71,7 +71,7 @@ static uint8_t collecting_id;
 static uint32_t collecting_mask;
 static void esb_publish_remote_command_locked(uint8_t id, uint8_t flag, uint8_t arg);
 static void publish_raw_off(uint8_t id, uint8_t flag);
-static void data_collect_start(uint8_t id) { batch = false; collecting = true; collecting_id = id; }
+static bool data_collect_start(uint8_t id) { batch = false; collecting = true; collecting_id = id; return true; }
 static void data_collect_stop(void) {
     if (collecting) {
         collecting = false;
@@ -79,7 +79,7 @@ static void data_collect_stop(void) {
     }
 }
 static uint8_t data_collect_get_target_id(void) { return collecting_id; }
-static void data_collect_batch_start(uint32_t mask, uint16_t rate) { collecting = false; batch = true; collecting_mask = mask; }
+static bool data_collect_batch_start(uint32_t mask, uint16_t rate) { collecting = false; batch = true; collecting_mask = mask; return true; }
 static void data_collect_batch_stop(void) {
     if (batch) {
         batch = false;

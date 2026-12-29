@@ -16,6 +16,9 @@
 #include "hid.h"
 #include "build_defines.h"
 #include "ota_workspace.h"
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+#include "data_collect.h"
+#endif
 #include "thread_priority.h"
 #include "system/system.h"
 
@@ -118,8 +121,7 @@ static STRUCT_SECTION_ITERABLE(k_msgq, page_write_msgq) =
 
 static atomic_t writer_error;
 static atomic_t writer_stop_requested;
-/* HID command thread owns this flag. It remains set after natural exit or a
- * stop timeout, until join proves the thread and stack can be reused. */
+/* A failed join pins the writer and its workspace until reboot. */
 static bool writer_created;
 #endif /* !CONFIG_RECEIVER_OTA_RAM_ENGINE */
 
@@ -151,7 +153,8 @@ enum rcv_ota_state {
 };
 
 static struct {
-	enum rcv_ota_state state;
+	/* The writer publishes VERIFY and ACTIVATE results without the command lock. */
+	_Atomic enum rcv_ota_state state;
 	uint32_t image_size;
 	uint32_t image_crc32;
 	uint16_t total_packets;
@@ -175,6 +178,10 @@ static struct {
 
 static const struct device *flash_dev;
 
+/* The radio gate must stay closed while a replacement clears rcv_ota. */
+static atomic_t rcv_ota_active;
+static K_MUTEX_DEFINE(rcv_ota_command_lock);
+
 /* ── Forward declarations ────────────────────────────────────────── */
 
 static void rcv_ota_send_status_detail(uint8_t status_code, uint8_t detail);
@@ -183,11 +190,11 @@ static void rcv_ota_send_status(void);
 static void rcv_ota_refuse(uint8_t code);
 static void rcv_ota_send_fw_info(void);
 static void rcv_ota_handle_begin(const uint8_t *data, size_t len);
+static void rcv_ota_handle_abort(void);
 #if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 static void rcv_ota_handle_data(const uint8_t *data, size_t len);
 static void rcv_ota_handle_verify(void);
 static void rcv_ota_handle_activate(void);
-static void rcv_ota_handle_abort(void);
 static int  rcv_ota_flush_page_buf(void);
 static void rcv_ota_start_writer(void);
 static int rcv_ota_stop_writer(void);
@@ -201,49 +208,72 @@ static void rcv_ota_bl_sync_verify(void);
 static void rcv_ota_bl_sync_activate(void);
 #endif
 
-#ifndef RCV_OTA_BL_HOST_TEST
-#define RCV_OTA_IDLE_TIMEOUT_SEC 60
+#define RCV_OTA_IDLE_TIMEOUT_MS 60000
 
-/* Runs on the system workqueue, serialized with HID command dispatch. */
-static void rcv_ota_idle_timeout_fn(struct k_work *work)
-{
-	ARG_UNUSED(work);
-	if (rcv_ota.state != RCV_OTA_READY && rcv_ota.state != RCV_OTA_RECEIVING &&
-	    rcv_ota.state != RCV_OTA_VERIFIED) {
-		return;
-	}
-	LOG_WRN("RCV OTA: session idle timeout (state=%d), aborting", rcv_ota.state);
-#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
-	rcv_ota_handle_abort();
-#else
-	memset(&rcv_ota, 0, sizeof(rcv_ota));
-#endif
-}
-
+static int64_t rcv_ota_idle_deadline;
+static void rcv_ota_idle_timeout_fn(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(rcv_ota_idle_work, rcv_ota_idle_timeout_fn);
 
 static void rcv_ota_arm_idle_timeout(void)
 {
-	k_work_reschedule(&rcv_ota_idle_work, K_SECONDS(RCV_OTA_IDLE_TIMEOUT_SEC));
+	rcv_ota_idle_deadline = k_uptime_get() + RCV_OTA_IDLE_TIMEOUT_MS;
+	k_work_reschedule(&rcv_ota_idle_work, K_MSEC(RCV_OTA_IDLE_TIMEOUT_MS));
 }
 
 static void rcv_ota_cancel_idle_timeout(void)
 {
+	rcv_ota_idle_deadline = 0;
 	k_work_cancel_delayable(&rcv_ota_idle_work);
 }
-#else
-static void rcv_ota_arm_idle_timeout(void) {}
-static void rcv_ota_cancel_idle_timeout(void) {}
+
+static void rcv_ota_idle_timeout_fn(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	if (k_mutex_lock(&rcv_ota_command_lock, K_NO_WAIT)) {
+		k_work_schedule(&rcv_ota_idle_work, K_MSEC(20));
+		return;
+	}
+	/* HID may have renewed the deadline after this callback was queued. */
+	if (rcv_ota_idle_deadline && k_uptime_get() >= rcv_ota_idle_deadline) {
+		switch (rcv_ota.state) {
+		case RCV_OTA_VERIFYING:
+		case RCV_OTA_ACTIVATE_PENDING:
+			rcv_ota_arm_idle_timeout();
+			break;
+		case RCV_OTA_READY:
+		case RCV_OTA_RECEIVING:
+		case RCV_OTA_VERIFIED:
+		case RCV_OTA_ERROR:
+			LOG_WRN("RCV OTA: session idle timeout (state=%d), aborting", rcv_ota.state);
+			rcv_ota_handle_abort();
+			break;
+		default:
+			break;
+		}
+	}
+	k_mutex_unlock(&rcv_ota_command_lock);
+}
+
+static void rcv_ota_finish(void)
+{
+	rcv_ota_cancel_idle_timeout();
+	memset(&rcv_ota, 0, sizeof(rcv_ota));
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+	if (receiver_ota_is_active()) {
+		data_collect_ota_release(DC_OTA_RECEIVER);
+	}
 #endif
+	atomic_clear(&rcv_ota_active);
+}
 
 /* ── Public API ──────────────────────────────────────────────────── */
 
 bool receiver_ota_is_active(void)
 {
-	return rcv_ota.state != RCV_OTA_IDLE;
+	return atomic_get(&rcv_ota_active) != 0;
 }
 
-void receiver_ota_process_hid(const uint8_t *data, size_t len)
+static void rcv_ota_dispatch(const uint8_t *data, size_t len)
 {
 	if (len < 2) {
 		return;
@@ -261,11 +291,7 @@ void receiver_ota_process_hid(const uint8_t *data, size_t len)
 	}
 
 #if !CONFIG_RECEIVER_OTA_RAM_ENGINE
-	/* A timed-out stop still owns the old session. Only retirement retries
-	 * and read-only queries are allowed until the writer has been joined. */
-	if (atomic_get(&writer_stop_requested) &&
-	    report_type != HID_OTA_BEGIN && report_type != HID_OTA_ABORT &&
-	    report_type != HID_OTA_QUERY_INFO) {
+	if (atomic_get(&writer_stop_requested) && report_type != HID_OTA_QUERY_INFO) {
 		rcv_ota_send_status();
 		return;
 	}
@@ -282,7 +308,7 @@ void receiver_ota_process_hid(const uint8_t *data, size_t len)
 		bool acquired_radio = !receiver_ota_is_active();
 		if (acquired_radio && esb_radio_self_ota_begin()) {
 			LOG_WRN("Receiver OTA BEGIN deferred: radio operation busy");
-			rcv_ota_send_status();
+			rcv_ota_send_status_detail(OTA_STATUS_ERROR, OTA_BEGIN_DETAIL_BUSY);
 			break;
 		}
 		esb_auto_loss_invalidate();
@@ -302,9 +328,6 @@ void receiver_ota_process_hid(const uint8_t *data, size_t len)
 	case HID_OTA_ACTIVATE:
 		rcv_ota_handle_activate();
 		break;
-	case HID_OTA_ABORT:
-		rcv_ota_handle_abort();
-		break;
 #else
 	case HID_OTA_DATA:
 		if (rcv_ota.is_bootloader) {
@@ -321,19 +344,21 @@ void receiver_ota_process_hid(const uint8_t *data, size_t len)
 			rcv_ota_bl_sync_activate();
 		}
 		break;
-	case HID_OTA_ABORT:
-		if (rcv_ota.state == RCV_OTA_ACTIVATING) {
-			rcv_ota_send_status();
-			break;
-		}
-		rcv_ota_cancel_idle_timeout();
-		memset(&rcv_ota, 0, sizeof(rcv_ota));
-		break;
 #endif
+	case HID_OTA_ABORT:
+		rcv_ota_handle_abort();
+		break;
 	default:
 		LOG_WRN("RCV OTA: unknown report type 0x%02X", report_type);
 		break;
 	}
+}
+
+void receiver_ota_process_hid(const uint8_t *data, size_t len)
+{
+	k_mutex_lock(&rcv_ota_command_lock, K_FOREVER);
+	rcv_ota_dispatch(data, len);
+	k_mutex_unlock(&rcv_ota_command_lock);
 }
 
 /* ── FW_INFO ─────────────────────────────────────────────────────── */
@@ -430,13 +455,10 @@ static void rcv_ota_send_status_detail(uint8_t status_code, uint8_t detail)
 	hid_report[11] = detail;
 
 	hid_write_packet_n(hid_report, 0);
-#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
-	if (!atomic_get(&writer_stop_requested)) {
+	if (status_code == OTA_STATUS_READY ||
+	    (status_code == OTA_STATUS_RECEIVING && rcv_ota.state == RCV_OTA_RECEIVING)) {
 		rcv_ota.last_status_time = k_uptime_get();
 	}
-#else
-	rcv_ota.last_status_time = k_uptime_get();
-#endif
 }
 
 static void rcv_ota_send_status_code(uint8_t status_code)
@@ -446,10 +468,25 @@ static void rcv_ota_send_status_code(uint8_t status_code)
 
 static void rcv_ota_refuse(uint8_t code)
 {
-	rcv_ota.state = RCV_OTA_ERROR;
-	rcv_ota.error_code = code;
-	rcv_ota_send_status();
-	rcv_ota.state = RCV_OTA_IDLE;
+	rcv_ota_send_status_code(code);
+	rcv_ota_finish();
+}
+
+static bool rcv_ota_claim_workspace(void)
+{
+	if (esb_ota_stop_collection()) {
+		rcv_ota_refuse(OTA_STATUS_TIMEOUT);
+		return false;
+	}
+#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
+	if (!data_collect_ota_claim(DC_OTA_RECEIVER)) {
+		rcv_ota_send_status_detail(OTA_STATUS_ERROR, OTA_BEGIN_DETAIL_BUSY);
+		rcv_ota_finish();
+		return false;
+	}
+#endif
+	atomic_set(&rcv_ota_active, 1);
+	return true;
 }
 
 /* ── BEGIN ────────────────────────────────────────────────────────── */
@@ -518,11 +555,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	 * idempotent retry of the exact same session; reject mismatched BEGINs
 	 * with BUSY without disturbing the active session. */
 	if (rcv_ota.state != RCV_OTA_IDLE && rcv_ota.state != RCV_OTA_ERROR &&
-	    rcv_ota.state != RCV_OTA_COMPLETE
-#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
-	    && !atomic_get(&writer_stop_requested)
-#endif
-	    ) {
+	    rcv_ota.state != RCV_OTA_COMPLETE) {
 		bool req_bl = rcv_ota_bl_is_request(flash_base);
 		uint32_t req_target_base = req_bl ? RCV_OTA_BL_REGION_START :
 #if RCV_OTA_USE_MCUBOOT
@@ -536,6 +569,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 				     req_bl == rcv_ota.is_bootloader &&
 				     req_target_base == rcv_ota.target_flash_base);
 		if (same_session) {
+			rcv_ota_arm_idle_timeout();
 			LOG_WRN("RCV OTA BEGIN: duplicate BEGIN for active session (state=%d), sending status",
 				rcv_ota.state);
 			rcv_ota_send_status();
@@ -583,8 +617,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 			rcv_ota_refuse(bl_err);
 			return;
 		}
-		if (esb_ota_stop_collection()) {
-			rcv_ota_refuse(OTA_STATUS_TIMEOUT);
+		if (!rcv_ota_claim_workspace()) {
 			return;
 		}
 
@@ -719,8 +752,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	}
 #endif
 
-	if (esb_ota_stop_collection()) {
-		rcv_ota_refuse(OTA_STATUS_TIMEOUT);
+	if (!rcv_ota_claim_workspace()) {
 		return;
 	}
 
@@ -745,9 +777,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	int erase_err = flash_flatten(flash_dev, secondary_base, secondary_size);
 	if (erase_err) {
 		LOG_ERR("RCV OTA: failed to erase MCUboot secondary slot: %d", erase_err);
-		rcv_ota.state = RCV_OTA_ERROR;
-		rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
-		rcv_ota_send_status();
+		rcv_ota_refuse(OTA_STATUS_FLASH_ERROR);
 		return;
 	}
 	LOG_INF("RCV OTA: MCUboot update image at 0x%05X", staging_base);
@@ -758,6 +788,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 
 	/* Start background flash writer thread */
 	rcv_ota_start_writer();
+	rcv_ota_arm_idle_timeout();
 
 	rcv_ota_send_status();
 #endif /* CONFIG_RECEIVER_OTA_RAM_ENGINE */
@@ -896,6 +927,7 @@ static void rcv_ota_handle_verify(void)
 
 	LOG_INF("RCV OTA: verify requested");
 	rcv_ota.state = RCV_OTA_VERIFYING;
+	rcv_ota_arm_idle_timeout();
 
 	/* Flush remaining data in page buffer */
 	if (rcv_ota.page_buf_offset > 0) {
@@ -930,6 +962,7 @@ static void rcv_ota_handle_activate(void)
 
 	LOG_WRN("RCV OTA: activate requested");
 	rcv_ota.state = RCV_OTA_ACTIVATE_PENDING;
+	rcv_ota_arm_idle_timeout();
 
 	/* Submit activate command to writer thread */
 	uint8_t cmd = WRITER_CMD_ACTIVATE;
@@ -941,7 +974,7 @@ static void rcv_ota_handle_activate(void)
 	/* Writer thread will activate the verified image and reset. */
 }
 
-/* ── ABORT ────────────────────────────────────────────────────────── */
+#endif
 
 static void rcv_ota_handle_abort(void)
 {
@@ -951,13 +984,16 @@ static void rcv_ota_handle_abort(void)
 		return;
 	}
 	LOG_INF("RCV OTA: session aborted");
-	rcv_ota_cancel_idle_timeout();
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 	if (rcv_ota_stop_writer()) {
 		rcv_ota_send_status();
 		return;
 	}
-	memset(&rcv_ota, 0, sizeof(rcv_ota));
+#endif
+	rcv_ota_finish();
 }
+
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 
 /* ── Flash helpers ───────────────────────────────────────────────── */
 
@@ -1059,6 +1095,7 @@ static int rcv_ota_stop_writer(void)
 	int err = k_thread_join(&rcv_ota_writer_thread, K_MSEC(5000));
 	if (err) {
 		LOG_ERR("RCV OTA: writer stop failed (%d); session retained", err);
+		rcv_ota_cancel_idle_timeout();
 		return err;
 	}
 
@@ -1083,8 +1120,8 @@ static void rcv_ota_do_verify(void)
 
 	if (atomic_get(&writer_error)) {
 		LOG_ERR("RCV OTA: flash writer had errors, skipping verify");
-		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
+		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota_send_status();
 		return;
 	}
@@ -1103,8 +1140,8 @@ static void rcv_ota_do_verify(void)
 		int err = flash_read(flash_dev, addr, buf, chunk);
 		if (err) {
 			LOG_ERR("RCV OTA: flash read error at 0x%05X: %d", addr, err);
-			rcv_ota.state = RCV_OTA_ERROR;
 			rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
+			rcv_ota.state = RCV_OTA_ERROR;
 			rcv_ota_send_status();
 			return;
 		}
@@ -1126,8 +1163,8 @@ static void rcv_ota_do_verify(void)
 	if (crc != rcv_ota.image_crc32) {
 		LOG_ERR("RCV OTA: CRC32 mismatch (got 0x%08X, expected 0x%08X)",
 			crc, rcv_ota.image_crc32);
-		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota.error_code = OTA_STATUS_VERIFY_FAIL;
+		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota_send_status();
 		return;
 	}
@@ -1138,8 +1175,8 @@ static void rcv_ota_do_verify(void)
 					     RCV_BOARD_TARGET_STRING, &bl_err) != 0) {
 			LOG_ERR("RCV OTA BL: staged bootloader verify failed (status 0x%02X)",
 				bl_err);
-			rcv_ota.state = RCV_OTA_ERROR;
 			rcv_ota.error_code = bl_err;
+			rcv_ota.state = RCV_OTA_ERROR;
 			rcv_ota_send_status();
 			return;
 		}
@@ -1168,15 +1205,14 @@ static void rcv_ota_do_activate(void)
 	if (rcv_ota.is_bootloader) {
 		uint8_t bl_err = OTA_STATUS_ERROR;
 		if (!rcv_ota_bl_activate_preflight(rcv_ota.staging_base, &bl_err)) {
-			rcv_ota.state = RCV_OTA_ERROR;
 			rcv_ota.error_code = bl_err;
+			rcv_ota.state = RCV_OTA_ERROR;
 			rcv_ota_send_status();
 			return;
 		}
 		if (atomic_get(&writer_stop_requested)) {
 			return;
 		}
-		rcv_ota_cancel_idle_timeout();
 		LOG_WRN("RCV OTA BL: activating bootloader from staging 0x%05X",
 			rcv_ota.staging_base);
 		rcv_ota.state = RCV_OTA_ACTIVATING;
@@ -1192,8 +1228,8 @@ static void rcv_ota_do_activate(void)
 			     settings, RCV_OTA_SETTINGS_WORDS * sizeof(*settings));
 	if (err) {
 		LOG_ERR("RCV OTA: failed to read bootloader settings page: %d", err);
-		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
+		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota_send_status();
 		return;
 	}
@@ -1211,8 +1247,8 @@ static void rcv_ota_do_activate(void)
 	int err = boot_request_upgrade(BOOT_UPGRADE_TEST);
 	if (err) {
 		LOG_ERR("RCV OTA: failed to request MCUboot test upgrade: %d", err);
-		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
+		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota_send_status();
 		return;
 	}
@@ -1398,8 +1434,7 @@ static void rcv_ota_enter_ram_engine(uint32_t image_size, uint32_t image_crc32,
 		rcv_ota_refuse(OTA_STATUS_ERROR);
 		return;
 	}
-	if (esb_ota_stop_collection()) {
-		rcv_ota_refuse(OTA_STATUS_TIMEOUT);
+	if (!rcv_ota_claim_workspace()) {
 		return;
 	}
 
@@ -1553,6 +1588,7 @@ static void rcv_ota_bl_sync_verify(void)
 	}
 
 	rcv_ota.state = RCV_OTA_VERIFYING;
+	rcv_ota_arm_idle_timeout();
 	if (rcv_ota.page_buf_offset > 0 && rcv_ota_bl_sync_flush_page() != 0) {
 		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
