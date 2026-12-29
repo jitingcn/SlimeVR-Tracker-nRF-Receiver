@@ -68,15 +68,22 @@ enum hid_console_state {
 	HID_CONSOLE_SUBSCRIBED = HID_CONSOLE_STATE_SUBSCRIBED,
 };
 
+enum hid_console_rx_gap {
+	RX_GAP_NONE,
+	RX_GAP_CONTROL_ONLY,
+	RX_GAP_COMMAND,
+};
+
 struct hid_console_rx_frame {
 	uint32_t iface_epoch;
-	uint16_t raw_len;
-	bool gap_before;
-	bool gap_cmd_before;
+	uint8_t raw_len;
+	uint8_t gap_kind;
 	uint8_t gap_vtype;
 	uint8_t gap_seq;
 	uint8_t data[HID_CONSOLE_REPORT_SIZE];
 };
+
+BUILD_ASSERT(sizeof(struct hid_console_rx_frame) == 72U, "HID console RX frame size");
 
 struct hid_console_ctx {
 	struct k_spinlock lock;
@@ -87,12 +94,15 @@ struct hid_console_ctx {
 	bool boot_frozen;
 	bool boot_wrapped;
 	bool boot_replay_active;
+	uint8_t ack_head;
+	uint8_t ack_count;
 
 	uint32_t iface_epoch;
 	uint32_t tx_reset_gen;
 	uint32_t next_session_gen;
 	uint32_t session_gen;
 	uint32_t idle_duration_ms;
+	atomic_t in_panic;
 	int64_t lease_deadline_ms;
 
 	uint8_t log_level;
@@ -110,8 +120,6 @@ struct hid_console_ctx {
 	uint8_t tx_buf[HID_CONSOLE_TX_BUF_SIZE];
 
 	uint8_t ack_ring[HID_CONSOLE_ACK_QUEUE_DEPTH][HID_CONSOLE_REPORT_SIZE];
-	uint8_t ack_head;
-	uint8_t ack_count;
 	uint32_t ack_head_id;
 
 	struct hid_console_rx_frame rx_ring[HID_CONSOLE_RX_MSGQ_DEPTH];
@@ -124,9 +132,7 @@ struct hid_console_ctx {
 
 	uint16_t rx_len;
 	uint8_t rx_poison;
-	char rx_buf[CONSOLE_LINE_MAX_LEN];
-
-	atomic_t in_panic;
+	char rx_buf[CONSOLE_LINE_MAX_LEN - 1U];
 
 	struct k_work rx_work;
 	struct k_work_delayable tx_work;
@@ -617,7 +623,7 @@ static void hid_console_handle_cmd_data(uint8_t seq, uint8_t flags, const uint8_
 			uint8_t err = HID_CONSOLE_ST_OK;
 			if (!hid_console_validate_cmd_payload(payload, len)) {
 				err = HID_CONSOLE_ST_EINVAL;
-			} else if ((size_t)ctx.rx_len + len > CONSOLE_LINE_MAX_LEN - 1U) {
+			} else if ((size_t)ctx.rx_len + len > sizeof(ctx.rx_buf)) {
 				err = HID_CONSOLE_ST_ENOSPC;
 			}
 
@@ -762,12 +768,11 @@ static void hid_console_rx_work_handler(struct k_work *work)
 			ctx.rx_count--;
 			have_frame = true;
 
-			if (frame.gap_before && ctx.iface_ready &&
+			if (frame.gap_kind != RX_GAP_NONE && ctx.iface_ready &&
 			    ctx.state != HID_CONSOLE_DETACHED &&
 			    ctx.iface_epoch == frame.iface_epoch) {
-				kick_tx = hid_console_apply_rx_gap_locked(frame.gap_cmd_before,
-									  frame.gap_vtype,
-									  frame.gap_seq);
+				kick_tx = hid_console_apply_rx_gap_locked(
+					frame.gap_kind == RX_GAP_COMMAND, frame.gap_vtype, frame.gap_seq);
 			}
 		} else if (ctx.rx_overflow_pending) {
 			bool gap_cmd = ctx.rx_overflow_cmd;
@@ -811,9 +816,11 @@ static void hid_console_enqueue_rx(const uint8_t *buf, uint16_t len)
 			struct hid_console_rx_frame *slot = &ctx.rx_ring[tail];
 
 			slot->iface_epoch = ctx.iface_epoch;
-			slot->raw_len = len;
-			slot->gap_before = ctx.rx_overflow_pending;
-			slot->gap_cmd_before = ctx.rx_overflow_cmd;
+			slot->raw_len = (uint8_t)len;
+			slot->gap_kind = RX_GAP_NONE;
+			if (ctx.rx_overflow_pending) {
+				slot->gap_kind = ctx.rx_overflow_cmd ? RX_GAP_COMMAND : RX_GAP_CONTROL_ONLY;
+			}
 			slot->gap_vtype = ctx.rx_overflow_vtype;
 			slot->gap_seq = ctx.rx_overflow_seq;
 			memcpy(slot->data, buf, len);

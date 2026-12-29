@@ -227,9 +227,9 @@ int console_submit_line(const char *line, size_t len)
 		return console_submit_rc;
 	}
 	assert(len < CONSOLE_LINE_MAX_LEN);
+	assert(line[len] == '\0' && strlen(line) == len);
 	assert(submitted_line_count < sizeof(submitted_lines) / sizeof(submitted_lines[0]));
-	memcpy(submitted_lines[submitted_line_count], line, len);
-	submitted_lines[submitted_line_count][len] = '\0';
+	memcpy(submitted_lines[submitted_line_count], line, len + 1U);
 	submitted_line_count++;
 	return 0;
 }
@@ -975,6 +975,46 @@ static void inject_non_reset_eom_after_ctrl_overflow(void)
 	registered_ops->output_report(&host_hid_console_dev, 64, frame);
 }
 
+static void test_rx_gap_order(void)
+{
+	for (unsigned command = 0; command <= 1; command++) {
+		reset_harness_and_ctx();
+		registered_ops->iface_ready(&host_hid_console_dev, true);
+		work_paused = true;
+		uint8_t frame[64];
+		make_cmd(frame, 40, HID_CONSOLE_CMD_FLAG_EOM, "seed", 4);
+		send_out(frame);
+		for (uint8_t i = 1; i < HID_CONSOLE_RX_MSGQ_DEPTH; i++) {
+			make_cmd(frame, 40 + i, 0, NULL, 0);
+			send_out(frame);
+		}
+		assert(ctx.rx_ring[ctx.rx_head].gap_kind == RX_GAP_NONE);
+		send_query(48);
+		if (command) {
+			make_cmd(frame, 50, 0, "lost", 4);
+			send_out(frame);
+		}
+		assert(ctx.rx_overflow_pending);
+		console_submit_hook = inject_non_reset_eom_after_ctrl_overflow;
+		work_paused = false;
+		drain_in_reports();
+
+		assert(ctx.rx_ring[0].gap_kind == (command ? RX_GAP_COMMAND : RX_GAP_CONTROL_ONLY));
+		assert(submitted_count == 3);
+		assert(submitted_reports[0][1] == 40 && submitted_reports[0][2] == HID_CONSOLE_ST_OK);
+		assert(submitted_reports[1][1] == 48 && submitted_reports[1][2] == HID_CONSOLE_ST_EBUSY);
+		assert(submitted_reports[1][4] == HID_CONSOLE_VTYPE_CTRL);
+		assert(submitted_reports[2][1] == 49);
+		assert(submitted_reports[2][2] == (command ? HID_CONSOLE_ST_EBUSY : HID_CONSOLE_ST_OK));
+		assert(submitted_line_count == (command ? 1U : 2U));
+		assert(strcmp(submitted_lines[0], "seed") == 0);
+		if (!command) {
+			assert(strcmp(submitted_lines[1], "info") == 0);
+		}
+		assert(ctx.rx_poison == HID_CONSOLE_ST_OK);
+	}
+}
+
 static void test_rx_msgq_overflow_poison(void)
 {
 	reset_harness_and_ctx();
@@ -1708,6 +1748,7 @@ int main(void)
 	test_live_overflow_and_ack_priority();
 	test_transient_enomem_retry();
 	test_easydma_tx_busy_across_iface_ready_false();
+	test_rx_gap_order();
 	test_rx_msgq_overflow_poison();
 	test_cmd_chunking_and_poison_latching();
 	test_resubscribe_session_takeover();
