@@ -14,7 +14,14 @@
 #include "system/status.h"
 #include "thread_priority.h"
 
-#define LED_STRIP_EXISTS (VARIANT == 3)
+#define CONFIG_LED_STRIP (VARIANT == 3)
+#if VARIANT != 0
+#define CONFIG_SOC_SERIES_NRF52 1
+#endif
+#define DT_NODE_HAS_PROP(node, prop) (VARIANT == 0 || VARIANT == 4 || VARIANT == 5)
+#include "pixel_header.inc"
+_Static_assert(LED_PIXEL_PWM == (VARIANT == 4 || VARIANT == 5), "pixel backend selection");
+#define LED_STRIP_EXISTS (CONFIG_LED_STRIP || LED_PIXEL_PWM)
 #define LED_EXISTS (VARIANT == 1 || VARIANT == 2)
 #define LED0_EXISTS 0
 #define LED1_EXISTS 0
@@ -24,8 +31,8 @@
 #define PWM_LED1_EXISTS 0
 #define PWM_LED2_EXISTS 0
 #define CONFIG_LED_DEFAULT_COLOR_R 10000
-#define CONFIG_LED_DEFAULT_COLOR_G 10000
-#define CONFIG_LED_DEFAULT_COLOR_B 10000
+#define CONFIG_LED_DEFAULT_COLOR_G 5000
+#define CONFIG_LED_DEFAULT_COLOR_B 2500
 #define SPI_FRAME_BITS 8
 #define BITS_PER_COLOR_CHANNEL 8
 #define WS2812_SPI_ALL_SYMBOLS_ARE_8_BITS 1
@@ -64,7 +71,7 @@ static const struct gpio_dt_spec led = {0};
 static const struct pwm_dt_spec pwm_led = {.period = 10000};
 
 enum sim_event { EV_NONE, EV_LOCK_HELD, EV_USLEEP, EV_MSLEEP, EV_SEM_WAIT,
-                 EV_AFTER_DRAIN, EV_BEFORE_WAIT, EV_DONE };
+                 EV_AFTER_DRAIN, EV_BEFORE_WAIT, EV_PWM_STOP, EV_DONE };
 struct sim_thread {
     ucontext_t ctx;
     unsigned char stack[65536];
@@ -103,6 +110,9 @@ static int gpio_pin_configure_dt(const struct gpio_dt_spec *gpio, int flags);
 static int gpio_pin_set_dt(const struct gpio_dt_spec *gpio, int value);
 static int pwm_set_pulse_dt(const struct pwm_dt_spec *pwm, int pulse);
 
+#if LED_PIXEL_PWM
+#include "pixel_model.h"
+#endif
 #include "driver.inc"
 #include "production.inc"
 
@@ -200,7 +210,7 @@ static int spi_write_dt(const struct spi_dt_spec *bus, const struct spi_buf_set 
 {
     (void)bus;
     CHECK(current == &worker && tx->count == 1 && tx->buffers[0].len == 24);
-#if LED_STRIP_EXISTS
+#if CONFIG_LED_STRIP
     const uint8_t *bytes = tx->buffers[0].buf;
     last_frame_black = true;
     for (size_t i = 0; i < tx->buffers[0].len; i++) {
@@ -280,7 +290,7 @@ static void init_case(enum sys_led_pattern request, int priority)
 {
     memset(&worker, 0, sizeof(worker));
     memset(&caller, 0, sizeof(caller));
-#if LED_STRIP_EXISTS
+#if CONFIG_LED_STRIP
     memset(&wsdata, 0, sizeof(wsdata));
 #endif
     current = NULL;
@@ -302,6 +312,16 @@ static void init_case(enum sys_led_pattern request, int priority)
     led_generation = 1;
     led_off_generation = 0;
     led_pattern_state = 0;
+#endif
+#if LED_PIXEL_PWM
+    missing_event = PWM_OK;
+    pause_at_stop = false;
+    regs.EVENTS_LOOPSDONE = 1;
+    CHECK(led_pin_init() == 0);
+    CHECK(pwm_calls == 1 && last_frame_black && logged_errors == 0);
+    check_pixel_idle();
+    pwm_calls = black_frames = 0;
+    last_frame_black = false;
 #endif
     init_context(&worker, worker_entry);
     init_context(&caller, caller_entry);
@@ -445,13 +465,20 @@ static void test_isr_force_off(void)
     CHECK(!gpio_connected);
 #endif
 }
-static void test_failed_black_is_not_acknowledged(void)
+static void test_failed_black_is_not_acknowledged(bool fail_stop)
 {
     init_case(SYS_LED_PATTERN_OFF_FORCE, SYS_LED_PRIORITY_BOOT);
     spi_failure = gpio_disconnect_failure = true;
+#if LED_PIXEL_PWM
+    missing_event = fail_stop ? NO_STOPPED : NO_SEQEND;
+#endif
     CHECK(run_thread(&caller) == EV_MSLEEP);
     run_worker_to_wait();
     CHECK(led_off_generation != led_generation);
+#if LED_PIXEL_PWM
+    CHECK(pwm_calls == 1 && last_frame_black);
+    check_pixel_idle();
+#endif
     for (int steps = 0; ; steps++) {
         CHECK(steps <= LED_OFF_WAIT_MS + 1);
         expire_sleep(&caller);
@@ -490,7 +517,56 @@ static void test_bounded_force_off(void)
 }
 #endif
 
-#if LED_STRIP_EXISTS
+#if LED_PIXEL_PWM
+static void test_pixel_frames(void)
+{
+    init_case(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_BOOT);
+    current = &worker;
+    led_pin_set(SYS_LED_COLOR_DEFAULT, 5000, 8000);
+    CHECK(pwm_calls == 1 && wire_grb == 0x336619);
+    check_pixel_idle();
+    for (int fault = NO_SEQEND; fault <= NO_STOPPED; fault++) {
+        missing_event = fault;
+        CHECK(led_pixel_pwm_set_rgb(0, 0, 0) == -ETIMEDOUT);
+        CHECK(last_frame_black);
+        check_pixel_idle();
+        missing_event = PWM_OK;
+        CHECK(led_pixel_pwm_set_rgb(0x81, 0x52, 0x0b) == 0);
+        CHECK(wire_grb == 0x52810b);
+        check_pixel_idle();
+    }
+    current = NULL;
+}
+
+static void test_pixel_shutdown(bool supersede)
+{
+    init_case(SYS_LED_PATTERN_OFF_FORCE, SYS_LED_PRIORITY_BOOT);
+    CHECK(run_thread(&caller) == EV_MSLEEP);
+    pause_at_stop = true;
+    CHECK(run_thread(&worker) == EV_PWM_STOP);
+    CHECK(last_frame_black && led_off_generation == 0);
+    expire_sleep(&caller);
+    CHECK(run_thread(&caller) == EV_MSLEEP);
+    if (supersede) {
+        uint32_t obsolete = led_generation;
+        isr = true;
+        set_led(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_BOOT);
+        set_led(SYS_LED_PATTERN_OFF_FORCE, SYS_LED_PRIORITY_BOOT);
+        isr = false;
+        CHECK(led_generation != obsolete);
+        CHECK(run_thread(&worker) == EV_PWM_STOP);
+        CHECK(black_frames == 2 && led_off_generation == 0);
+    }
+    pause_at_stop = false;
+    run_worker_to_wait();
+    check_pixel_idle();
+    CHECK(last_frame_black && led_off_generation == led_generation);
+    expire_sleep(&caller);
+    CHECK(run_thread(&caller) == EV_DONE && logged_errors == (unsigned)supersede);
+}
+#endif
+
+#if CONFIG_LED_STRIP
 static void test_old_suspended_owner_interleaving(bool at_reset, int caller_priority)
 {
     /* Forced schedules: a higher-priority caller can preempt at the lock;
@@ -536,10 +612,15 @@ int main(void)
     test_wake_sleeping_worker();
     test_thread_force_off();
     test_isr_force_off();
-    test_failed_black_is_not_acknowledged();
+    test_failed_black_is_not_acknowledged(false);
     test_superseded_force_off();
     test_bounded_force_off();
-#if LED_STRIP_EXISTS
+#if LED_PIXEL_PWM
+    test_failed_black_is_not_acknowledged(true);
+    test_pixel_frames();
+    test_pixel_shutdown(false);
+    test_pixel_shutdown(true);
+#elif CONFIG_LED_STRIP
     test_old_suspended_owner_interleaving(false, ESB_THREAD_PRIORITY);
     test_old_suspended_owner_interleaving(false, 0);
     test_old_suspended_owner_interleaving(true, ESB_THREAD_PRIORITY);

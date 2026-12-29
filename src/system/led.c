@@ -8,6 +8,7 @@
 #include <zephyr/pm/device.h>
 
 #include "led.h"
+#include "led_pixel_nrf_pwm.h"
 
 LOG_MODULE_REGISTER(led, LOG_LEVEL_INF);
 
@@ -24,19 +25,26 @@ K_THREAD_DEFINE(led_thread_id, LED_THREAD_STACK_SIZE, led_thread, NULL, NULL, NU
 #define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
 
 #if CONFIG_LED_STRIP
-#define LED_STRIP_EXISTS 1
 #include <zephyr/drivers/led_strip.h>
 #define STRIP_NODE DT_ALIAS(led_strip)
 static const struct device *const strip = DEVICE_DT_GET(STRIP_NODE);
+#endif
+
+#if CONFIG_LED_STRIP || LED_PIXEL_PWM
+#define LED_STRIP_EXISTS 1
 
 static int led_strip_set_rgb(uint8_t red, uint8_t green, uint8_t blue)
 {
+#if LED_PIXEL_PWM
+	int err = led_pixel_pwm_set_rgb(red, green, blue);
+#else
 	struct led_rgb pixel = {
 		.r = red,
 		.g = green,
 		.b = blue,
 	};
 	int err = led_strip_update_rgb(strip, &pixel, 1);
+#endif
 
 	if (err) {
 		LOG_ERR("Failed to update LED strip: %d", err);
@@ -112,12 +120,15 @@ static int led_pattern_state;
 static int led_pin_init(void)
 {
 	LOG_DBG("led_pin_init");
-#if LED_STRIP_EXISTS
+#if LED_PIXEL_PWM
+	led_pixel_pwm_init();
+#elif CONFIG_LED_STRIP
 	if (!device_is_ready(strip)) {
 		LOG_ERR("LED strip device %s is not ready", strip->name);
 		return -ENODEV;
 	}
-
+#endif
+#if LED_STRIP_EXISTS
 	led_strip_set_rgb(0, 0, 0);
 #endif
 	#if LED_EXISTS
@@ -370,9 +381,12 @@ static void led_thread(void)
 					led_off_generation = generation;
 				}
 				k_spin_unlock(&led_state_lock, key);
-			} else {
+			}
+#if !LED_PIXEL_PWM
+			else {
 				led_pin_init();
 			}
+#endif
 		}
 
 		int wait_ms = -1;
