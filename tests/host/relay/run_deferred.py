@@ -1,18 +1,33 @@
 """Exercise the production deferred queues, including overload ordering."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 from pathlib import Path
 import os, subprocess, tempfile, sys, shlex
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parent / 'harness'))
-from c_extract import extract_block
-source = select_relay((here.parents[2] / 'src/connection/esb.c').read_text())
-wake = next(line for line in source.splitlines() if line.startswith('static K_SEM_DEFINE(relay_learning_wake,'))
-code = wake + '\n' + source[source.index('static bool esb_forward_tracker_packet('):
-                             source.index('struct composite_result {')]
+from c_extract import esb_sources, extract_declaration, extract_function, extract_struct
+
+esb = esb_sources(here.parents[2], relay=True)
+code = '\n'.join((
+    extract_declaration(esb, 'relay_learning_wake'),
+    extract_function(esb, 'esb_forward_tracker_packet'),
+    extract_struct(esb, 'relay_learning_observation'),
+    extract_struct(esb, 'relay_learning_record'),
+    '_Static_assert(sizeof(struct relay_learning_record) == 52, "compact relay learning record");',
+    extract_declaration(esb, 'relay_learning_queue'),
+    extract_declaration(esb, 'relay_learning_overflow'),
+    extract_function(esb, 'relay_learning_apply'),
+    extract_function(esb, 'relay_learning_submit'),
+    extract_function(esb, 'relay_defer_capture'),
+    extract_function(esb, 'relay_defer_report'),
+    extract_function(esb, 'relay_learning_thread'),
+    extract_declaration(esb, 'relay_learning_thread_id'),
+    extract_struct(esb, 'relay_hid_record'),
+    extract_declaration(esb, 'relay_hid_queue'),
+    extract_declaration(esb, 'relay_hid_overflow'),
+    extract_function(esb, 'relay_hid_packet'),
+    extract_function(esb, 'relay_hid_step'),
+    extract_function(esb, 'relay_hid_thread'),
+    extract_declaration(esb, 'relay_hid_thread_id'),
+))
 prefix = r'''
 #include <assert.h>
 #include <setjmp.h>
@@ -112,7 +127,7 @@ bool hid_try_write_status_continuation(uint8_t data[16])
  return hid_try_write_packet_n(data, 50);
 }
 '''
-prefix = prefix.replace('/* PACKET STATS */', extract_block(source, r'^struct packet_stats \{', True))
+prefix = prefix.replace('/* PACKET STATS */', extract_struct(esb, 'packet_stats'))
 cases = r'''
 static void run_until_blocked(void (*worker)(void)) {
  if (!setjmp(worker_blocked)) worker();

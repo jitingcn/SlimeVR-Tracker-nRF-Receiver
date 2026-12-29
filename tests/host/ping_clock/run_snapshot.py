@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 """Exercise receiver diagnostic timestamp snapshots under modeled RADIO preemption."""
 
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 import os
 from pathlib import Path
 import re
@@ -17,37 +12,35 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / 'harness'))
-from c_extract import extract_block
+from c_extract import (esb_sources, extract_block, extract_declaration, extract_define,
+                       extract_function, extract_struct)
 from relay_support import relay_section, relay_query_helpers, staging_helpers
 
-source = select_relay((ROOT / 'src/connection/esb.c').read_text())
+source = esb_sources(ROOT, relay=True)
 header = (ROOT / 'src/connection/esb.h').read_text()
 auto_source = (ROOT / 'src/connection/auto_channel.c').read_text()
-constants = '\n'.join(re.findall(
-    r'^#define (?:RX_PHASE_MIN_TICKS|RX_PHASE_BUCKETS|RX_RSSI_MAX_DBM|RX_RSSI_BUCKETS|TDMA_SYNC_EXTRAP_MAX_TICKS|PING_CLEAN_REACQUIRE_STREAK)\b[^\n]*',
-    source, re.M))
+constants = '\n'.join(extract_define(source, name) for name in (
+    'RX_PHASE_MIN_TICKS', 'RX_PHASE_BUCKETS', 'RX_RSSI_MAX_DBM', 'RX_RSSI_BUCKETS',
+    'TDMA_SYNC_EXTRAP_MAX_TICKS', 'PING_CLEAN_REACQUIRE_STREAK'))
 protocol = '\n'.join(re.findall(
     r'^#define ESB_(?:PING|PONG|CHANNEL|COMPOSITE|OTA|RAW)_\w+\s+[^\n]+', header, re.M))
-lock_declarations = re.findall(r'^static struct k_spinlock tdma_timestamp_lock;', source, re.M)
-if len(lock_declarations) != 1:
-    raise ValueError(f'Expected one timestamp lock declaration, got {len(lock_declarations)}')
 shape = '\n'.join((
     constants,
-    extract_block(source, r'^struct packet_stats\s*\{', semicolon=True),
-    extract_block(source, r'^struct tracker_slot\s*\{', semicolon=True),
-    'static struct tracker_slot tracker_slots[MAX_TRACKERS];',
-    '\n'.join(re.findall(r'^static uint32_t tdma_active_mask;', source, re.M)),
+    extract_struct(source, 'packet_stats'),
+    extract_struct(source, 'tracker_slot'),
+    extract_declaration(source, 'tracker_slots'),
+    extract_declaration(source, 'tdma_active_mask'),
     '#if defined(CONFIG_TDMA_DIAGNOSTICS)',
-    extract_block(source, r'^struct tdma_stats\s*\{', semicolon=True),
-    extract_block(source, r'^struct tracker_diag\s*\{', semicolon=True),
-    'static struct tracker_diag tracker_diags[MAX_TRACKERS];',
-    lock_declarations[0],
+    extract_struct(source, 'tdma_stats'),
+    extract_struct(source, 'tracker_diag'),
+    extract_declaration(source, 'tracker_diags'),
+    extract_declaration(source, 'tdma_timestamp_lock'),
     '#endif',
 ))
 
 
 def instrument(name, fields):
-    body = extract_block(source, rf'^static void {name}\s*\([^;{{}}]*\)\s*\{{')
+    body = extract_function(source, name)
     for field, checked in fields:
         expression = f'tracker_diags[tracker_id].{field}'
         body, count = re.subn(re.escape(expression) + r'\b',
@@ -61,11 +54,19 @@ clock = instrument('account_ping_clock', (
     ('g_ping_isr_rx_ticks_valid', 'checked_ping_valid'),
     ('g_ping_isr_rx_ticks', 'checked_ping_ticks'),
 ))
-slot = instrument('tdma_check_slot', ())
-wake = next(line for line in source.splitlines() if line.startswith('static K_SEM_DEFINE(relay_learning_wake,'))
-deferred = source[source.index('struct tdma_diag_sample {'):source.index('static void tdma_check_slot(')]
-ack = extract_block(source, r'^static void esb_ack_handler_cb\s*\([^;{}]*\)\s*\{')
-ack = ack.split('\t/* Other packet types:', 1)[0] + '\n}\n'
+slot = extract_function(source, 'tdma_check_slot')
+wake = extract_declaration(source, 'relay_learning_wake')
+deferred = '\n'.join((
+    extract_struct(source, 'tdma_diag_sample'),
+    extract_define(source, 'TDMA_DIAG_QUEUE_SIZE'),
+    extract_declaration(source, 'tdma_diag_queue'),
+    extract_declaration(source, 'tdma_diag_head'),
+    extract_function(source, 'tdma_process_slot'),
+    extract_function(source, 'tdma_deferred_process'),
+))
+ack, _ = extract_function(source, 'esb_ack_handler_cb').split(
+    'if (data_length >= 2 && pdu_data[0] == ESB_OTA_STATUS_TYPE)')
+ack += '\n}\n'
 for index, field, target, point in (
         ('tid', 'g_last_isr_rx_ticks', 'SLOT_TIMESTAMP', 'TICKS_WRITE'),
         ('tid', 'g_last_isr_rx_valid', 'SLOT_TIMESTAMP', 'VALID_WRITE'),
@@ -77,7 +78,7 @@ for index, field, target, point in (
     if count != 1:
         raise ValueError(f'esb_ack_handler_cb: expected one store of {field}, got {count}')
 ack = ack.replace('k_uptime_ticks()', 'snapshot_uptime_ticks()')
-early = '\n'.join(extract_block(source, rf'^static (?:int|bool) {name}\s*\([^;{{}}]*\)\s*\{{')
+early = '\n'.join(extract_function(source, name)
                   for name in ('composite_body_length', 'relay_early_receipt_valid'))
 ack = early + '\n' + ack
 

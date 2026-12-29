@@ -3,22 +3,20 @@
 
 Use --source-root to run the same fixture against another receiver source tree.
 """
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-from cdc_workspace import cdc_workspace
-
 import argparse
-import importlib.util
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'harness'))
+import c_extract as extract
+from cdc_workspace import cdc_workspace
+from relay_config import select_relay
 parser = argparse.ArgumentParser()
 timeout_cases = ('timeout-rx', 'timeout-batch-rx', 'timeout-same-single', 'timeout-same-batch',
                  'timeout-replace', 'timeout-after-commit', 'timeout-forget')
@@ -32,22 +30,9 @@ parser.add_argument('--case', choices=(
 args = parser.parse_args()
 src = args.source_root.resolve() / 'src'
 
-spec = importlib.util.spec_from_file_location('c_extract', HERE.parent / 'harness/c_extract.py')
-extract = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(extract)
-
 
 def function(source, name):
-    return extract.extract_block(
-        source, r'^[\w \t*]+\b' + re.escape(name) + r'\s*\([^;{}]*\)\s*\{') + '\n'
-
-
-def declaration(source, name):
-    pattern = rf'^static[ \t]+(?:volatile[ \t]+)?(?:struct[ \t]+\w+|\w+)[ \t]+{re.escape(name)}\b[^;]*;'
-    found = list(re.finditer(pattern, source, re.M))
-    if len(found) != 1:
-        raise ValueError(f'Expected one production declaration: {name}')
-    return found[0].group()
+    return extract.extract_function(source, name) + '\n'
 
 
 usb = (src / 'usb.c').read_text()
@@ -56,7 +41,7 @@ collect = (src / 'data_collect.c').read_text()
 collect_hid = (src / 'data_collect_hid.c').read_text()
 command = (src / 'rcv_cmd.c').read_text()
 hid = (src / 'hid.c').read_text()
-esb = select_relay((src / 'connection/esb.c').read_text())
+esb = extract.esb_sources(args.source_root, relay=True)
 esb_header = (src / 'connection/esb.h').read_text()
 
 flags = '\n'.join(re.findall(r'^#define ESB_(?:PONG_FLAG|RAW_)\w+[^\n]*', esb_header, re.M))
@@ -74,18 +59,18 @@ console_dispatch = ' else '.join(extract.extract_block(
 console_tokens = '\n'.join(
     re.search(rf'^[ \t]*const char command_{name}\[\] = .*;$', console_thread, re.M)[0]
     for name in console_commands)
-raw_start = esb.index('/* Raw data collection packets (types 0x10-0x13)')
-raw_end = esb.index('LOG_ERR("Wrong packet length:', raw_start)
-raw_dispatch = esb[raw_start:raw_end]
+raw_dispatch = extract.extract_block(
+    extract.extract_function(esb, 'event_handler'),
+    r'\bif\s*\(pkt_type == ESB_RAW_IMU_TYPE\b[^;{}]*\bESB_RAW_MAG_TYPE\b[^;{}]*\)\s*\{')
 if re.search(r'\btracker_slots\s*\[', extract._code_mask(raw_dispatch)):
     raw_state = '\n'.join(
-        extract.extract_block(esb, rf'^struct {name}\s*\{{', semicolon=True)
+        extract.extract_struct(esb, name)
         for name in ('packet_stats', 'tracker_slot')
     )
-    raw_state += '\n' + declaration(esb, 'tracker_slots')
+    raw_state += '\n' + extract.extract_declaration(esb, 'tracker_slots')
     raw_state += '\n#define FIXTURE_TRACKER_SLOTS\n'
 else:
-    raw_state = '\n'.join(declaration(esb, name) for name in
+    raw_state = '\n'.join(extract.extract_declaration(esb, name) for name in
                           ('last_raw_seq', 'last_raw_valid', 'tracker_remote_command'))
 
 production = '#if defined(TEST_RAW_HID)\n'

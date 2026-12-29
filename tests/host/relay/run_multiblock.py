@@ -1,14 +1,11 @@
 """Exercise actual bounded drop injection and legacy finally restoration."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 import os, shlex, subprocess, sys, tempfile
 from pathlib import Path
 here=Path(__file__).resolve().parent
-from c_extract import extract_block
-src=select_relay((here.parents[2]/'src/connection/esb.c').read_text())
+sys.path.insert(0, str(here.parent / 'harness'))
+from c_extract import esb_sources, extract_function
+
+esb = esb_sources(here.parents[2], relay=True)
 code='''
 #include <assert.h>
 #include <stdbool.h>
@@ -26,7 +23,7 @@ static void irq_unlock(unsigned k){(void)k;}
 static int64_t k_uptime_get(void){return now;}
 '''
 for name in ('relay_multi_blocked','relay_block_would_drop','relay_block_drop','esb_relay_block','esb_relay_block_mask'):
- code+='\n'+extract_block(src,rf'^(?:static )?(?:bool|void) {name}\([^;{{]*\)\s*\{{')
+ code+='\n'+extract_function(esb, name)
 code+='''
 int main(void){
  assert(!esb_relay_block_mask(15,1));

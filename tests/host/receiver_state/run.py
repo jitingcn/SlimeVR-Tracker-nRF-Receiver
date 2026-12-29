@@ -5,10 +5,6 @@ Store and peripheral leaves are modeled; tuple tests inject a possible interrupt
 after each production shared-field store, without changing the store or order.
 --source-root or --esb-source selects function bodies; declarations use the live contract.
 """
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
 
 import argparse
 import os
@@ -22,7 +18,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / 'harness'))
-from c_extract import extract_block
+from c_extract import (esb_sources, extract_declaration, extract_define, extract_from_files,
+                       extract_function, extract_struct)
 from relay_support import relay_declarations
 
 parser = argparse.ArgumentParser()
@@ -31,8 +28,9 @@ parser.add_argument('--esb-source', type=Path)
 parser.add_argument('--case', action='append', choices=['slots', 'shadow', 'tuples', 'pairing'])
 args = parser.parse_args()
 cases = args.case or ['slots', 'shadow', 'tuples', 'pairing']
-source = select_relay((args.esb_source or args.source_root / 'src/connection/esb.c').read_text())
-live = select_relay((ROOT / 'src/connection/esb.c').read_text())
+live = esb_sources(ROOT, relay=True)
+comparison = args.esb_source or args.source_root
+source = live if comparison == ROOT else esb_sources(comparison, relay=True)
 
 # Explicit inventory is independent of the reset implementation: removing a
 # production reset store must leave a seeded field nonzero and fail the test.
@@ -66,61 +64,46 @@ pairing_state = '''pairing_start_time pairing_target_count pairing_initial_count
 pairing_target_reached_time pairing_new_devices_blocked'''.split()
 
 
-def declaration(name):
-    pattern = rf'^static[ \t]+(?:volatile[ \t]+)?(?:struct[ \t]+\w+|\w+)[ \t]+{name}\b[^;]*;'
-    found = list(re.finditer(pattern, live, re.M))
-    if len(found) != 1:
-        raise ValueError(f'Expected one production declaration: {name}')
-    return found[0].group()
-
-
-def function(name):
-    return extract_block(source, rf'^(?:static\s+)?(?:inline\s+)?(?:void|bool|int|uint16_t|uint32_t)\s+{name}\([^;{{]*\)\s*\{{')
-
-
-constants = '\n'.join(re.findall(
-    r'^#define (?:PAIRING_(?:TIMEOUT_SECONDS|EXIT_DELAY_MS)|PING_TIMEOUT_MS|REMOTE_COMMAND_ACTIVE_SCAN_MS|ESB_REMOTE_CMD_RETAIN_BIT|TDMA_SHADOW_\w+|TDMA_MEMBERSHIP_COHORT_MS|RX_PHASE_BUCKETS|RX_RSSI_BUCKETS)\b[^\n]*', live, re.M))
+constants = '\n'.join(extract_define(live, name) for name in (
+    'PAIRING_TIMEOUT_SECONDS', 'PAIRING_EXIT_DELAY_MS', 'PING_TIMEOUT_MS',
+    'REMOTE_COMMAND_ACTIVE_SCAN_MS', 'ESB_REMOTE_CMD_RETAIN_BIT', 'TDMA_SHADOW_FRESH_MS',
+    'TDMA_SHADOW_LEAVE_GRACE_MS', 'TDMA_MEMBERSHIP_COHORT_MS', 'RX_PHASE_BUCKETS', 'RX_RSSI_BUCKETS',
+))
 protocol = (ROOT / 'src/connection/esb.h').read_text()
-constants += '\n' + '\n'.join(re.findall(
-    r'^#define ESB_(?:PONG_FLAG_\w+|PING_FLAG_WOM_(?:RESULT|ERROR)|WOM_\w+|METADATA_MASK_VALID|REMOTE_CMD_TOKEN_MAX)\b[^\n]*',
-    protocol, re.M))
-declarations = constants + '\n' + '\n'.join(
-    extract_block(live, rf'^{kind} {name}\s*\{{', semicolon=True)
-    for kind, name in [('struct', 'packet_stats'), ('struct', 'tracker_slot'),
-                       ('enum', 'tdma_shadow_evidence')])
-declarations += '\n' + '\n'.join(declaration(name) for name in
+protocol_names = re.findall(
+    r'^#define (ESB_(?:PONG_FLAG_\w+|PING_FLAG_WOM_(?:RESULT|ERROR)|WOM_\w+|METADATA_MASK_VALID|REMOTE_CMD_TOKEN_MAX))\b',
+    protocol, re.M)
+constants += '\n' + '\n'.join(extract_define(protocol, name) for name in protocol_names)
+declarations = '\n'.join((constants, extract_struct(live, 'packet_stats'), extract_struct(live, 'tracker_slot'),
+                          extract_from_files(live, r'^enum tdma_shadow_evidence\s*\{', semicolon=True)))
+declarations += '\n' + '\n'.join(extract_declaration(live, name) for name in
     ['tracker_slots'] + atomic_arrays + slot_masks + scalars + pairing_state)
 declarations += '\n#if defined(CONFIG_TDMA_DIAGNOSTICS)\n'
-declarations += extract_block(live, r'^struct tdma_stats\s*\{', semicolon=True)
-declarations += '\n' + extract_block(live, r'^struct tracker_diag\s*\{', semicolon=True)
-declarations += '\n' + '\n'.join(declaration(name) for name in
+declarations += extract_struct(live, 'tdma_stats')
+declarations += '\n' + extract_struct(live, 'tracker_diag')
+declarations += '\n' + '\n'.join(extract_declaration(live, name) for name in
     ['tracker_diags', 'tdma_last_loss_step_ms', 'tdma_loss_last_permille'])
 declarations += '\n#endif\n'
 if 'pairing' in cases:
-    declarations += '\n' + extract_block(live, r'^struct pairing_event\s*\{', semicolon=True)
+    declarations += '\n' + extract_struct(live, 'pairing_event')
 
 names = ['esb_auto_loss_invalidate',
          'tdma_shadow_observe', 'tdma_shadow_forget_tracker', 'tdma_shadow_merge_locked', 'tdma_shadow_update']
-if re.search(r'^static uint16_t esb_remote_cmd_publish_token\(', source, re.M):
-    names.append('esb_remote_cmd_publish_token')
-if re.search(r'^static bool esb_remote_target_paired\(', source, re.M):
-    names.append('esb_remote_target_paired')
-if re.search(r'^static void esb_publish_sens_set_locked\(', source, re.M):
-    names.append('esb_publish_sens_set_locked')
-for tx_name in ('esb_send_remote_command_sens_tx', 'esb_send_remote_command_sens_auto_tx',
-                'esb_send_remote_command_sens_auto_all_tx'):
-    if re.search(rf'^(?:void|bool|uint32_t)\s+{tx_name}\(', source, re.M):
-        names.append(tx_name)
+optional = ['esb_remote_cmd_publish_token', 'esb_remote_target_paired', 'esb_publish_sens_set_locked',
+            'esb_send_remote_command_sens_tx', 'esb_send_remote_command_sens_auto_tx',
+            'esb_send_remote_command_sens_auto_all_tx']
+names += optional
 names += ['esb_send_remote_command_sens', 'esb_send_remote_command_sens_auto',
           'esb_send_remote_command_sens_auto_all']
-if re.search(r'^void esb_publish_remote_command_locked\(', source, re.M):
-    names.append('esb_publish_remote_command_locked')
-if re.search(r'^(?:void|bool) esb_send_remote_command_arg_tx\(', source, re.M):
-    names.append('esb_send_remote_command_arg_tx')
-names.append('esb_send_remote_command_arg')
+optional_arg = ['esb_publish_remote_command_locked', 'esb_send_remote_command_arg_tx']
+names += optional_arg
+optional += optional_arg
+names += ['esb_send_remote_command_arg', 'tracker_slot_reset']
 if 'slots' in cases or 'pairing' in cases:
-    names += ['tracker_slot_reset', 'tracker_add_pair_locked', 'esb_add_pair',
+    names += ['tracker_add_pair_locked', 'esb_add_pair',
               'reset_pairing_locked', 'stop_pairing_locked', 'esb_clear']
+else:
+    optional.append('tracker_slot_reset')
 if 'slots' in cases:
     names += ['esb_pop_pair',
               'tdma_loss_reset_windows', 'tdma_sync_stats_reset', 'esb_rx_discontinuity',
@@ -129,13 +112,17 @@ if 'slots' in cases:
               'esb_get_remote_wom_result', 'esb_request_metadata']
 if 'pairing' in cases:
     # Older comparison sources may not have the warning helper.
-    if re.search(r'^static void warn_pairing_storage_full\(', source, re.M):
-        names.append('warn_pairing_storage_full')
+    names.append('warn_pairing_storage_full')
+    optional.append('warn_pairing_storage_full')
     names += ['esb_parse_pair', 'esb_start_pairing_with_count', 'esb_start_pairing',
               'process_pairing_queue', 'esb_finish_pair']
 functions = []
 for name in names:
-    body = function(name)
+    body = extract_function(source, name, optional=name in optional)
+    if name == 'tracker_slot_reset' and 'relay_coord_forget' in body:
+        declarations += '\n' + relay_declarations(source)
+    if not body or (name == 'tracker_slot_reset' and name in optional):
+        continue
     if name.startswith('esb_send_remote_command_') or name in ('esb_publish_remote_command_locked', 'esb_publish_sens_set_locked'):
         body = re.sub(
             r'(^[ \t]*tracker_slots\[[^\]\n]+\]\.(?:pending_sens_data(?:\[[^\]]+\])?|pending_sens_auto_axis|pending_sens_auto_revolutions|pending_cmd_arg|remote_cmd_token|tracker_remote_command)\s*=[^\n;]*;)',
@@ -149,7 +136,7 @@ for name in reversed(('relay_layout_stageable', 'relay_roster_eligible',
                       'tdma_admissible_mask', 'tdma_staged_pong_mask', 'tdma_defer_wom_locked',
                       'tdma_revoke_pairings')):
     if any(re.search(rf'\b{name}\s*\(', body) for body in functions):
-        functions.insert(0, function(name))
+        functions.insert(0, extract_function(source, name))
 
 stat_slot_fields = {'stats', 'ping_counter_initialized', 'last_ping_counter',
                     'last_pong_queued_counter', 'tdma_prev_recv', 'tdma_prev_gaps',
@@ -202,8 +189,6 @@ for name, lines in checks.items():
     value = 0 if name == 'check_slot' else 1
     generated += [f'assert(rssi[id] == {value});', '}']
 fixture = (HERE / 'fixture.c').read_text()
-if 'relay_coord_forget' in source:
-    declarations += '\n' + relay_declarations(source)
 fixture = fixture.replace('/* PRODUCTION_DECLARATIONS */', declarations)
 fixture = fixture.replace('/* PRODUCTION_FUNCTIONS */', '\n'.join(functions))
 fixture = fixture.replace('/* GENERATED_SLOT_CHECKS */', '\n'.join(generated))

@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 import argparse
 import os
 from pathlib import Path
@@ -25,21 +20,20 @@ source_path = source_root / 'src/esb_ota.c'
 fixture = Path(__file__).with_name('fixture.c')
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
-from c_extract import extract_block
+from c_extract import esb_sources, extract_from_files, extract_function
 
-radio_source = select_relay((source_root / 'src/connection/esb.c').read_text())
-begin_name = ('esb_radio_tracker_ota_begin' if 'int esb_radio_tracker_ota_begin(' in radio_source
-              else 'esb_radio_operation_begin')
-radio_functions = '\n\n'.join(
-    extract_block(radio_source, r'^[\w \t*]+\b' + re.escape(name) +
-                  r'\s*\([^;{}]*\)\s*\{')
-    for name in ('radio_operation_begin', begin_name,
-                 'esb_radio_operation_end')
-)
-radio_functions = radio_functions.replace(f'int {begin_name}(', 'int esb_radio_tracker_ota_begin(')
-radio_startup = extract_block(radio_source, r"^enum esb_radio_startup \{", semicolon=True)
-radio_functions = (radio_startup + "\nstatic atomic_t radio_startup_state = ESB_RADIO_READY;\n\n"
-                   + radio_functions)
+radio = esb_sources(source_root, relay=True)
+tracker_begin = extract_function(radio, 'esb_radio_tracker_ota_begin', optional=True)
+if not tracker_begin:
+    tracker_begin = extract_function(radio, 'esb_radio_operation_begin').replace(
+        'esb_radio_operation_begin', 'esb_radio_tracker_ota_begin')
+radio_functions = '\n\n'.join([
+    extract_from_files(radio, r'^enum esb_radio_startup\s*\{', semicolon=True),
+    'static atomic_t radio_startup_state = ESB_RADIO_READY;',
+    extract_function(radio, 'radio_operation_begin'),
+    tracker_begin,
+    extract_function(radio, 'esb_radio_operation_end'),
+])
 
 # The second build inserts scheduling points after scalar command stores.
 # The first build includes the original source directly without instrumentation.
@@ -61,13 +55,13 @@ with tempfile.TemporaryDirectory(prefix='receiver-ota-relay-') as directory:
     radio_path.write_text(radio_functions)
     if not args.expect_unsafe:
         receiver = (source_root / 'src/receiver_ota.c').read_text()
-        info = extract_block(receiver, r'^static void rcv_ota_send_fw_info\(void\)\s*\{')
+        info = extract_function(receiver, 'rcv_ota_send_fw_info')
         # Model the absolute linker symbol on hosts with 64-bit pointers.
         info = info.replace('extern char _flash_used[];', 'const uint32_t _flash_used = 0x12345;')
         (root / 'receiver_info.inc').write_text(info)
         cdc = (source_root / 'src/data_collect.c').read_text()
         (root / 'cdc_owner.inc').write_text('\n\n'.join(
-            extract_block(cdc, rf'^(?:bool|void) data_collect_ota_{name}\([^)]*\)\s*\{{')
+            extract_function(cdc, f'data_collect_ota_{name}')
             for name in ('claim', 'release')
         ))
     for name in ('esb.h', 'zephyr/kernel.h', 'zephyr/sys/byteorder.h',

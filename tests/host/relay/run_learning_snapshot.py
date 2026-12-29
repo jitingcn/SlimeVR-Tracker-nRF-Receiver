@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
 """Exercise expiry and publication against concurrent reports and roster changes."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-from c_extract import extract_block
-from relay_support import _function
-
 from pathlib import Path
-import os, re, shlex, subprocess, tempfile
+import os, shlex, subprocess, sys, tempfile
 root=Path(__file__).resolve().parents[3]
-src=select_relay((root/'src/connection/esb.c').read_text())
-learning=_function(src, 'relay_learn_update')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
+from c_extract import esb_sources, extract_block, extract_define, extract_function
+
+esb = esb_sources(root, relay=True)
+learning = extract_function(esb, 'relay_learn_update')
 code=r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -114,20 +110,17 @@ print('Learning locks only for expiry candidates, preserves refreshed evidence, 
 
 # A proof update may invalidate both selected helpers between one-second TPS
 # reports. The actual monitor block must refresh choices in that same pass.
-monitor=_function(src, 'esb_stats_monitor')
+monitor = extract_function(esb, 'esb_stats_monitor')
 tps_loop=extract_block(monitor, r'^[ \t]*for\s*\([^{}]*\)\s*\{(?=\s*packet_stats_monitor\s*\()')
 monitor=monitor[monitor.index('{')+1:monitor.index(tps_loop)]
-policy=_function(src, 'relay_auto_policy_update')
+policy = extract_function(esb, 'relay_auto_policy_update')
 protocol=(root/'src/connection/relay_protocol.h').read_text()
-constants='\n'.join(
-    re.search(r'^#define '+name+r'\b[^\n]*', text, re.M).group()
-    for name, text in (
-        ('TDMA_SHADOW_LEAVE_GRACE_MS', src),
-        ('TDMA_RECONFIG_MIN_MS', src),
-        ('TPS_MONITOR_INTERVAL_MS', src),
-        ('RELAY_LAYOUT_ACTIVATION_MS', protocol),
-    )
-)
+constants = '\n'.join((
+    extract_define(esb, 'TDMA_SHADOW_LEAVE_GRACE_MS'),
+    extract_define(esb, 'TDMA_RECONFIG_MIN_MS'),
+    extract_define(esb, 'TPS_MONITOR_INTERVAL_MS'),
+    extract_define(protocol, 'RELAY_LAYOUT_ACTIVATION_MS'),
+))
 cadence=r'''
 #include <assert.h>
 #include <stdbool.h>

@@ -1,20 +1,14 @@
 #!/usr/bin/env python3
 """Exercise packet rollover and clock sampling under the monitor's IRQ lock."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
 
 import argparse, os, pathlib, shlex, subprocess, sys, tempfile
 here=pathlib.Path(__file__).resolve().parent
 sys.path.insert(0,str(here.parent/'harness'))
-from c_extract import extract_block
+from c_extract import esb_sources, extract_function
 parser=argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--source',type=pathlib.Path,default=here.parents[2]/'src/connection/esb.c')
-source=select_relay(parser.parse_args().source.read_text())
-def function(name):
- return extract_block(source,rf'^static void {name}\([^;{{]*\)\s*\{{')
-implementation='\n'.join(function(name) for name in (
+parser.add_argument('--source', type=pathlib.Path, default=here.parents[2])
+source=esb_sources(parser.parse_args().source, relay=True)
+implementation='\n'.join(extract_function(source, name) for name in (
  'packet_stats_refresh', 'packet_stats_count', 'packet_stats_monitor',
 ))
 fixture=r'''

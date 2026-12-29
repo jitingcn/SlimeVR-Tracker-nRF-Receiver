@@ -10,7 +10,11 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
+from c_extract import esb_sources, extract_from_files, extract_function
 
 CASES = [
     'begin_timeout', 'abort_timeout', 'verify_timeout', 'complete',
@@ -38,10 +42,6 @@ def without_includes(source):
     return re.sub(r'^#include[^\n]*\n', '', source, flags=re.M)
 
 
-def function(source, name):
-    return re.search(rf'^[^\n]*\b{name}\([^\n]*\)\n\{{\n.*?^\}}', source, re.M | re.S)[0]
-
-
 def with_nvmc_model(source):
     # Relocate absolute flash pointers. Replace only the NVMC erase/program
     # stores; the production loops, order, CRC and reset logic still execute.
@@ -64,17 +64,18 @@ copy_header = without_includes((src / 'receiver_ota_copy.h').read_text())
 bl_header = without_includes((src / 'receiver_ota_bl.h').read_text())
 bl_source = '#define RCV_OTA_BL_HOST_TEST 1\n' + without_includes((src / 'receiver_ota_bl.c').read_text())
 workspace_header = without_includes((src / 'ota_workspace.h').read_text())
-radio = (src / 'connection' / 'esb.c').read_text()
+radio = esb_sources(args.source_root)
 radio_admission = '\n'.join([
-    re.search(r'^enum esb_radio_startup \{[^}]*\};', radio, re.M)[0],
+    extract_from_files(radio, r'^enum esb_radio_startup\s*\{', semicolon=True),
     'static atomic_t radio_startup_state = ESB_RADIO_READY;',
-    *(function(radio, name) for name in ('radio_operation_begin', 'esb_radio_tracker_ota_begin',
-                                        'esb_radio_self_ota_begin', 'esb_radio_operation_end')),
+    *(extract_function(radio, name) for name in (
+        'radio_operation_begin', 'esb_radio_tracker_ota_begin',
+        'esb_radio_self_ota_begin', 'esb_radio_operation_end')),
 ])
 receiver = without_includes((src / 'receiver_ota.c').read_text())
 receiver = receiver.replace('memset(&rcv_ota, 0, sizeof(rcv_ota));',
                             'memset(&rcv_ota, 0, sizeof(rcv_ota)); if (reset_hook) reset_hook();')
-receiver = receiver.replace(function(receiver, 'rcv_ota_send_fw_info'),
+receiver = receiver.replace(extract_function(receiver, 'rcv_ota_send_fw_info'),
                             'static void rcv_ota_send_fw_info(void) {}')
 receiver = receiver.replace(
     'static void rcv_ota_send_status(void)\n{',
@@ -129,7 +130,7 @@ def writer_case(case, mcuboot, uf2, nrf52833):
 def ram_probe_source():
     ram_header = without_includes((src / 'receiver_ota_ram.h').read_text())
     engine = without_includes((src / 'receiver_ota_ram.c').read_text())
-    ram_receiver = receiver.replace(function(receiver, 'rcv_ota_find_hid_endpoints'), '''
+    ram_receiver = receiver.replace(extract_function(receiver, 'rcv_ota_find_hid_endpoints'), '''
 static unsigned endpoint_checks;
 static bool rcv_ota_find_hid_endpoints(uint8_t *in, uint8_t *out)
 {
@@ -141,8 +142,8 @@ static bool rcv_ota_find_hid_endpoints(uint8_t *in, uint8_t *out)
     # Keep the flash/protocol code and model only USB transport, timing and the ARM launcher.
     engine = '\n'.join([
         engine[:engine.index('static inline __attribute__((always_inline)) uint32_t cycles')],
-        function(engine, 'wdt_feed'),
-        function(engine, 'engine_reset'),
+        extract_function(engine, 'wdt_feed'),
+        extract_function(engine, 'engine_reset'),
         engine[engine.index('static OTA_RAM_TEXT void nvmc_wait'):engine.index('/* ── USB')],
         '''
 static void send_status(struct engine_ctx *ctx, uint8_t code) { last_status[2] = code; }

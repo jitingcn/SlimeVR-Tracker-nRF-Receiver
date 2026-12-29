@@ -4,11 +4,6 @@
 Time, IRQ locking, HID counters, SDK radio diagnostics and logging are modeled.
 """
 
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 import argparse
 import os
 from pathlib import Path
@@ -21,27 +16,26 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / 'harness'))
-from c_extract import extract_block
+from c_extract import esb_sources, extract_declaration, extract_define, extract_function, extract_struct
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--source', type=Path, default=ROOT / 'src/connection/esb.c')
+parser.add_argument('--source', type=Path, default=ROOT)
 args = parser.parse_args()
-source = select_relay(args.source.read_text())
+source = esb_sources(args.source, relay=True)
 console = (ROOT / 'src/console.c').read_text()
 header = (ROOT / 'src/connection/esb.h').read_text()
 
 
-def unique(pattern, text=source):
+def unique(pattern, text):
     matches = list(re.finditer(pattern, text, re.MULTILINE))
     if len(matches) != 1:
         raise ValueError(f'Expected one source match for {pattern}, got {len(matches)}')
     return matches[0].group(0)
 
 
-health = unique(
-    r'^#if defined\(CONFIG_TDMA_DIAGNOSTICS\)\n'
-    r'static int32_t receiver_phase_percentile\([\s\S]*?'
-    r'^#endif /\* CONFIG_TDMA_DIAGNOSTICS \*/')
+health = '\n'.join(extract_function(source, name) for name in (
+    'receiver_phase_percentile', 'receiver_rssi_percentile', 'esb_print_health_snapshot',
+))
 export = unique(
     r'^#if defined\(CONFIG_TDMA_DIAGNOSTICS\)\n'
     r'void esb_print_health_snapshot\(void\);\n#endif', header)
@@ -49,30 +43,32 @@ command = unique(
     r'^#if defined\(CONFIG_TDMA_DIAGNOSTICS\)\n'
     r'\s*esb_print_health_snapshot\(\);\n#else\n'
     r'\s*printk\("health requires CONFIG_TDMA_DIAGNOSTICS=y\\n"\);\n#endif', console)
-constants = '\n'.join(unique(rf'^#define {name}\s+[^\n]+') for name in (
+constants = '\n'.join(extract_define(source, name) for name in (
     'RX_PHASE_MIN_TICKS', 'RX_PHASE_BUCKETS', 'RX_RSSI_MAX_DBM', 'RX_RSSI_BUCKETS',
     'TDMA_CAP_LEVEL_MAX', 'PING_TIMEOUT_MS'))
-ladder = unique(r'^static const uint16_t tdma_cap_ladder\[\] = [^\n]+;')
-packet_type = extract_block(source, r'^struct packet_stats\s*\{', semicolon=True)
-phase_type = extract_block(source, r'^struct tdma_stats\s*\{', semicolon=True)
-slot_type = extract_block(source, r'^struct tracker_slot\s*\{', semicolon=True)
-diag_type = extract_block(source, r'^struct tracker_diag\s*\{', semicolon=True)
-slot_declaration = unique(r'^static struct tracker_slot tracker_slots\[MAX_TRACKERS\];')
-diag_declaration = unique(r'^static struct tracker_diag tracker_diags\[MAX_TRACKERS\];')
-diag_declarations = '\n'.join(unique(
-    rf'^static[ \t]+(?:volatile[ \t]+)?(?:const[ \t]+)?'
-    rf'(?:[A-Za-z_]\w*[ \t]+)+{name}\b[^;]*;')
-    for name in ('tdma_loss_last_permille', 'tdma_last_loss_step_ms'))
 fixture = (HERE / 'fixture.c').read_text()
 fixture = fixture.replace('/* PRODUCTION TYPES */', '\n'.join((
     f'#include "{ROOT / "src/connection/relay_coord.h"}"',
-    constants, ladder, packet_type, slot_type, slot_declaration,
-    '#if defined(CONFIG_TDMA_DIAGNOSTICS)', phase_type, diag_type,
-    diag_declaration, diag_declarations, '#endif',
+    constants,
+    extract_declaration(source, 'tdma_cap_ladder'),
+    extract_struct(source, 'packet_stats'),
+    extract_struct(source, 'tracker_slot'),
+    extract_declaration(source, 'tracker_slots'),
+    extract_struct(source, 'tdma_stats'),
+    extract_struct(source, 'tracker_diag'),
+    extract_declaration(source, 'tracker_diags'),
+    extract_declaration(source, 'tdma_loss_last_permille'),
+    extract_declaration(source, 'tdma_last_loss_step_ms'),
 )))
 fixture = fixture.replace('/* PRODUCTION HEALTH EXPORT */', export)
-rates = extract_block(source, r'^static void print_tracker_stats\(uint8_t tracker_id\)\s*\{')
-fixture = fixture.replace('/* PRODUCTION HEALTH */', health + '\n#if defined(CONFIG_TDMA_DIAGNOSTICS)\n' + rates + '\n#endif')
+rates = extract_function(source, 'esb_print_tracker_stats', optional=True)
+if rates:
+    fixture = fixture.replace('print_tracker_stats(1);', 'esb_print_tracker_stats(1, &tracker_slots[1].stats);')
+else:
+    rates = extract_function(source, 'print_tracker_stats')
+fixture = fixture.replace('/* PRODUCTION HEALTH */', '\n'.join((
+    '#if defined(CONFIG_TDMA_DIAGNOSTICS)', health, rates, '#endif',
+)))
 fixture = fixture.replace('/* PRODUCTION HEALTH COMMAND */', command)
 
 with tempfile.TemporaryDirectory(prefix='receiver-tdma-health-') as directory:

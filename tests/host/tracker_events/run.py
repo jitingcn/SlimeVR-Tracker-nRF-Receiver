@@ -7,10 +7,6 @@ ignored. Without @ directives packet lines advance the clock 100ms; after the
 first @ directive the input owns the clock until the next directive.
 An exclamation-mark line starts a new subscription and requests fresh snapshots.
 """
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
 
 import argparse
 from collections import defaultdict, deque
@@ -18,7 +14,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import sys
@@ -26,12 +21,8 @@ import tempfile
 import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
-from c_extract import extract_block
+from c_extract import esb_sources, extract_declaration, extract_define, extract_function, extract_struct
 from relay_support import relay_declarations, relay_helpers
-
-def function(text, name):
-    return extract_block(text, r'^[\w \t*]+\b' + re.escape(name) +
-                         r'\s*\([^;{}]*\)\s*\{') + '\n'
 
 CASES = ('golden', 'decoder', 'timeout', 'storage', 'nonce', 'sequence',
          'long-heartbeat', 'subscriptions', 'rest', 'independent', 'pairing',
@@ -185,71 +176,54 @@ def main():
         (path/'zephyr/kernel.h').write_text(KERNEL)
         (path/'zephyr/logging/log.h').write_text(LOGGING)
         (path/'zephyr/sys/util.h').write_text('#include <zephyr/kernel.h>\n')
-        esb_source = (root/'src/connection/esb.c').read_text()
-        esb = select_relay(esb_source)
+        raw = esb_sources(root)
+        esb = esb_sources(root, relay=True)
+        native = esb_sources(root, relay=False)
         extract_spec = importlib.util.spec_from_file_location(
             'tdma_loss_extract', Path(__file__).resolve().parent.parent / 'tdma_loss/run.py')
         extract = importlib.util.module_from_spec(extract_spec)
         extract_spec.loader.exec_module(extract)
-        layout_constants = '\n'.join(re.findall(
-            r'^#define TDMA_(?:BASE_SLOT_TICKS|SLOT_TICKS_MAX_LEVEL0|'
-            r'RECONFIG_MIN_MS|LOSS_RECONFIG_MIN_MS|CAP_LEVEL_MAX)\b[^\n]*', esb, re.M))
         header = (root/'src/connection/esb.h').read_text()
-        layout_constants += '\n' + re.search(r'^#define ESB_PONG_FLAG_WOM_CONTROL\b[^\n]*', header, re.M).group()
-        layout_names = '''tdma_cap_ladder tdma_config_epoch tdma_dynamic_active_count
-            tdma_dynamic_slot_ticks tdma_active_mask tdma_cap_level tdma_published_cap_level
-            tdma_loss_trigger_streak_ticks tdma_loss_recover_streak_ticks
-            tdma_loss_probe_streak_ticks tdma_loss_pool_received tdma_loss_pool_gaps
-            tdma_loss_pool_ticks'''.split()
-        def layout_declarations(esb, relay):
-            declarations = '\n'.join([
-                layout_constants,
-                extract_block(esb, r'^struct packet_stats\s*\{', True),
-                extract_block(esb, r'^struct tracker_slot\s*\{', True),
-                'static struct tracker_slot tracker_slots[MAX_TRACKERS];',
-                extract.membership_declarations(esb, relay),
-            ] + [extract.declaration(esb, name) for name in layout_names])
-            declarations += '\n' + extract.diagnostic_loss_declarations(esb)
-            return declarations
-
-        native = select_relay(esb_source, enabled=False)
-        declarations = ('#if defined(CONFIG_RELAY)\n' + layout_declarations(esb, True) +
-                        '\n' + relay_declarations(esb, member_diagnostics=False) +
-                        '\n#else\n' + layout_declarations(native, False) + '\n#endif\n')
-        clear = function(esb_source, 'esb_clear')
+        declarations = '\n'.join((
+            extract_define(header, 'ESB_PONG_FLAG_WOM_CONTROL'),
+            '#if defined(CONFIG_RELAY)',
+            extract.layout_declarations(esb, relay=True),
+            relay_declarations(esb),
+            '#else',
+            extract.layout_declarations(native, relay=False),
+            '#endif',
+        ))
+        clear = extract_function(raw, 'esb_clear')
         if 'stop_pairing_locked(' in clear:
-            declarations += '\n' + '\n'.join(extract.declaration(esb, name) for name in (
+            declarations += '\n' + '\n'.join(extract_declaration(esb, name) for name in (
                 'pairing_start_time', 'pairing_target_count', 'pairing_initial_count',
                 'pairing_target_reached_time', 'pairing_new_devices_blocked'))
-            clear = (function(esb, 'reset_pairing_locked') +
-                     function(esb, 'stop_pairing_locked') + clear)
+            clear = '\n'.join((extract_function(esb, 'reset_pairing_locked'),
+                               extract_function(esb, 'stop_pairing_locked'), clear))
         (path/'esb_membership_declarations.inc').write_text(declarations)
-        membership = '\n'.join(function(esb, name) for name in (
+        membership = '\n'.join(extract_function(esb, name) for name in (
             'tdma_loss_reset_windows', 'tdma_pack_config', 'esb_relay_ota_held_locked', 'relay_layout_stageable', 'relay_roster_eligible',
             'relay_query_can_resume', 'relay_query_update_locked', 'tdma_shadow_observe',
             'tdma_admissible_mask', 'tdma_shadow_forget_tracker', 'tdma_shadow_merge_locked',
             'tdma_slot_ticks_for', 'tdma_staged_pong_mask', 'tdma_defer_wom_locked',
             'tdma_staging_supported_locked', 'tdma_apply_locked',
             'tdma_apply_finish', 'relay_auto_ladder_paused', 'esb_loss_operations_idle',
-            'relay_force_entry_allowed', 'tdma_recalculate'))
-        membership += ('\n#if defined(CONFIG_RELAY)\n' +
-                       function(esb, 'relay_auto_policy_update') +
-                       function(esb, 'relay_query_capture_locked') +
-                       function(esb, 'relay_query_begin') + '\n#endif\n')
-        lengths = function(esb, 'composite_body_length')
+            'relay_force_entry_allowed', 'tdma_recalculate', 'relay_auto_policy_update',
+            'relay_query_capture_locked', 'relay_query_begin'))
+        lengths = extract_function(esb, 'composite_body_length')
         composite = ('#if !defined(CONFIG_RELAY)\n' +
-                     function(native, 'esb_forward_tracker_packet') + '\n#endif\n' +
-                     extract_block(esb_source, r'^struct composite_result\s*\{', True) + '\n' +
-                     '\n'.join(function(esb_source, name) for name in (
+                     extract_function(native, 'esb_forward_tracker_packet') + '\n#endif\n' +
+                     extract_struct(raw, 'composite_result') + '\n' +
+                     '\n'.join(extract_function(raw, name) for name in (
                          'composite_validate', 'esb_execute_composite', 'esb_receive_composite')))
-        native_membership = '\n'.join(function(native, name) for name in (
+        native_membership = '\n'.join(extract_function(native, name) for name in (
             'tdma_loss_reset_windows', 'tdma_pack_config', 'tdma_shadow_observe',
             'tdma_shadow_forget_tracker', 'tdma_shadow_merge_locked', 'tdma_slot_ticks_for',
             'tdma_recalculate'))
         membership = '#if defined(CONFIG_RELAY)\n' + membership + '\n#else\n' + native_membership + '\n#endif\n'
         if 'tdma_revoke_pairings(' in clear:
             clear = ('#if defined(CONFIG_RELAY)\n' +
-                     function(esb, 'tdma_revoke_pairings') + '\n#endif\n' + clear)
+                     extract_function(esb, 'tdma_revoke_pairings') + '\n#endif\n' + clear)
         (path/'esb_event_paths.inc').write_text(
             membership + '\n#if defined(CONFIG_RELAY)\n' + relay_helpers(esb) + '\n#endif\n' + lengths + '''
 static void tracked_tdma_shadow_observe(uint8_t tracker, enum tdma_shadow_evidence kind) {

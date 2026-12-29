@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 """Exercise production sequence, membership and recovery bodies."""
 
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 import argparse
 import os
 from pathlib import Path
@@ -16,8 +11,9 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'harness'))
-from c_extract import extract_block
-from relay_support import relay_section, relay_query_helpers, staging_helpers  # noqa: E402
+from c_extract import (esb_sources, extract_block, extract_declaration, extract_define,
+                       extract_from_files, extract_function, extract_struct)
+from relay_support import diagnostic_declarations, relay_section, relay_query_helpers, staging_helpers
 
 
 RELAY_CASES = ('auto-policy-ladder', 'auto-outage-pending', 'auto-excluded-live', 'auto-nonrelay-join')
@@ -49,50 +45,14 @@ CASES = (
 )
 
 
-def block(text, start):
-    # Keep offsets intact while ignoring braces in comments and literals.
-    non_code = re.compile(
-        r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
-        re.DOTALL,
-    )
-    code = non_code.sub(lambda match: re.sub(r'[^\n]', ' ', match.group()), text)
-    begin = code.index('{', start)
-    depth = 0
-    for token in re.finditer(r'[{}]', code[begin:]):
-        depth += 1 if token.group() == '{' else -1
-        if depth == 0:
-            return text[start:begin + token.end()] + '\n'
-    raise ValueError('Unclosed production block')
-
-
 def function(source, name, optional=False):
-    pattern = r'^[\w \t*]+\b' + re.escape(name) + r'\s*\([^;{}]*\)\s*\{'
-    match = re.search(pattern, source, re.MULTILINE)
-    if match is not None:
-        return block(source, match.start())
-    if optional:
-        return ''
-    raise ValueError(f'Missing production function: {name}')
-
-def declaration(source, name):
-    pattern = (r'^static[ \t]+(?:volatile[ \t]+)?(?:const[ \t]+)?'
-               r'(?:[A-Za-z_]\w*[ \t]+)+' + re.escape(name) + r'\b[^;]*;')
-    matches = list(re.finditer(pattern, source, re.MULTILINE))
-    if len(matches) != 1:
-        raise ValueError(f'Expected one production declaration for {name}, found {len(matches)}')
-    return matches[0].group()
+    body = extract_function(source, name, optional=optional)
+    return body + '\n' if body else ''
 
 
 def diagnostic_loss_declarations(source, names=('tdma_last_loss_step_ms',)):
     return ('#if defined(CONFIG_TDMA_DIAGNOSTICS)\n' +
-            '\n'.join(declaration(source, name) for name in names) + '\n#endif\n')
-
-
-def diagnostic_declarations(source):
-    start = source.rfind('#if defined(CONFIG_TDMA_DIAGNOSTICS)', 0,
-                         source.index('#define RX_PHASE_MIN_TICKS'))
-    end = source.index('static void tdma_sync_stats_reset(void)\n{', start)
-    return source[start:end]
+            '\n'.join(extract_declaration(source, name) for name in names) + '\n#endif\n')
 
 
 def diagnostic_function(source, name):
@@ -100,19 +60,50 @@ def diagnostic_function(source, name):
             function(source, name) + '\n#endif\n')
 
 
-def membership_declarations(source, relay=True):
-    start = source.index('#define PING_TIMEOUT_MS')
-    end = source.index('static void tdma_shadow_observe', start)
+def membership_declarations(source, relay=True, *, wake=True):
+    constants = ('PING_TIMEOUT_MS', 'REMOTE_COMMAND_ACTIVE_SCAN_MS', 'TDMA_SHADOW_FRESH_MS',
+                 'TDMA_SHADOW_LEAVE_GRACE_MS', 'TDMA_MEMBERSHIP_COHORT_MS')
+    state = (
+        'tdma_last_reconfig_time', 'tdma_last_reconfig_valid', 'tdma_shadow_last_seen_ms',
+        'tdma_shadow_ever_ping_mask', 'tdma_shadow_ever_data_mask', 'tdma_shadow_live_evidence_mask',
+        'tdma_shadow_desired_mask', 'tdma_shadow_pending_join_mask', 'tdma_shadow_pending_leave_mask',
+        'tdma_shadow_desired_changed_at_ms', 'tdma_membership_deadline_ms', 'tdma_membership_deadline_armed',
+    )
+    if relay:
+        state += ('relay_query_protected_mask', 'relay_query_recovery_started_ms',
+                  'relay_query_recovering', 'relay_query_suspending')
+    if wake:
+        state += ('tdma_membership_wake',)
     return '\n'.join((
         '#include "relay_coord.h"' if relay else '',
-        declaration(source, 'tdma_last_reconfig_time'),
-        declaration(source, 'tdma_last_reconfig_valid'),
-        source[start:end],
+        *(extract_define(source, name) for name in constants),
+        extract_from_files(source, r'^enum tdma_shadow_evidence\s*\{', semicolon=True),
+        *(extract_declaration(source, name) for name in state),
     ))
 
 
-# These two read relay and staging state, which is declared later.
-LATE_MEMBERSHIP = ('tdma_membership_wait_ms',)
+LOSS_STATE = (
+    'tdma_cap_ladder', 'tdma_cap_level', 'tdma_published_cap_level',
+    'tdma_loss_trigger_streak_ticks', 'tdma_loss_recover_streak_ticks',
+    'tdma_loss_probe_streak_ticks', 'tdma_loss_pool_received', 'tdma_loss_pool_gaps',
+    'tdma_loss_pool_ticks',
+)
+
+
+def layout_declarations(source, relay, *, wake=True):
+    constants = ('TDMA_BASE_SLOT_TICKS', 'TDMA_SLOT_TICKS_MAX_LEVEL0', 'TDMA_RECONFIG_MIN_MS',
+                 'TDMA_LOSS_RECONFIG_MIN_MS', 'TDMA_CAP_LEVEL_MAX')
+    state = ('tdma_config_epoch', 'tdma_dynamic_active_count', 'tdma_dynamic_slot_ticks',
+             'tdma_active_mask', *LOSS_STATE)
+    return '\n'.join((
+        *(extract_define(source, name) for name in constants),
+        extract_struct(source, 'packet_stats'),
+        extract_struct(source, 'tracker_slot'),
+        extract_declaration(source, 'tracker_slots'),
+        membership_declarations(source, relay, wake=wake),
+        *(extract_declaration(source, name) for name in state),
+        diagnostic_loss_declarations(source),
+    ))
 
 
 def membership_bodies(source):
@@ -125,40 +116,26 @@ def membership_bodies(source):
 
 
 
-def production_bodies(source, header=''):
-    # Extract each selected source tree's constants and loss-controller state.
-    constants = '\n'.join(re.findall(
-        r'^#define TDMA_(?:RECONFIG_MIN_MS|LOSS_\w+|CAP_LEVEL_MAX)\b[^\n]*',
-        source, re.MULTILINE))
-    declarations = '\n'.join(re.findall(
-        r'^static (?:uint8_t|uint32_t) '
-        r'tdma_(?:cap_level|published_cap_level|loss_(?!last_permille\b)\w+)[^;]*;',
-        source,
-        re.MULTILINE,
+def production_bodies(source, header, relay):
+    constants = '\n'.join(extract_define(source, name) for name in (
+        'TDMA_RECONFIG_MIN_MS', 'TDMA_CAP_LEVEL_MAX', 'TDMA_LOSS_TRIGGER_PERMILLE',
+        'TDMA_LOSS_TRIGGER_TICKS', 'TDMA_LOSS_RECOVER_PERMILLE', 'TDMA_LOSS_RECOVER_TICKS',
+        'TDMA_LOSS_PROBE_PERMILLE', 'TDMA_LOSS_PROBE_TICKS', 'TDMA_LOSS_MIN_SAMPLES',
+        'TDMA_LOSS_RECONFIG_MIN_MS', 'PING_CLEAN_REACQUIRE_STREAK',
     ))
-    declarations += '\n' + '\n'.join(re.findall(
-        r'^static (?:uint32_t|bool) (?:decision_\w+|tdma_decision_ready)[^;]*;',
-        source, re.MULTILINE,
+    declarations = '\n'.join(extract_declaration(source, name) for name in LOSS_STATE)
+    declarations += '\n' + '\n'.join(extract_declaration(source, name, optional=True) for name in (
+        'decision_ready_mask', 'decision_fence_mask', 'tdma_decision_ready',
     ))
-    declarations += '\n' + declaration(source, 'tdma_cap_ladder')
     declarations += '\n' + diagnostic_loss_declarations(source, (
         'tdma_last_loss_step_ms', 'tdma_loss_last_permille',
     ))
-    structures = []
-    for name in ('packet_stats', 'tracker_slot'):
-        start = re.search(r'\bstruct\s+' + name + r'\s*\{', source)
-        if start is None:
-            raise ValueError(f'Missing production {name} structure')
-        structures.append(block(source, start.start()) + ';\n')
-
     ping_constants = '\n'.join(re.findall(
         r'^#define ESB_(?:(?:PING|PONG)_\w+|REMOTE_CMD_TOKEN_MAX)\b[^\n]*', header, re.MULTILINE))
-    ping_constants += '\n' + re.search(
-        r'^#define PING_CLEAN_REACQUIRE_STREAK\b[^\n]*', source, re.MULTILINE).group()
     snapshot = ''
     if header and 'struct esb_auto_loss_snapshot' in header:
         snapshot = '#define ESB_AUTO_LOSS_TRACKERS 16\n'
-        snapshot += block(header, header.index('struct esb_auto_loss_snapshot')) + ';\n'
+        snapshot += extract_block(header, r'^struct esb_auto_loss_snapshot\s*\{', semicolon=True) + '\n'
         snapshot += function(header, 'esb_rf_channel_decode')
         snapshot += function(source, 'esb_rf_channel_resolve', optional=True)
         snapshot += function(source, 'esb_auto_loss_fence', optional=True)
@@ -170,8 +147,8 @@ def production_bodies(source, header=''):
         snapshot += function(source, 'esb_auto_loss_rebase', optional=True)
         snapshot += function(source, 'esb_reset_all_stats')
 
-    relay = 'static int relay_sequence_check(' in source
-    if 'static void esb_receive_normal(' in source:
+    normal = extract_function(source, 'esb_receive_normal', optional=True)
+    if normal:
         # The 17-byte path is its own function; admission = forwarded to HID.
         admission = '''
 static bool normal_admit(uint8_t tracker_id, struct esb_payload payload) {
@@ -185,10 +162,11 @@ static bool normal_admit(uint8_t tracker_id, struct esb_payload payload) {
 }
 '''
     else:
-        start = source.index('uint8_t received_sequence = rx_payload.data[16];')
-        end = source.index('if (seq_result == 3', start)
+        handler = extract_function(source, 'event_handler')
+        start = handler.index('uint8_t received_sequence = rx_payload.data[16];')
+        end = handler.index('if (seq_result == 3', start)
         admission = ('\nstatic bool normal_admit(uint8_t tracker_id, struct esb_payload rx_payload) {\n'
-                     'do {\n' + source[start:end] + 'return true;\n} while (0);\nreturn false;\n}\n')
+                     'do {\n' + handler[start:end] + 'return true;\n} while (0);\nreturn false;\n}\n')
     admission += '''
 static bool composite_admit(uint8_t tracker_id, struct esb_payload payload) {
     unsigned before = fixture_pose_count;
@@ -218,8 +196,9 @@ static void restart_ping(uint8_t tracker_id) {
         ping_constants,
         membership_declarations(source, relay),
         declarations,
-        *structures,
-        declaration(source, 'tracker_slots'),
+        extract_struct(source, 'packet_stats'),
+        extract_struct(source, 'tracker_slot'),
+        extract_declaration(source, 'tracker_slots'),
         function(source, 'tdma_loss_reset_windows', optional=True),
         snapshot,
         function(source, 'tdma_loss_controller_update'),
@@ -229,20 +208,20 @@ static void restart_ping(uint8_t tracker_id) {
         function(source, 'composite_body_length'),
         function(source, 'tdma_pack_config'),
         function(source, 'tdma_slot_ticks_for'),
-        relay_section(source, stats=False, member_diagnostics=False) if relay else '',
+        relay_section(source, stats=False) if relay else '',
         membership_bodies(source),
         diagnostic_function(source, 'account_ping_clock'),
         function(source, 'esb_receive_ping'),
         relay_query_helpers(source, membership=True) if relay else '',
         function(source, 'relay_auto_ladder_paused') if relay else '',
         function(source, 'esb_forward_tracker_packet', optional=True) if not relay else '',
-        extract_block(source, r'^struct composite_result\s*\{', True),
+        extract_struct(source, 'composite_result'),
         function(source, 'composite_validate'),
         function(source, 'esb_execute_composite'),
         function(source, 'esb_receive_composite'),
-        function(source, 'esb_receive_normal', optional=True),
+        normal,
         staging_helpers(source, recalc=True) if relay else '',
-        *(function(source, name) for name in LATE_MEMBERSHIP),
+        function(source, 'tdma_membership_wait_ms'),
         function(source, 'tdma_admissible_mask') if relay else '',
         function(source, 'relay_force_entry_allowed') if relay else '',
         function(source, 'tdma_recalculate'),
@@ -265,7 +244,8 @@ def parse_args():
 
 def main():
     args = parse_args()
-    source = select_relay((args.source_root / 'src/connection/esb.c').read_text(), enabled=not args.native)
+    source = esb_sources(args.source_root, relay=not args.native)
+    relay = bool(extract_function(source, 'relay_sequence_check', optional=True))
     header = (args.source_root / 'src/connection/esb.h').read_text()
     fixture = Path(__file__).with_name('fixture.c').read_text()
     prelude, scenarios = fixture.split('/* PRODUCTION BODIES */')
@@ -274,7 +254,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='receiver-tdma-loss-') as directory:
         path = Path(directory)
         generated = path / 'test.c'
-        generated.write_text(prelude + production_bodies(source, header) + scenarios)
+        generated.write_text(prelude + production_bodies(source, header, relay) + scenarios)
         binary = path / 'test'
         compiler = shlex.split(os.environ.get('CC', 'cc'))
         flags = [
@@ -290,7 +270,7 @@ def main():
             diagnostic_flags = ['-DCONFIG_TDMA_DIAGNOSTICS=1'] if diagnostics else []
             subprocess.run(compiler + flags + diagnostic_flags + [
                 '-I', str(args.source_root / 'src'), '-I', str(args.source_root / 'src/connection'), str(generated), '-o', str(binary)], check=True)
-            defaults = RELAY_CASES + CASES if 'static int relay_sequence_check(' in source else CASES
+            defaults = RELAY_CASES + CASES if relay else CASES
             for case in args.case or defaults:
                 subprocess.run([str(binary), case], check=True)
                 print(f'PASS diagnostics={int(diagnostics)} {case}', flush=True)

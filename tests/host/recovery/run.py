@@ -19,12 +19,11 @@ parser.add_argument('--config-context', choices=('UF2', 'LEGACY', 'MCUBOOT'),
                     default='UF2', help='Expected behavior of --autoconf target')
 args = parser.parse_args()
 sys.path.insert(0, str(HERE.parent / 'harness'))
-from c_extract import extract_block
+from c_extract import esb_sources, extract_define, extract_function
 
 
 def function(source, name):
-    return extract_block(source, r'^[\w \t*]+\b' + re.escape(name) +
-                         r'\s*\([^;{}]*\)\s*\{') + '\n'
+    return extract_function(source, name) + '\n'
 
 
 src = args.source_root / 'src'
@@ -32,7 +31,7 @@ system = (src / 'system/system.c').read_text()
 main = (src / 'main.c').read_text()
 usb = (src / 'usb.c').read_text()
 command = (src / 'rcv_cmd.c').read_text()
-esb = (src / 'connection/esb.c').read_text()
+esb = esb_sources(args.source_root)
 esb_header = (src / 'connection/esb.h').read_text()
 constants = '\n'.join(re.findall(r'^#define ADAFRUIT_\w+ .+$', system, re.M))
 production = constants + '\nstatic uint32_t boot_reset_reason;\n'
@@ -44,7 +43,7 @@ production += '#define __noinit\n' + re.search(
     r'^static __noinit struct sys_fatal_record fatal_record;\n#define FATAL_RECORD_MAGIC .*$', system, re.M).group(0) + '\n'
 production += re.search(r'^#define BUTTON_SEQUENCE_MS\b.*?^bool button_held_from_init;',
                         system, re.M | re.S).group(0) + '\n'
-production += re.search(r'^#define REMOTE_COMMAND_ACTIVE_SCAN_MS .+$', esb, re.M).group(0) + '\n'
+production += extract_define(esb, 'REMOTE_COMMAND_ACTIVE_SCAN_MS') + '\n'
 production += '\n'.join(re.findall(
     r'^#define ESB_(?:PONG_FLAG_(?:SHUTDOWN|SET_CHANNEL|CLEAR_CHANNEL|WOM_CONTROL)'
     r'|PING_FLAG_WOM_(?:RESULT|ERROR)) .+$', esb_header, re.M)) + '\n'

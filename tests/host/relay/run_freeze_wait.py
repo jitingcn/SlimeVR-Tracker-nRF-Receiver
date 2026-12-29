@@ -1,14 +1,16 @@
 """Execute the production callback's RTC wait with a stopped clock."""
 from pathlib import Path
-import re
 import subprocess,tempfile
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
-from c_extract import extract_block
-s=(Path(__file__).resolve().parents[3]/'src/connection/esb.c').read_text()
-diag=extract_block(s, r'^struct relay_control_diagnostics\s*\{', semicolon=True)
-state=re.search(r'^static struct relay_control_diagnostics relay_control_diag;', s, re.M).group()
-a=s.index('\tunsigned polls = 65536;');b=s.index('\tunsigned key = irq_lock();',a)
+from c_extract import esb_sources, extract_declaration, extract_function, extract_struct
+
+esb = esb_sources(Path(__file__).resolve().parents[3])
+diag = extract_struct(esb, 'relay_control_diagnostics')
+state = extract_declaration(esb, 'relay_control_diag')
+callback = extract_function(esb, 'relay_freeze_callback')
+start = callback.index('\tunsigned polls = 65536;')
+end = callback.index('\tunsigned key = irq_lock();', start)
 code='''#include <stdint.h>
 #include <stdbool.h>
 #include <errno.h>
@@ -20,7 +22,7 @@ static struct {volatile unsigned COUNTER;} rtc;
 static int relay_freeze_done;
 static void k_sem_give(int *p){++*p;}
 static void wait(struct work *w){
-'''+s[a:b]+'''}
+'''+callback[start:end]+'''}
 int main(void){struct work w={.freeze_rtc=100};rtc.COUNTER=97;wait(&w);
 assert(w.result==-ETIMEDOUT && relay_freeze_done==1 && relay_control_diag.freeze_timeout==1);
 rtc.COUNTER=100;w.result=0;wait(&w);assert(w.result==0 && relay_freeze_done==1 && relay_control_diag.freeze_timeout==1);}

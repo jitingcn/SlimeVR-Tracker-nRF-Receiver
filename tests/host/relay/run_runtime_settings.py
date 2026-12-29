@@ -1,20 +1,18 @@
 """Execute receiver settings persistence and budget application from esb.c."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 from pathlib import Path
 import os, shlex, subprocess, sys, tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'harness'))
-from c_extract import extract_block
-source = select_relay((HERE.parents[2] / 'src/connection/esb.c').read_text())
-a = source.index('static struct relay_runtime_settings relay_settings =')
-b = source.index('struct tdma_publication {', a)
-state = source[a:b]
-def function(name):
-    return extract_block(source, rf'^(?:static )?(?:void|int) {name}\([^;{{]*\)\s*\{{')
+from c_extract import esb_sources, extract_function
+from relay_support import relay_runtime
+
+esb = esb_sources(HERE.parents[2], relay=True)
+state = '\n'.join((
+    relay_runtime(esb),
+    extract_function(esb, 'relay_settings_load'),
+    extract_function(esb, 'esb_relay_layout_print'),
+    extract_function(esb, 'esb_relay_layout_set'),
+))
 prefix = r'''
 #define CONFIG_RELAY_RUNTIME_LAYOUT 1
 #define CONFIG_RELAY_MAX_TRACKERS 16
@@ -115,7 +113,7 @@ int main(void){
 }
 '''
 with tempfile.TemporaryDirectory() as directory:
-    p=Path(directory);(p/'settings.c').write_text(prefix+state+function('esb_relay_layout_print')+function('esb_relay_layout_set')+cases)
+    p=Path(directory);(p/'settings.c').write_text(prefix+state+cases)
     for experimental in (0,1):
         subprocess.run(shlex.split(os.environ.get('CC','cc'))+['-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined',f'-DCONFIG_RELAY_EXPERIMENTAL_SLOT_15={experimental}','-I'+str(HERE.parents[2]/'src/connection'),str(p/'settings.c'),'-o',str(p/'settings')],check=True)
         subprocess.run([str(p/'settings')],check=True)

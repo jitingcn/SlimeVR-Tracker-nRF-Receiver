@@ -5,11 +5,6 @@ Lifecycle and private-frame isolation use mocked SDK leaves. The shared full
 FIFO smoke also exercises the real channel decoder and complete packet handlers.
 Neither fixture proves RF timing or RTOS scheduling.
 """
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 from pathlib import Path
 import re
 import subprocess
@@ -20,70 +15,48 @@ ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
 SOURCE = ROOT / "src/connection"
 sys.path.insert(0, str(HERE.parent / "harness"))
-from c_extract import extract_block
-from relay_support import relay_section, relay_query_helpers, staging_helpers
+from c_extract import (esb_sources, extract_declaration, extract_define, extract_from_files,
+                       extract_function, extract_struct)
+from relay_support import diagnostic_declarations, relay_section, relay_query_helpers, staging_helpers
 
 
-def function(source, name, occurrence=0):
-    matches = list(re.finditer(
-        rf"^(?:static\s+)?(?:int|void|bool|uint8_t|uint32_t)\s+{name}\s*\([^;]*?\)\s*\{{",
-        source, re.M))
-    start = matches[occurrence].start()
-    opening = source.index("{", matches[occurrence].start())
-    # Production functions selected here have balanced braces in comments and
-    # strings. Ignore both explicitly so future prose cannot change extraction.
-    tokens = re.finditer(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*|[{}]',
-                         source[opening:], re.S)
-    depth = 0
-    for token in tokens:
-        if token.group() == "{":
-            depth += 1
-        elif token.group() == "}":
-            depth -= 1
-            if depth == 0:
-                return source[start:opening + token.end()]
-    raise ValueError(f"Unterminated function {name}")
-
-
-esb = select_relay((SOURCE / "esb.c").read_text())
+esb = esb_sources(ROOT, relay=True)
 auto = (SOURCE / "auto_channel.c").read_text()
-startup = extract_block(esb, r"^enum esb_radio_startup \{", semicolon=True)
-lifecycle = "\n\n".join(function(esb, name) for name in (
+startup = extract_from_files(esb, r"^enum esb_radio_startup \{", semicolon=True)
+lifecycle = "\n\n".join(extract_function(esb, name) for name in (
+    "esb_rf_channel_resolve",
     "esb_radio_quiesce", "esb_initialize_internal", "esb_initialize",
     "esb_initialize_quiet", "esb_home_beacon_send", "esb_radio_operation_stop",
     "radio_operation_begin", "esb_radio_operation_begin", "esb_radio_operation_end",
     "channel_apply"))
-lifecycle = function(esb, "esb_rf_channel_resolve") + '\n' + lifecycle
-lifecycle = startup + "\nstatic atomic_t radio_startup_state;\n\n" + lifecycle
-ack = function(esb, "esb_ack_handler_cb").split("/* ---- Discovery pairing packets", 1)[0]
+lifecycle = "\n".join((startup, extract_declaration(esb, "radio_startup_state"), lifecycle))
+ack, _ = extract_function(esb, "esb_ack_handler_cb").split("if (pipe_id == 0 && data_length == 8)")
 ack += "\n downstream_ack++; (void)pipe_id; (void)ack_payload;\n}\n"
-event = extract_block(esb, r'^struct composite_result\s*\{', True) + '\n' + "\n\n".join(
-    ("#if defined(CONFIG_TDMA_DIAGNOSTICS)\n" + function(esb, name) + "\n#endif\n")
-    if name == "account_ping_clock" else function(esb, name)
+event = extract_struct(esb, "composite_result") + '\n' + "\n\n".join(
+    ("#if defined(CONFIG_TDMA_DIAGNOSTICS)\n" + extract_function(esb, name) + "\n#endif\n")
+    if name == "account_ping_clock" else extract_function(esb, name)
     for name in ("relay_rx_metadata", "composite_body_length", "account_ping_clock", "esb_receive_ping",
                  "composite_validate", "esb_execute_composite", "esb_receive_composite", "esb_receive_normal", "esb_receive_repair", "esb_receive_peer_report",
                  "event_handler"))
-common = function(auto, "auto_channel_is_beacon")
-receive_on = function(auto, "auto_channel_receive")
-receive_off = function(auto, "auto_channel_receive", 1)
-restore = function(auto, "restore")
-fixture = "static unsigned tdma_active_mask;\n" + (HERE / "radio_fixture.c").read_text()
-slot_declarations = "\n".join(
-    extract_block(esb, rf"^struct {name}\s*\{{", True)
-    for name in ("packet_stats", "tracker_slot")
-)
-slot_declarations += "\nstatic struct tracker_slot tracker_slots[MAX_TRACKERS];"
+common = extract_function(auto, "auto_channel_is_beacon")
+enabled_source, disabled_source = auto.split("\n#else\n")
+receive_on = extract_function(enabled_source, "auto_channel_receive")
+receive_off = extract_function(disabled_source, "auto_channel_receive")
+restore = extract_function(enabled_source, "restore")
+fixture = (HERE / "radio_fixture.c").read_text()
+slot_declarations = "\n".join((
+    extract_declaration(esb, "tdma_active_mask"),
+    extract_struct(esb, "packet_stats"),
+    extract_struct(esb, "tracker_slot"),
+    extract_declaration(esb, "tracker_slots"),
+))
 fixture = fixture.replace("/* SLOT DECLARATIONS */", slot_declarations)
-diagnostic_start = esb.rfind("#if defined(CONFIG_TDMA_DIAGNOSTICS)", 0,
-                           esb.index("#define RX_PHASE_MIN_TICKS"))
-diagnostic_end = esb.index("static void tdma_sync_stats_reset(void)\n{", diagnostic_start)
-fixture = fixture.replace("/* DIAGNOSTIC DECLARATIONS */",
-                          esb[diagnostic_start:diagnostic_end])
+fixture = fixture.replace("/* DIAGNOSTIC DECLARATIONS */", diagnostic_declarations(esb))
 header = (SOURCE / "esb.h").read_text()
 constants = "\n".join(re.findall(
     r"^#define ESB_(?:(?:PING|PONG|COMPOSITE|OTA|RAW)_\w+|REMOTE_CMD_TOKEN_MAX)\b[^\n]*", header, re.M))
-constants += "\n" + "\n".join(re.findall(
-    r"^#define (?:PING_TIMEOUT_MS|PING_CLEAN_REACQUIRE_STREAK)\b[^\n]*", esb, re.M))
+constants += "\n" + "\n".join(extract_define(esb, name) for name in (
+    "PING_TIMEOUT_MS", "PING_CLEAN_REACQUIRE_STREAK"))
 fixture = fixture.replace("/* PROTOCOL CONSTANTS */", constants)
 fixture = '#include "rssi_scan_fem.h"\n' + fixture
 fixture = fixture.replace("/* ACTUAL_COMMON */", common)

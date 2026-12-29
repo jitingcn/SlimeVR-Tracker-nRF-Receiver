@@ -7,7 +7,6 @@ timeline, demand and coordinator policy are the production implementations.
 """
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import sys
@@ -16,29 +15,13 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / 'harness'))
-from c_extract import extract_block
-from relay_config import select_relay
+from c_extract import esb_sources, extract_declaration, extract_define, extract_function, extract_struct
 
-source = select_relay((ROOT / 'src/connection/esb.c').read_text())
-
-
-def function(name):
-    return extract_block(
-        source,
-        r'^(?:__attribute__\([^\n]*\)\s+)?static\s+(?:RELAY_RAMFUNC\s+)?'
-        r'(?:void|bool|int|int32_t|uint8_t)\s+' + re.escape(name) + r'\s*\([^;{}]*\)\s*\{',
-    )
-
-
-def structure(name):
-    return extract_block(source, rf'^struct {name}\s*\{{', semicolon=True)
-
-
-constants = '\n'.join(re.findall(
-    r'^#define (?:RELAY_CONTROL_CALLBACK_LEAD_TICKS|RELAY_RTC_MIN_LEAD_TICKS)\b[^\n]*',
-    source, re.M))
-if len(constants.splitlines()) != 2:
-    raise ValueError('control compare constants not found')
+esb = esb_sources(ROOT, relay=True)
+constants = '\n'.join((
+    extract_define(esb, 'RELAY_CONTROL_CALLBACK_LEAD_TICKS'),
+    extract_define(esb, 'RELAY_RTC_MIN_LEAD_TICKS'),
+))
 
 prefix = r'''
 #include <assert.h>
@@ -112,11 +95,13 @@ static bool relay_control_ready;
 struct k_sem { unsigned count, limit; };
 #define K_SEM_DEFINE(name, initial, maximum) struct k_sem name = {initial, maximum}
 '''
-prefix += '\n'.join(re.findall(
-    r'^(?:static )?K_SEM_DEFINE\((?:relay_control_wake|relay_freeze_done),[^\n]*', source, re.M)) + '\n'
-prefix += '\n' + structure('relay_control_diagnostics')
-prefix += '\nstatic struct relay_control_diagnostics relay_control_diag;\n'
-prefix += structure('relay_control_work') + '\n'
+prefix += '\n'.join((
+    extract_declaration(esb, 'relay_control_wake'),
+    extract_declaration(esb, 'relay_freeze_done'),
+    extract_struct(esb, 'relay_control_diagnostics'),
+    extract_declaration(esb, 'relay_control_diag'),
+    extract_struct(esb, 'relay_control_work'),
+)) + '\n'
 prefix += constants + r'''
 
 typedef void (*z_nrf_rtc_timer_compare_handler_t)(int32_t, uint64_t, void *);
@@ -301,7 +286,7 @@ names = (
     'relay_control_eligible', 'relay_control_context_current', 'relay_control_plan',
     'relay_control_thread',
 )
-production = '\n\n'.join(function(name) for name in names)
+production = '\n\n'.join(extract_function(esb, name) for name in names)
 
 cases = r'''
 static void reset_device(void)

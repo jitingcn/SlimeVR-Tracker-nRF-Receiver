@@ -10,17 +10,16 @@ ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
 SOURCE = ROOT / "src/connection"
 sys.path.insert(0, str(HERE.parent / "harness"))
-from c_extract import extract_block
+from c_extract import esb_sources, extract_define, extract_function
 with tempfile.TemporaryDirectory(prefix="auto-channel-") as tmp:
     tmp = Path(tmp)
     production = (SOURCE / "auto_channel.c").read_text()
     production = re.sub(r"^#include[^\n]*\n", "", production, flags=re.M)
     runtime = (HERE / "runtime_fixture.c").read_text()
     header = (SOURCE / "esb.h").read_text()
-    esb = (SOURCE / "esb.c").read_text()
     channel = '\n'.join((
-        re.search(r'^#define ESB_RF_CHANNEL_DEFAULT\b[^\n]*', header, re.M).group(),
-        extract_block(esb, r'^uint8_t esb_rf_channel_resolve\([^;{}]*\)\s*\{'),
+        extract_define(header, 'ESB_RF_CHANNEL_DEFAULT'),
+        extract_function(esb_sources(ROOT), 'esb_rf_channel_resolve'),
     ))
     runtime = runtime.replace("/* ACTUAL_SOURCE */", channel + '\n' + production)
     snapshot_types = header.split("#define ESB_AUTO_LOSS_TRACKERS", 1)[1].split(

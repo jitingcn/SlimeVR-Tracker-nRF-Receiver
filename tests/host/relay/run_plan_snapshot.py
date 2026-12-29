@@ -1,15 +1,12 @@
 """Run actual unlocked control frame planning and fence its publication context."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-from relay_support import _function
-
 from pathlib import Path
-import os,shlex,subprocess,tempfile
+import os, shlex, subprocess, sys, tempfile
 root=Path(__file__).resolve().parents[3]
-src=select_relay((root/'src/connection/esb.c').read_text())
-functions='\n'.join(_function(src, name) for name in (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
+from c_extract import esb_sources, extract_function
+
+esb = esb_sources(root, relay=True)
+functions='\n'.join(extract_function(esb, name) for name in (
     'relay_learn_update', 'relay_control_eligible', 'relay_control_context_current', 'relay_control_plan',
 ))
 code=r'''
@@ -104,4 +101,4 @@ with tempfile.TemporaryDirectory() as d:
   subprocess.run([str(p/'test')],check=True)
 print('Overlapping control frame/learning snapshots stay independent, run unlocked, retain concurrent evidence and fence network context changes')
 
-assert "static struct rc_grant_plan plan;" in (root / "src/connection/esb.c").read_text()
+assert "static struct rc_grant_plan plan;" in extract_function(esb, 'relay_control_thread')

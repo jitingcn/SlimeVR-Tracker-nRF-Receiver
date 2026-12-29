@@ -2,7 +2,6 @@
 """Run receiver boot/scan admission against clock manager and radio leaves."""
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import sys
@@ -11,37 +10,38 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 SRC = HERE.parents[2] / 'src'
 sys.path.insert(0, str(HERE.parent / 'harness'))
-from c_extract import extract_block
+from c_extract import esb_sources, extract_declaration, extract_define, extract_from_files, extract_function
 
-
-def function(source, name):
-    return extract_block(source, rf'^(?:static )?(?:__attribute__\(\(noinline\)\) )?'
-                         rf'(?:void|int|bool|uint8_t) {name}\([^;{{}}]*\)\s*\{{')
-
-
-esb = (SRC / 'connection/esb.c').read_text()
-scan = (SRC / 'connection/rssi_scan.c').read_text()
+esb = esb_sources(SRC.parent)
+scan_path = SRC / 'connection/rssi_scan.c'
+scan = {scan_path: scan_path.read_text()}
 commands = (SRC / 'rcv_cmd.c').read_text()
-admission = extract_block(esb, r'^enum esb_radio_startup \{', semicolon=True)
-admission += '\n' + '\n'.join(re.findall(
-    r'^static (?:atomic_t|bool) (?:radio_startup_state|radio_operation_busy|esb_radio_fault|esb_initialized)\b[^;]*;',
-    esb, re.M))
-admission += '\n' + '\n'.join(function(esb, name) for name in (
+admission = extract_from_files(esb, r'^enum esb_radio_startup\s*\{', semicolon=True)
+admission += '\n' + '\n'.join(extract_declaration(esb, name) for name in (
+    'radio_startup_state', 'radio_operation_busy', 'esb_radio_fault', 'esb_initialized'))
+admission += '\n' + '\n'.join(extract_function(esb, name) for name in (
     'esb_channel_is_busy', 'radio_operation_begin', 'esb_radio_operation_begin',
     'esb_radio_collection_begin', 'esb_radio_self_ota_begin', 'esb_radio_operation_end',
     'esb_radio_quiesce', 'esb_radio_operation_stop'))
-boot = esb[esb.index('#define HFXO_START_TIMEOUT_MS'):esb.index('/* ESB pipe addresses')]
-boot += '\n' + '\n'.join(re.findall(
-    r'^#define (?:ESB_MAINTENANCE_INTERVAL_MS|TPS_MONITOR_INTERVAL_MS)\b[^\n]*', esb, re.M))
-boot += '\n' + '\n'.join(function(esb, name) for name in ('esb_startup', 'esb_maintenance', 'esb_thread'))
-scan_defines = '\n'.join(re.findall(
-    r'^#define (?:RSSI_SCAN_(?:FIRST_CHANNEL|LAST_CHANNEL|SAMPLES_PER_CH|SWEEPS|INTER_SWEEP_MS)|RSSI_SAMPLE_MAX)\b[^\n]*',
-    scan, re.M))
-scan_body = function(esb, 'esb_rf_channel_resolve') + '\n'
-scan_body += scan[scan.index('static uint8_t get_current_effective_channel'):]
+boot = '\n'.join(extract_define(esb, name) for name in (
+    'HFXO_START_TIMEOUT_MS', 'ESB_MAINTENANCE_INTERVAL_MS', 'TPS_MONITOR_INTERVAL_MS'))
+boot += '\n' + '\n'.join(extract_declaration(esb, name) for name in (
+    'clocks_start_sem', 'clocks_start_client', 'clocks_start_result'))
+boot += '\n' + '\n'.join(extract_function(esb, name) for name in (
+    'clocks_start_complete', 'clocks_start', 'esb_startup', 'esb_maintenance', 'esb_thread'))
+scan_defines = '\n'.join(extract_define(scan, name) for name in (
+    'RSSI_SCAN_FIRST_CHANNEL', 'RSSI_SCAN_LAST_CHANNEL', 'RSSI_SCAN_SAMPLES_PER_CH',
+    'RSSI_SCAN_SWEEPS', 'RSSI_SCAN_INTER_SWEEP_MS', 'RSSI_SAMPLE_MAX'))
+scan_body = '\n'.join((
+    extract_function(esb, 'esb_rf_channel_resolve'),
+    extract_function(scan, 'get_current_effective_channel'),
+    extract_function(scan, 'better_channel'),
+    extract_declaration(scan, 'scan_results'),
+    extract_function(scan, 'rssi_scan_run_and_print'),
+))
 hid = (SRC / 'rcv_hid_cmd.h').read_text()
-statuses = '\n'.join(re.findall(r'^#define RCV_HID_ST_(?:EBUSY|STARTED)\b[^\n]*', hid, re.M))
-control = '\n'.join(function(commands, name) for name in (
+statuses = '\n'.join(extract_define(hid, name) for name in ('RCV_HID_ST_EBUSY', 'RCV_HID_ST_STARTED'))
+control = '\n'.join(extract_function(commands, name) for name in (
     'rssi_scan_work_handler', 'rcv_cmd_rssi_scan'))
 fixture = (HERE / 'radio_startup_fixture.c').read_text()
 fixture = fixture.replace('/* ADMISSION */', admission)

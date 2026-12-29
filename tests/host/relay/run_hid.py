@@ -2,11 +2,6 @@
 """Compare HID bytes constructed by the direct and relay RX handlers.
 The recording writer accepts every packet. run_deferred.py exercises queue
 admission and retry under backpressure."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 import os
 from pathlib import Path
 import re
@@ -17,28 +12,16 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "harness"))
-from c_extract import extract_block  # noqa: E402
+from c_extract import esb_sources, extract_declaration, extract_function, extract_struct
 from relay_support import SYNC_REPORT_INCLUDE
 
 SRC = HERE.parents[2] / "src"
-esb = select_relay((SRC / "connection/esb.c").read_text())
+esb = esb_sources(HERE.parents[2], relay=True)
 esb_h = (SRC / "connection/esb.h").read_text()
-
-
-def function(name):
-    return extract_block(esb, r"^static [\w \t*]+\b" + re.escape(name) + r"\s*\([^;{}]*\)\s*\{") + "\n"
-
-
-def block(pattern, semicolon=True):
-    return extract_block(esb, pattern, semicolon) + "\n"
-
-
 constants = "\n".join(re.findall(r"^#define ESB_(?:PING|PONG|COMPOSITE)\w*[^\n]*", esb_h, re.MULTILINE))
-relay_state = "\n".join(re.findall(r"^static (?:int64_t|uint(?:8|16|32)_t) relay_block_(?:id|percent|mask|deadline)[^\n]*;", esb, re.MULTILINE))
-stats = re.search(r"^static struct \{\n\tuint32_t arrivals;.*?\} relay_rx_stats;", esb, re.MULTILINE | re.DOTALL)
-if not stats:
-    raise SystemExit("relay_rx_stats not found")
-relay_state += "\n" + stats.group(0) + "\n"
+relay_state = "\n".join(extract_declaration(esb, name) for name in (
+    "relay_block_id", "relay_block_percent", "relay_block_mask", "relay_block_deadline", "relay_rx_stats",
+))
 
 PRELUDE = r'''
 #include <stdbool.h>
@@ -109,15 +92,23 @@ static struct relay_coord relay_coord;
 
 
 def main():
-    parts = [PRELUDE, SYNC_REPORT_INCLUDE, constants,
-             block(r"^struct packet_stats \{"), block(r"^struct tracker_slot \{"),
-             "static struct tracker_slot tracker_slots[MAX_TRACKERS];\n",
-             relay_state,
-             function("packet_stats_refresh"), function("packet_stats_count"), function("check_packet_sequence"),
-             function("relay_multi_blocked"), function("relay_block_would_drop"), function("relay_block_drop"), function("relay_host_stats_publish"), function("relay_sequence_check"), function("relay_take_caps"),
-             function("composite_body_length"), function("esb_forward_tracker_packet"),
-             block(r"^struct composite_result\s*\{"), function("composite_validate"), function("esb_execute_composite"), function("esb_receive_composite"), function("esb_receive_normal"), function("esb_receive_repair"), function("esb_receive_peer_report"),
-             (HERE / "hid_cases.c").read_text()]
+    parts = [
+        PRELUDE, SYNC_REPORT_INCLUDE, constants,
+        extract_struct(esb, "packet_stats"),
+        extract_struct(esb, "tracker_slot"),
+        extract_declaration(esb, "tracker_slots"),
+        relay_state,
+        extract_struct(esb, "composite_result"),
+    ]
+    parts.extend(extract_function(esb, name) for name in (
+        "packet_stats_refresh", "packet_stats_count", "check_packet_sequence",
+        "relay_multi_blocked", "relay_block_would_drop", "relay_block_drop",
+        "relay_host_stats_publish", "relay_sequence_check", "relay_take_caps",
+        "composite_body_length", "esb_forward_tracker_packet", "composite_validate",
+        "esb_execute_composite", "esb_receive_composite", "esb_receive_normal",
+        "esb_receive_repair", "esb_receive_peer_report",
+    ))
+    parts.append((HERE / "hid_cases.c").read_text())
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "hid.c"
         source.write_text("\n".join(parts))

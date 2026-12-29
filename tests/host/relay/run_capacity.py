@@ -3,9 +3,9 @@ from pathlib import Path
 import os, shlex, subprocess, sys, tempfile
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parent / 'harness'))
-from c_extract import extract_block
-source = (here.parents[2] / 'src/connection/esb.c').read_text()
-admit = extract_block(source, r'^static uint32_t tdma_admissible_mask\([^;{]*\)\s*\{')
+from c_extract import esb_sources, extract_function
+
+admit = extract_function(esb_sources(here.parents[2]), 'tdma_admissible_mask')
 prefix = '''
 #include "relay_coord.h"
 #include <assert.h>

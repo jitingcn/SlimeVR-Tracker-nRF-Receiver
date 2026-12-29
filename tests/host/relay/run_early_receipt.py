@@ -1,20 +1,16 @@
 """Check production early-receipt validation, including truncated composites."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 here = Path(__file__).resolve().parent
-sys.path.insert(0, str(here.parents[3] / 'tracker/tests/host/harness/python'))
-from c_extract import extract_block
-src = select_relay((here.parents[2] / 'src/connection/esb.c').read_text())
-functions = '\n'.join(extract_block(src, rf'^static (?:int|bool) {name}\([^;{{]*\)\s*\{{')
-    for name in ('composite_body_length', 'relay_early_receipt_valid'))
+sys.path.insert(0, str(here.parent / 'harness'))
+from c_extract import esb_sources, extract_function
+
+esb = esb_sources(here.parents[2], relay=True)
+functions = '\n'.join(extract_function(esb, name)
+                      for name in ('composite_body_length', 'relay_early_receipt_valid'))
 code = '''
 #include <assert.h>
 #include <stdbool.h>

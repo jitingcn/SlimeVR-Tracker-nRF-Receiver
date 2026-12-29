@@ -1,36 +1,24 @@
 #!/usr/bin/env python3
 """Exercise test-all layout publication against a pending targeted command."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
-import importlib.util
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-spec = importlib.util.spec_from_file_location("extract", HERE.parent / "tdma_loss/run.py")
-extract = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(extract)
-source = select_relay((ROOT / "src/connection/esb.c").read_text())
+sys.path.insert(0, str(HERE.parent / "harness"))
+from c_extract import esb_sources, extract_define, extract_function, extract_struct
+
+source = esb_sources(ROOT, relay=True)
 header = (ROOT / "src/connection/esb.h").read_text()
 
 
-def define(text, name):
-    match = re.search(r"^#define " + re.escape(name) + r"\b[^\n]*", text, re.MULTILINE)
-    if match is None:
-        raise ValueError(f"Missing definition: {name}")
-    return match.group()
-
-
 def instrument(name):
-    body = extract.function(source, name)
+    body = extract_function(source, name)
     patterns = (
         r"(if\s*\(\s*!atomic_get\(&test_all_state_valid\)[^{]*\{[^}]*\})",
         r"(atomic_and\(&test_all_confirmed_mask,[^;]*;)",
@@ -46,16 +34,15 @@ def instrument(name):
     return body
 
 
-constants = "\n".join(define(source, name) for name in (
+constants = "\n".join(extract_define(source, name) for name in (
     "TEST_ALL_RATE_QUANTUM_TPS", "TEST_ALL_JOIN_CONFIG_GRACE_MS", "TDMA_BASE_SLOT_TICKS",
     "ESB_REMOTE_CMD_RETAIN_BIT",
 ))
-constants += "\n" + "\n".join(define(header, name) for name in (
+constants += "\n" + "\n".join(extract_define(header, name) for name in (
     "ESB_PONG_FLAG_TEST_MODE_ON", "ESB_PONG_FLAG_TEST_MODE_OFF",
     "ESB_PONG_FLAG_OTA_QUERY_INFO", "ESB_REMOTE_CMD_TOKEN_MAX",
 ))
-structures = (extract.block(source, source.index("struct packet_stats {")) + ";\n" +
-              extract.block(source, source.index("struct tracker_slot {")) + ";\n")
+structures = "\n".join(extract_struct(source, name) for name in ("packet_stats", "tracker_slot"))
 prelude = r'''
 #include <assert.h>
 #include <stdarg.h>
@@ -124,7 +111,7 @@ static uint16_t test_all_requested_tps, test_all_effective_tps, test_all_remote_
 static uint8_t tdma_dynamic_slot_ticks;
 static uint32_t tdma_active_mask;
 '''
-helpers = "\n".join(extract.function(source, name) for name in (
+helpers = "\n".join(extract_function(source, name) for name in (
     "relay_test_capacity_tps",
     "esb_remote_cmd_publish_token", "test_all_capacity_tps", "test_all_requested_value", "test_all_wire_tps",
     "esb_remote_target_paired",

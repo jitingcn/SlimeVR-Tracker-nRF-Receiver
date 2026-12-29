@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 """Execute receiver channel transactions and ACK payload branches from production."""
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
 
 import importlib.util
 import os
@@ -16,10 +12,16 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE.parent / "harness"))
+from c_extract import (esb_sources, extract_block, extract_declaration, extract_define,
+                       extract_from_files, extract_function, extract_struct)
+from relay_config import select_relay
+from relay_support import diagnostic_declarations, relay_section, relay_query_helpers, staging_helpers
+
 spec = importlib.util.spec_from_file_location("extract", HERE.parent / "tdma_loss/run.py")
 extract = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(extract)
-source = select_relay((ROOT / "src/connection/esb.c").read_text())
+source = esb_sources(ROOT, relay=True)
 header = (ROOT / "src/connection/esb.h").read_text()
 publication_stores = {
     "esb_publish_sens_set_locked": {"pending_sens_data": 3, "remote_cmd_token": 1, "tracker_remote_command": 1},
@@ -41,7 +43,7 @@ publication_stores = {
 
 
 def publication_function(name):
-    body = extract.function(source, name)
+    body = extract_function(source, name)
     for field, expected in publication_stores.get(name, {}).items():
         pattern = (r"(?m)^([ \t]*tracker_slots\[[^\]\n]+\]\." + re.escape(field) +
                    r"(?:\[[^\]\n]+\])?[ \t]*=(?!=)[^;\n]*;)")
@@ -80,77 +82,73 @@ functions = [
     "esb_send_remote_command_test_off_all_tx", "esb_send_remote_command_test_off_all",
     "esb_request_metadata",
 ]
-start = source.index("/* Sticky on an unsafe teardown")
-end = source.index("bool esb_channel_is_busy", start)
-production = (source[start:end] + "\nstatic int channel_change_begin(uint8_t, uint8_t, bool, uint8_t, uint32_t);\n"
-              "static uint16_t relay_test_capacity_tps(void);\n")
-production = '\n'.join(re.findall(
-    r'^static (?:atomic_t|int64_t) (?:radio_operation_busy|channel_change_pending|channel_change_timeout);',
-    source, re.M)) + '\n' + production
-production += '\n'.join(re.findall(
-    r'^static uint32_t decision_\w+[^;]*;', source, re.MULTILINE)) + '\n'
-production += extract.function(header, "esb_rf_channel_encode")
-production += extract.function(header, "esb_rf_channel_decode")
-production += extract.function(source, "esb_rf_channel_resolve")
+production = extract_from_files(source, r"^enum esb_radio_startup\s*\{", semicolon=True) + "\n"
+production += "\n".join(extract_declaration(source, name) for name in (
+    "radio_operation_busy", "channel_change_pending", "channel_change_timeout",
+    "esb_radio_fault", "radio_startup_state", "pending_channel", "channel_command",
+    "channel_target_mask", "channel_change_automatic", "channel_change_generation",
+    "channel_change_old_home", "channel_change_done_cb", "remote_confirm_cb",
+    "decision_ready_mask", "decision_fence_mask",
+))
+production += "\n" + extract_define(source, "CHANNEL_CHANGE_ANNOUNCE_MS")
+production += ("\nstatic int channel_change_begin(uint8_t, uint8_t, bool, uint8_t, uint32_t);\n"
+               "static uint16_t relay_test_capacity_tps(void);\n")
+production += extract_function(header, "esb_rf_channel_encode") + "\n"
+production += extract_function(header, "esb_rf_channel_decode") + "\n"
+production += extract_function(source, "esb_rf_channel_resolve") + "\n"
 production += "\n".join(publication_function(name) for name in functions)
 # Execute exactly the production migration selection and channel wire encoding,
 # with only the unrelated TDMA/metadata ACK fields omitted.
-start = source.index("uint8_t migration_cmd = channel_command_for_tracker")
-overlay = source[start:source.index(";", start) + 1] + "\n"
-overlay += extract.block(source, source.index("if (migration_cmd != ESB_PONG_FLAG_NORMAL)", start))
-start = source.index("if (cmd == ESB_PONG_FLAG_SET_CHANNEL)")
-encoding = extract.block(source, start)
+ack = extract_function(source, "esb_ack_handler_cb")
+overlay = extract_block(ack, r"uint8_t migration_cmd = channel_command_for_tracker\([^;]*\);\s*"
+                             r"if \(migration_cmd != ESB_PONG_FLAG_NORMAL\)\s*\{")
+encoding = extract_block(ack, r"if \(cmd == ESB_PONG_FLAG_SET_CHANNEL\)\s*\{")
 production += "\nstatic uint8_t pong(uint8_t tracker_id, struct payload *ack_payload) {\n"
-production += "uint8_t cmd = tracker_slots[tracker_id].tracker_remote_command;\n" + overlay + encoding
-production += "return cmd;\n}\n"
+production += "uint8_t cmd = tracker_slots[tracker_id].tracker_remote_command;\n" + overlay + "\n" + encoding
+production += "\nreturn cmd;\n}\n"
 fixture = (HERE / "test_channel_migration.c").read_text()
 prelude, cases = fixture.split("/* PRODUCTION BODIES */")
-slot_declarations = (extract.block(source, source.index("struct packet_stats {")) + ";\n" +
-                     extract.block(source, source.index("struct tracker_slot {")) + ";\n" +
-                     "static struct tracker_slot tracker_slots[MAX_TRACKERS];\n")
+slot_declarations = "\n".join((extract_struct(source, "packet_stats"), extract_struct(source, "tracker_slot"),
+                               extract_declaration(source, "tracker_slots")))
 prelude = prelude.replace("/* SLOT DECLARATIONS */", slot_declarations)
 prelude = prelude.replace("/* DIAGNOSTIC DECLARATIONS */",
-                          extract.diagnostic_declarations(source))
+                          diagnostic_declarations(source))
 # Exercise the complete production ACK callback, including pairing, channel
 # confirmation priority, command formats, OTA override and CRC generation.
 defines = []
 for line in header.splitlines():
     match = re.match(r"#define (ESB_(?:(?:PING|PONG|RAW|OTA|COMPOSITE|CHANNEL_CONFIRM|WOM_TIMEOUT)_\w+|WOM_ENTER|WOM_COMMAND_TIMEOUT_MS|METADATA_MASK_VALID|REMOTE_CMD_TOKEN_MAX))\s+", line)
     if match and not re.search(r"#define\s+" + match[1] + r"\b", prelude):
-        defines.append(line)
-defines.extend(re.findall(
-    r'^#define (?:PING_TIMEOUT_MS|PING_CLEAN_REACQUIRE_STREAK|ESB_REMOTE_CMD_RETAIN_BIT|'
-    r'TDMA_MEMBERSHIP_COHORT_MS)\b[^\n]*', source, re.MULTILINE))
+        defines.append(extract_define(header, match[1]))
+defines.extend(extract_define(source, name) for name in (
+    "PING_TIMEOUT_MS", "PING_CLEAN_REACQUIRE_STREAK", "ESB_REMOTE_CMD_RETAIN_BIT", "TDMA_MEMBERSHIP_COHORT_MS",
+))
 prelude = "\n".join(defines) + "\n" + prelude
 # The PONG queueing body uses relay state declared later by relay_section().
 prelude += "\nstatic int64_t relay_query_until;\n"
-sys.path.insert(0, str(HERE.parent / "harness"))
-from relay_support import relay_section, relay_query_helpers, staging_helpers  # noqa: E402
-if "tdma_active_mask" not in prelude + production:
-    production += "\n".join(re.findall(r"^static uint32_t tdma_active_mask;", source, re.MULTILINE)) + "\n"
 production += "\n" + relay_section(source, stats=False)
 production += "\n" + publication_function("esb_radio_collection_begin")
 production += "\n" + publication_function("esb_start_collection")
 production += "\n" + publication_function("relay_test_capacity_tps")
 production += "\n" + publication_function("channel_change_begin")
 production += "\n" + relay_query_helpers(source)
-production += "\n" + "\n".join(extract.function(source, name) for name in
+production += "\n" + "\n".join(extract_function(source, name) for name in
                                 ("esb_remote_sens_scan_begin", "esb_send_remote_command_sens_all_tx"))
-production += "\n" + "\n".join(re.findall(
-    r"^static (?:atomic_t|uint32_t|bool) (?:tdma_shadow_ever_\w+_mask|tdma_shadow_pending_join_mask|"
-    r"tdma_membership_deadline_ms|tdma_membership_deadline_armed)\b[^;]*;", source, re.M)
-).replace("ATOMIC_INIT(0)", "0")
-production += "\n" + extract.function(source, "tdma_shadow_observe")
+production += "\n" + "\n".join(extract_declaration(source, name) for name in (
+    "tdma_shadow_ever_ping_mask", "tdma_shadow_ever_data_mask", "tdma_shadow_pending_join_mask",
+    "tdma_membership_deadline_ms", "tdma_membership_deadline_armed",
+)).replace("ATOMIC_INIT(0)", "0")
+production += "\n" + extract_function(source, "tdma_shadow_observe")
 production += "\n" + staging_helpers(source)
-production += "\n".join(extract.function(source, name) for name in (
+production += "\n" + "\n".join(extract_function(source, name) for name in (
     "tdma_defer_wom_locked", "esb_send_remote_wom_command",
 ))
 production += '\n#include "tracker_event_protocol.h"\n'
-production += "\n".join(extract.function(source, name) for name in
+production += "\n".join(extract_function(source, name) for name in
                          ("composite_body_length", "relay_early_receipt_valid"))
-production += "\n" + extract.function(source, "esb_ack_handler_cb")
+production += "\n" + ack
 production += "\n" + extract.diagnostic_function(source, "account_ping_clock")
-production += "\n" + extract.function(source, "esb_receive_ping")
+production += "\n" + extract_function(source, "esb_receive_ping")
 production += """
 static void echo_at(uint8_t tracker_id, uint8_t flag, uint32_t rx_ticks) {
     struct esb_payload packet = {.length = ESB_PING_LEN, .pipe = 1 + tracker_id % 7};
@@ -165,11 +163,13 @@ static void echo(uint8_t tracker_id, uint8_t flag) {
     echo_at(tracker_id, flag, now_ticks);
 }
 """
-control = (ROOT / "src/rcv_cmd.c").read_text()
-production += extract.function(source, "esb_relay_block_mask")
-production += extract.function(source, "esb_reserved_pong_ms")
+control = select_relay((ROOT / "src/rcv_cmd.c").read_text())
+production += extract_function(source, "esb_relay_block_mask") + "\n"
+production += extract_function(source, "esb_reserved_pong_ms") + "\n"
+
+
 def control_function(name):
-    body = extract.function(select_relay(control), name)
+    body = extract_function(control, name)
     hooks = {
         "remote_hid_finish": "atomic_set(&remote_hid_pending, REMOTE_HID_FINISHING);",
         "remote_hid_job_handler": "remote_hid_arm_expected(mask, token);",
@@ -193,12 +193,12 @@ production += "\n".join(control_function(name) for name in (
     "rcv_cmd_remote_flag_hid", "rcv_cmd_remote_sens_set_hid",
     "rcv_cmd_remote_sens_auto_hid", "rcv_cmd_remote_test_on_hid",
     "rcv_cmd_remote_test_off_hid"))
-start = control.index("if (opcode == ESB_PONG_FLAG_SENS_SET)")
-end = control.index("} else if (opcode == ESB_PONG_FLAG_SENS_AUTO)", start)
+hid = extract_function(control, "rcv_cmd_process_hid")
+sens_set = extract_block(hid, r"if \(opcode == ESB_PONG_FLAG_SENS_SET\)\s*\{")
 production += ("\nstatic uint8_t hid_sens_set(const uint8_t *buf, size_t args_len) {\n"
                "uint8_t seq = buf[1], opcode = buf[2], target = buf[4], status;\n"
-               "const uint8_t *args = &buf[4];\n" + control[start:end] +
-               "} else { assert(false); } return status; }\n")
+               "const uint8_t *args = &buf[4];\n" + sens_set +
+               " else { assert(false); } return status; }\n")
 with tempfile.TemporaryDirectory(prefix="receiver-channel-migration-") as directory:
     temporary = Path(directory)
     generated = temporary / "test.c"

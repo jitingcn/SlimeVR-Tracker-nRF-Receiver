@@ -6,11 +6,6 @@ its if (display_expired) log block. State accesses are instrumented to model an
 interrupt attempting to observe the pair while the display spinlock is held.
 """
 
-from pathlib import Path as _RelayPath
-import sys as _relay_sys
-_relay_sys.path.insert(0, str(_RelayPath(__file__).resolve().parents[1] / 'harness'))
-from relay_config import select_relay
-
 import argparse
 import os
 from pathlib import Path
@@ -23,12 +18,12 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / 'harness'))
-from c_extract import _code_mask, extract_block
+from c_extract import _code_mask, esb_sources, extract_block, extract_declaration, extract_function
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--source', type=Path, default=ROOT / 'src/connection/esb.c')
+parser.add_argument('--source', type=Path, default=ROOT)
 args = parser.parse_args()
-source = select_relay(args.source.read_text())
+source = esb_sources(args.source, relay=True)
 
 
 def unique(pattern, text):
@@ -36,21 +31,6 @@ def unique(pattern, text):
     if len(matches) != 1:
         raise ValueError(f'Expected one match for {pattern}, found {len(matches)}')
     return matches[0]
-
-
-def declaration(name):
-    pattern = (r'^static[ \t]+(?:volatile[ \t]+)?'
-               r'(?:struct[ \t]+\w+|\w+)[ \t]+'
-               rf'{re.escape(name)}\b[^;]*;')
-    return unique(pattern, source).group()
-
-
-def function(name):
-    return extract_block(
-        source,
-        r'^(?:static\s+)?(?:__attribute__\(\(noinline\)\)\s+)?'
-        rf'(?:bool|void)\s+{re.escape(name)}\([^;{{]*\)\s*\{{',
-    )
 
 
 def instrument(body, required):
@@ -69,29 +49,40 @@ def instrument(body, required):
     return body
 
 
-monitor = function('esb_stats_monitor')
-start = unique(r'^[ \t]*bool\s+display_expired\s*=\s*false\s*;', _code_mask(monitor))
-log_block = extract_block(monitor, r'^[ \t]*if\s*\(\s*display_expired\s*\)\s*\{')
-end = monitor.find(log_block, start.end())
-if end < 0:
-    raise ValueError('Expiration log block must follow the display_expired declaration')
-expiration = monitor[start.start():end + len(log_block)]
+def monitor_expiration(monitor):
+    code = _code_mask(monitor)
+    start = unique(r'^[ \t]*bool\s+display_expired\s*=\s*false\s*;', code)
+    log_block = extract_block(monitor, r'^[ \t]*if\s*\(\s*display_expired\s*\)\s*\{')
+    end = code.find(_code_mask(log_block), start.end())
+    if end < 0:
+        raise ValueError('Expiration log block must follow the display_expired declaration')
+    return monitor[start.start():end + len(log_block)]
+
 
 enabled = 'stats_detailed_enabled'
 deadline = 'stats_detailed_end_time'
-declarations = '\n'.join(declaration(name) for name in (
+declarations = '\n'.join(extract_declaration(source, name) for name in (
     'stats_display_lock', enabled, deadline,
 ))
-functions = '\n\n'.join(instrument(function(name), required) for name, required in (
+functions = '\n\n'.join(instrument(extract_function(source, name), required) for name, required in (
     ('esb_toggle_stats_detailed', {enabled, deadline}),
     ('esb_set_stats_detailed', {enabled, deadline}),
     ('esb_get_stats_detailed_enabled', {enabled}),
 ))
+monitor = extract_function(source, 'esb_stats_monitor')
+expire = extract_function(source, 'esb_stats_expire', optional=True)
+if expire:
+    functions += '\n\n' + instrument(expire, {enabled, deadline})
+    call = unique(r'\besb_stats_expire\s*\(\s*now\s*\)\s*;', _code_mask(monitor))
+    expiration = monitor[call.start():call.end()]
+else:
+    expiration = instrument(monitor_expiration(monitor), {enabled, deadline})
+
 fixture = (HERE / 'fixture.c').read_text()
 for marker, replacement in (
     ('/* PRODUCTION DECLARATIONS */', declarations),
     ('/* PRODUCTION FUNCTIONS */', functions),
-    ('/* PRODUCTION EXPIRATION */', instrument(expiration, {enabled, deadline})),
+    ('/* PRODUCTION EXPIRATION */', expiration),
 ):
     if fixture.count(marker) != 1:
         raise ValueError(f'Expected one fixture marker: {marker}')

@@ -1,4 +1,6 @@
 """Fail-closed lexical C block extraction shared by receiver host fixtures."""
+from functools import lru_cache
+from pathlib import Path
 import re
 
 
@@ -78,3 +80,172 @@ def extract_block(source, pattern, semicolon=False):
                     end += 1
                 return source[match.start():end]
     raise ValueError(f"Unclosed C construct: {pattern}")
+
+
+def esb_sources(root, *, relay=None):
+    """Read the Receiver ESB manifest, or a --source file and its own siblings."""
+    root = Path(root)
+    main = root / "src/connection/esb.c" if root.is_dir() else root
+    paths = [main]
+    if main.name == "esb.c":
+        for name in ("esb_report.c", "esb_clocks.c", "esb_internal.h"):
+            sibling = main.with_name(name)
+            if sibling.is_file():
+                paths.append(sibling)
+    sources = {path: path.read_text() for path in paths}
+    if relay is not None:
+        from relay_config import select_relay
+
+        for path, source in sources.items():
+            sources[path] = select_relay(source, enabled=relay)
+    return sources
+
+
+def _brace_ends(code):
+    stack = []
+    ends = {}
+    for brace in re.finditer(r"[{}]", code):
+        if brace[0] == "{":
+            stack.append(brace.start())
+        elif stack:
+            ends[stack.pop()] = brace.end()
+        else:
+            raise ValueError(f"Unexpected closing brace at offset {brace.start()}")
+    return ends, stack
+
+
+@lru_cache(maxsize=16)
+def _scan(source):
+    """Index a fixture's many lookups against the same masked file."""
+    code = _code_mask(source)
+    ends, unclosed = _brace_ends(code)
+    if unclosed:
+        # In raw ESB, alternative CONFIG_RELAY conditions can share a closing brace.
+        if "CONFIG_RELAY" in code:
+            from relay_config import select_relay
+
+            if all(not _brace_ends(select_relay(code, enabled))[1] for enabled in (True, False)):
+                return code, ends
+        raise ValueError(f"Unclosed C construct at offset {unclosed[-1]}")
+    return code, ends
+
+
+def _location(path, source, offset):
+    line = source.count("\n", 0, offset) + 1
+    return f"{path}:{line}"
+
+
+def _unique(sources, label, spans, optional=False):
+    if isinstance(sources, str):
+        files = [("<source>", sources)]
+    elif hasattr(sources, "items"):
+        files = sources.items()
+    else:
+        files = ((path, Path(path).read_text()) for path in sources)
+
+    searched = []
+    matches = []
+    for path, source in files:
+        searched.append(path)
+        try:
+            code, ends = _scan(source)
+            for start, end in spans(code, ends):
+                matches.append((path, source, start, end))
+        except ValueError as error:
+            message, _, offset = str(error).rpartition(" at offset ")
+            if not offset.isdecimal():
+                raise
+            where = _location(path, source, int(offset))
+            raise ValueError(f"{where}: {message} ({label})") from error
+
+    if not matches and optional:
+        return ""
+    if len(matches) != 1:
+        locations = [_location(path, text, start) for path, text, start, _ in matches]
+        where = ", ".join(locations or map(str, searched))
+        raise ValueError(f"Expected one {label}, found {len(matches)} in {where}")
+    _, source, start, end = matches[0]
+    return source[start:end]
+
+
+def _block_end(ends, opening):
+    if opening not in ends:
+        raise ValueError(f"Unclosed C construct at offset {opening}")
+    return ends[opening]
+
+
+def _semicolon(code, end):
+    match = re.compile(r"\s*;").match(code, end)
+    if not match:
+        raise ValueError(f"Missing C construct semicolon at offset {end}")
+    return match.end()
+
+
+def _blocks(pattern, semicolon=False):
+    def blocks(code, ends):
+        for match in re.finditer(pattern, code, re.MULTILINE):
+            opening = match.end() - 1
+            if opening < match.start() or code.find("{", match.start(), match.end()) != opening:
+                raise ValueError(f"Selector must end at the first opening brace at offset {match.start()}")
+            end = _block_end(ends, opening)
+            yield match.start(), _semicolon(code, end) if semicolon else end
+
+    return blocks
+
+
+def extract_from_files(sources, pattern, semicolon=False):
+    """Select one balanced block across a path-to-text mapping or iterable of paths."""
+    return _unique(sources, f"C construct matching {pattern}", _blocks(pattern, semicolon))
+
+
+def extract_function(sources, name, *, optional=False):
+    """Select a definition, ignoring prototypes and preserving function attributes."""
+    pattern = (r"^(?:[A-Za-z_]\w*\s+|__attribute__\s*\(\([^\n;{}]*\)\)\s+)+"
+               rf"\**{re.escape(name)}\s*\([^;{{}}]*\)\s*\{{")
+    return _unique(sources, f"definition of {name}", _blocks(pattern), optional)
+
+
+def extract_struct(sources, name):
+    return extract_from_files(sources, rf"^struct\s+{re.escape(name)}\s*\{{", semicolon=True)
+
+
+def extract_define(sources, name, *, optional=False):
+    def definitions(code, ends):
+        pattern = rf"^[ \t]*#[ \t]*define[ \t]+{re.escape(name)}\b(?:[^\n]*\\\n)*[^\n]*"
+        for match in re.finditer(pattern, code, re.MULTILINE):
+            yield match.span()
+
+    return _unique(sources, f"#define {name}", definitions, optional)
+
+
+def extract_declaration(sources, name, *, optional=False):
+    """Select a file-scope object (first declarator) or a Zephyr *_DEFINE instance."""
+    ident = re.escape(name) + r"\b"
+    pattern = re.compile(
+        rf"^(?:(?!extern\b|typedef\b)(?:[A-Za-z_]\w*[ \t]+)+(?:\*[ \t]*)*{ident}(?=[ \t]*(?:[;=,\[]|$))"
+        rf"|(?P<macro>(?:static[ \t]+)?\w+_DEFINE\s*\(\s*{ident}(?=\s*[,)]))"
+        r"|(?P<aggregate>(?:(?:static|const|typedef)[ \t]+)*(?:struct|union)(?:[ \t]+\w+)?\s*\{))",
+        re.MULTILINE)
+    instance = re.compile(rf"\s*{ident}")
+    tail = re.compile(r"(?:\s*\[[^;{}\]]*\])*\s*(?:[,=]\s*[^;{}\n]*)?")
+
+    def declarations(code, ends):
+        for match in pattern.finditer(code):
+            end = match.end()
+            if match["aggregate"]:
+                obj = instance.match(code, _block_end(ends, end - 1))
+                if not obj:
+                    continue
+                end = obj.end()
+            if match["macro"]:
+                args = re.compile(r"[^;{}]*\)").match(code, end)
+                if not args or args[0].count(")") != args[0].count("(") + 1:
+                    raise ValueError(f"Unclosed Zephyr declaration at offset {end}")
+                end = args.end()
+            else:
+                end = tail.match(code, end).end()
+                if code.startswith("{", end):
+                    end = _block_end(ends, end)
+            yield match.start(), _semicolon(code, end)
+
+    return _unique(sources, f"declaration of {name}", declarations, optional)
